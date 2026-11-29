@@ -4,8 +4,10 @@ import { createInterface } from 'node:readline';
 import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
+  cliSupportsFlag,
   findExecutable,
   resolveExecutableInvocation,
+  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
@@ -37,6 +39,13 @@ export const claudeRunner = {
     boardMcp: true,
     osSandbox: false,
     resume: true,
+    fork: true,
+    interrupt: true,
+    readOnly: 'plan_mode',
+    effort: true,
+    reconcile: false,
+    structuredOutput: true,
+    usage: true,
   }),
 
   detect(cfg = {}, env = process.env, opts = {}) {
@@ -92,7 +101,7 @@ export const claudeRunner = {
       model,
       sandbox,
       timeoutSec,
-      threadId,
+      threadId: ctx.nativeFork ? null : threadId,
       onIdentity,
     });
 
@@ -108,6 +117,10 @@ export const claudeRunner = {
       '--permission-mode', permissionMode,
     ];
     if (model) args.push('--model', model);
+    const level = String(ctx.effort || '').toLowerCase();
+    const appliedEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(level)
+      && cliSupportsFlag(cliPath, /--effort\b/, [], { cwd, env }) ? level : null;
+    if (appliedEffort) args.push('--effort', appliedEffort);
     let fork = ctx.nativeFork;
     if (fork) {
       const help = spawnSync(invocation.command, invocation.buildArgs(['--help']), {
@@ -115,11 +128,21 @@ export const claudeRunner = {
       });
       if (help.status !== 0 || !/--resume\b/.test(help.stdout) || !/--fork-session\b/.test(help.stdout)) fork = null;
     }
+    const meta = setRunnerRuntimeMeta(journal, {
+      transport: 'cli', appliedEffort, appliedReadOnly: sandbox === 'read-only' ? 'plan_mode' : null,
+      forkMode: journal.record.fork_mode ?? null,
+      runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: Boolean(fork) || !ctx.nativeFork },
+    });
+    if (ctx.nativeFork && !fork) {
+      meta.forkMode = 'summary_fallback';
+      setRunnerRuntimeMeta(journal, meta);
+      await ctx.onForkMode?.('summary_fallback');
+    }
     if (fork) {
       args.push('--resume', fork.id, '--fork-session');
-    } else if (threadId && !String(threadId).startsWith('claude-')) {
+    } else if (!ctx.nativeFork && threadId && !String(threadId).startsWith('claude-')) {
       args.push('--resume', String(threadId));
-    } else if (ctx.runnerSessionId) {
+    } else if (!ctx.nativeFork && ctx.runnerSessionId) {
       args.push('--resume', String(ctx.runnerSessionId));
     }
 
@@ -181,7 +204,8 @@ export const claudeRunner = {
       if (typeof ev.session_id === 'string' && ev.session_id.trim()) {
         const id = ev.session_id.trim();
         if (fork && id !== fork.id && journal.record.fork_mode !== 'native') {
-          journal.record.fork_mode = 'native';
+          meta.forkMode = 'native';
+          setRunnerRuntimeMeta(journal, meta);
           forkRecorded = ctx.onForkMode?.('native');
           forkRecorded?.catch(() => {});
         }
@@ -287,7 +311,7 @@ export const claudeRunner = {
         journal.record.fork_mode = 'summary_fallback';
         await ctx.onForkMode?.('summary_fallback');
         journal.save(true);
-        return this.runTurn({ ...ctx, nativeFork: null });
+        return this.runTurn({ ...ctx, nativeFork: null, threadId: null, runnerSessionId: null });
       }
       journal.finish('failed', detail);
       throw new Error(detail);
@@ -309,7 +333,7 @@ export const claudeRunner = {
     journal.finish('completed');
 
     return {
-      forkMode: journal.record.fork_mode,
+      ...meta,
       threadId: journal.getThreadId(),
       runnerSessionId: journal.getRunnerSessionId(),
       turnId: journal.getTurnId(),

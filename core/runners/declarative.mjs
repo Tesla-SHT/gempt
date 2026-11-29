@@ -1,15 +1,18 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
+  cliSupportsFlag,
   findExecutable,
   isUsableCopilotExecutable,
   resolveExecutableInvocation,
+  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
@@ -25,6 +28,9 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['pi'],
     envVars: ['PI_CLI_PATH', 'PI_BIN'],
     installHint: 'npm install -g @mariozechner/pi-coding-agent',
+    readOnly: 'tool_allowlist',
+    effort: (level, supports) => ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)
+      && supports(/--thinking\b/) ? ['--thinking', level] : [],
     buildArgs: ({ model, sandbox, runnerSessionId, gatewayUrl }) => [
       '-p', '--mode', 'json',
       ...(gatewayUrl && model ? ['--provider', 'gempt'] : []),
@@ -39,13 +45,14 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['cursor-agent', 'agent'],
     envVars: ['CURSOR_CLI_PATH', 'CURSOR_AGENT_BIN'],
     installHint: 'curl https://cursor.com/install -fsS | bash',
-    buildArgs: ({ model, runnerSessionId }) => [
+    readOnly: 'plan_mode',
+    buildArgs: ({ model, runnerSessionId, sandbox }) => [
       '-p', '--output-format', 'stream-json',
       ...(model ? ['--model', model] : []),
       ...(runnerSessionId ? ['--resume', runnerSessionId] : []),
+      ...(sandbox === 'read-only' ? ['--mode', 'ask'] : []),
     ],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { CURSOR_API_BASE_URL: `${gatewayUrl}/v1`, CURSOR_API_KEY: apiKey } : {},
-    resume: true,
   },
   {
     id: 'kimi',
@@ -53,7 +60,15 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['kimi'],
     envVars: ['KIMI_CLI_PATH', 'KIMI_BIN'],
     installHint: 'uv tool install kimi-cli',
-    buildArgs: ({ model }) => ['--print', '--output-format', 'stream-json', ...(model ? ['--model', model] : [])],
+    readOnly: 'plan_mode',
+    effort: (level, supports) => {
+      const off = ['none', 'off'].includes(level);
+      const flag = off ? '--no-thinking' : '--thinking';
+      return supports(flag) ? [flag] : [];
+    },
+    buildArgs: ({ model, sandbox, runnerSessionId }) => ['--print', '--output-format', 'stream-json',
+      ...(model ? ['--model', model] : []), ...(sandbox === 'read-only' ? ['--plan'] : []),
+      ...(runnerSessionId ? ['--session', runnerSessionId] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { KIMI_BASE_URL: `${gatewayUrl}/v1`, KIMI_API_KEY: apiKey } : {},
   },
   {
@@ -61,8 +76,13 @@ export const DECLARATIVE_SPECS = [
     label: 'Grok CLI',
     binaryNames: ['grok'],
     envVars: ['GROK_CLI_PATH', 'GROK_BIN'],
-    installHint: 'npm install -g @vibe-kit/grok-cli',
-    buildArgs: ({ model }) => ['-p', ...(model ? ['--model', model] : [])],
+    installHint: 'npm install -g @xai-official/grok',
+    readOnly: 'os_sandbox',
+    fork: true,
+    buildArgs: ({ model, sandbox, runnerSessionId, supports, fork, prompt }) => ['-p', prompt,
+      ...(model ? ['--model', model] : []), ...(sandbox === 'read-only' ? ['--sandbox', 'read-only'] : []),
+      ...(supports(/--output-format\b/) ? ['--output-format', 'streaming-json'] : []),
+      ...(fork ? ['--resume', fork.id, '--fork-session'] : runnerSessionId ? ['--resume', runnerSessionId] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { GROK_BASE_URL: `${gatewayUrl}/v1`, XAI_API_KEY: apiKey } : {},
   },
   {
@@ -71,7 +91,10 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['kilocode', 'kilo'],
     envVars: ['KILO_CLI_PATH', 'KILOCODE_BIN'],
     installHint: 'npm install -g @kilocode/cli',
-    buildArgs: ({ model }) => ['--auto', '--json', ...(model ? ['--model', model] : [])],
+    readOnly: 'plan_mode',
+    buildArgs: ({ model, sandbox, runnerSessionId }) => [
+      ...(sandbox === 'read-only' ? ['--mode', 'ask'] : ['--auto']), '--json',
+      ...(model ? ['--model', model] : []), ...(runnerSessionId ? ['--session', runnerSessionId] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { KILOCODE_BASE_URL: `${gatewayUrl}/v1`, KILOCODE_API_KEY: apiKey } : {},
   },
   {
@@ -81,7 +104,12 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['copilot'],
     envVars: ['COPILOT_CLI_PATH', 'COPILOT_BIN'],
     installHint: 'npm install -g @github/copilot',
-    buildArgs: ({ model }) => ['-p', ...(model ? ['--model', model] : [])],
+    readOnly: 'permission_deny',
+    effort: (level, supports) => supports(/--reasoning-effort\b/) ? [`--reasoning-effort=${level}`] : [],
+    buildArgs: ({ model, sandbox, runnerSessionId, supports }) => [...(model ? ['--model', model] : []),
+      ...(sandbox === 'read-only' ? ['--deny-tool=write', '--deny-tool=shell'] : []),
+      ...(supports(/--output-format\b/) ? ['--output-format=json'] : []),
+      ...(runnerSessionId ? [`--resume=${runnerSessionId}`] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { GITHUB_COPILOT_BASE_URL: `${gatewayUrl}/v1`, COPILOT_API_KEY: apiKey } : {},
   },
   {
@@ -90,16 +118,33 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['qodercli', 'qoder'],
     envVars: ['QODER_CLI_PATH', 'QODER_BIN'],
     installHint: 'npm install -g @qoder-ai/qodercli',
-    buildArgs: ({ model }) => ['-p', '--output-format', 'stream-json', ...(model ? ['--model', model] : [])],
+    readOnly: 'tool_allowlist',
+    buildArgs: ({ model, sandbox, runnerSessionId }) => ['-p', '--output-format', 'stream-json',
+      ...(model ? ['--model', model] : []),
+      ...(sandbox === 'read-only' ? ['--permission-mode', 'default', '--allowed-tools', 'read,grep,find,ls'] : []),
+      ...(runnerSessionId ? ['--resume', runnerSessionId] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { QODER_BASE_URL: `${gatewayUrl}/v1`, QODER_API_KEY: apiKey } : {},
   },
 ];
+
+function recordTokenUsage(raw, journal, id) {
+  if (!raw || typeof raw !== 'object') return;
+  // Pi exposes uncached input separately from cacheRead/cacheWrite.
+  if (raw.cacheRead != null || raw.cacheWrite != null) {
+    raw = { ...raw, cache: { read: raw.cacheRead, write: raw.cacheWrite } };
+  } else if (raw.cacheReadTokens != null || raw.cacheWriteTokens != null || raw.reasoningTokens != null) {
+    // Copilot includes both cache counters in inputTokens.
+    raw = { ...raw, cached_input_tokens: raw.cacheReadTokens, cache_write_tokens: raw.cacheWriteTokens,
+      reasoning_tokens: raw.reasoningTokens };
+  }
+  journal.recordUsage(raw, id);
+}
 
 function recordPiMessage(message, index, finished, journal, state) {
   const id = `pi-msg-${index}`;
   const previous = state.piMessages[index] || {};
   const text = Array.isArray(message.content)
-    ? message.content.filter((block) => typeof block?.text === 'string').map((block) => block.text).join('\n')
+    ? message.content.filter((block) => block?.type === 'text').map((block) => block.text).join('\n')
     : '';
   if (text && (text !== previous.text || (finished && !previous.finished))) {
     if (!finished && text.startsWith(previous.text || '')) {
@@ -109,8 +154,11 @@ function recordPiMessage(message, index, finished, journal, state) {
     }
   }
   const usage = JSON.stringify(message.usage) ?? previous.usage;
-  if (usage !== previous.usage) journal.recordUsage(message.usage, id);
-  state.piMessages[index] = { text: text || previous.text, usage, finished: finished || previous.finished };
+  if (usage !== previous.usage) recordTokenUsage(message.usage, journal, id);
+  const thought = Array.isArray(message.content)
+    ? message.content.filter((b) => b?.type === 'thinking').map((b) => b.thinking).join('\n') : '';
+  if (thought && thought !== previous.thought) journal.recordReasoning(id + '-thinking', thought);
+  state.piMessages[index] = { text: text || previous.text, usage, thought, finished: finished || previous.finished };
   if (finished && (message.stopReason === 'error' || message.stopReason === 'aborted')) {
     state.resultError = message.errorMessage || `Pi request ${message.stopReason}.`;
   }
@@ -133,53 +181,109 @@ function ingestPiEvent(ev, journal, state) {
   return true;
 }
 
-function ingestStructuredLine(ev, journal, state) {
-  if (!ev || typeof ev !== 'object') return false;
-  const sid = ev.session_id || ev.sessionId || ev.sessionID;
-  if (typeof sid === 'string' && sid.trim()) {
-    journal.setIdentity(sid.trim());
+function recordToolEvent(ev, journal, state) {
+  const call = ev.tool_call || {};
+  const shell = call.shellToolCall || {};
+  const id = ev.toolCallId || ev.tool_call_id || ev.tool_use_id || ev.call_id || ev.id || `tool-${++state.msgSeq}`;
+  const name = ev.toolName || ev.tool_name || ev.name || Object.keys(call)[0] || '';
+  let input = ev.arguments || ev.args || ev.parameters || ev.input || shell.args || {};
+  if (typeof input === 'string') {
+    try { input = JSON.parse(input); } catch { input = {}; }
   }
-  if (ev.usage || ev.stats || ev.tokens) {
-    journal.recordUsage(ev.usage || ev.stats || ev.tokens);
+  const command = ev.command || input.command || input.cmd;
+  if (command || /shell|bash|command/i.test(name)) state.shellTools.add(id);
+  if (state.shellTools.has(id)) {
+    const result = ev.output ?? ev.result ?? shell.result?.success;
+    const output = typeof result === 'string' ? result : result?.output ?? result?.content?.[0]?.text ?? result?.content ?? ev.content;
+    const exitCode = ev.exit_code ?? ev.exitCode ?? result?.exitCode ?? (ev.is_error || ev.success === false ? 1 : ev.success ? 0 : null);
+    journal.recordCommand(id, command, exitCode, output);
+  } else if (/edit|write|patch/i.test(name)) {
+    const path = input.file_path || input.filePath || input.path;
+    if (path) journal.recordFiles(id, [path]);
   }
-  if (state.id === 'pi' && ingestPiEvent(ev, journal, state)) return true;
-  if (typeof ev.delta === 'string' && ev.delta) {
-    journal.appendDelta(`${state.id}-stream`, ev.delta);
-    return true;
+}
+
+function ingestStructuredLine(envelope, journal, state) {
+  if (!envelope || typeof envelope !== 'object') return;
+  const ev = envelope.type === 'stream_event' && envelope.event ? envelope.event : envelope;
+  const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
+  const message = data.message && typeof data.message === 'object' ? data.message : data;
+  const sid = [envelope, ev, data, message].map((obj) => obj.session_id || obj.sessionId || obj.sessionID
+    || obj.chat_id || obj.chatId || obj.thread_id || obj.threadId).find((id) => typeof id === 'string' && id.trim())?.trim();
+  if (sid && !state.piSessionFile && sid !== state.parentId) {
+    state.sessionId = sid;
+    journal.setIdentity(sid);
   }
-  if (ev.type === 'assistant' && ev.message) {
-    const content = ev.message.content;
-    if (typeof content === 'string' && content) {
-      journal.completeMessage(`${state.id}-msg-${++state.msgSeq}`, content);
-      return true;
+  if (state.id === 'pi' && ingestPiEvent(ev, journal, state)) return;
+  const type = ev.type || data.type || '';
+  const usage = data.usage ?? message.usage ?? data.stats ?? data.tokens ?? data.usageMetadata
+    ?? (type === 'assistant.usage' ? data : undefined);
+  recordTokenUsage(usage, journal, data.apiCallId || (message === data ? undefined : message.id));
+  if (type === 'error' || type === 'session.error' || (type === 'result' && (ev.is_error || ev.error || ev.status === 'error'))) {
+    state.resultError = String(data.error?.message || data.error || data.message || data.result || 'CLI reported error.');
+    return;
+  }
+  if (type === 'result') {
+    const result = data.result || data.text;
+    if (typeof result === 'string' && result.trim()) state.resultText = result.trim();
+    return;
+  }
+  if (/(?:^|[._])(?:tool(?:[._]|$)|command(?:[._]|$))/.test(type) || type.startsWith('tool_execution')) {
+    state.started = true;
+    recordToolEvent(data, journal, state);
+    return;
+  }
+  if (message.role === 'tool') {
+    recordToolEvent(message, journal, state);
+    return;
+  }
+  if (type === 'user' || message.role === 'user') {
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block?.type === 'tool_result') recordToolEvent(block, journal, state);
     }
-    if (Array.isArray(content)) {
-      const text = content.filter((b) => typeof b?.text === 'string').map((b) => b.text).join('\n').trim();
-      if (text) {
-        journal.completeMessage(`${state.id}-msg-${++state.msgSeq}`, text);
-        return true;
-      }
+    return;
+  }
+  const delta = data.delta;
+  const thought = data.thinking || data.reasoning || data.reasoning_content || data.reasoningText || data.thought || delta?.thinking
+    || (/reasoning|thinking|thought/.test(type) ? (data.deltaContent || data.content || data.text || delta) : null);
+  if (typeof thought === 'string' && thought) {
+    state.started = true;
+    journal.recordReasoning(`reason-${++state.msgSeq}`, thought);
+  }
+  if (/reasoning|thinking|thought/.test(type)) return;
+  const assistant = ['assistant', 'model'].includes(message.role) || ['assistant', 'assistant.message', 'assistant.message_delta',
+    'message', 'text', 'text_delta', 'content_block_delta', 'content_block_start', 'delta'].includes(type)
+    || (type === 'say' && data.say === 'text') || (!type && !message.role);
+  if (!assistant) return;
+  for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+    if (call?.function) {
+      state.started = true;
+      recordToolEvent({ ...call.function, id: call.id }, journal, state);
     }
   }
-  if (ev.type === 'tool_use' || ev.type === 'command') {
-    const cmd = ev.command || ev.input?.command || ev.parameters?.command;
-    if (cmd) journal.recordCommand(String(ev.id || `cmd-${++state.msgSeq}`), String(cmd), ev.exit_code ?? null, String(ev.output || ''));
-    return true;
+  const streamId = data.messageId || data.message_id || message.id || `${state.id}-stream`;
+  const chunk = typeof delta === 'string' ? delta : delta?.text || data.deltaContent;
+  if (typeof chunk === 'string' && chunk) {
+    state.started = true;
+    state.streamId = streamId;
+    journal.appendDelta(streamId, chunk);
+    return;
   }
-  if (ev.type === 'result') {
-    if (typeof ev.result === 'string' && ev.result.trim()) state.resultText = ev.result.trim();
-    else if (typeof ev.text === 'string' && ev.text.trim()) state.resultText = ev.text.trim();
-    if (ev.is_error || ev.error) state.resultError = String(ev.error?.message || ev.error || 'CLI reported error.');
-    return true;
+  const content = message.content ?? data.content_block ?? data.text ?? (type === 'message' ? data.message : undefined);
+  const blocks = Array.isArray(content) ? content : [content];
+  const text = [];
+  for (const block of blocks) {
+    if (typeof block === 'string') text.push(block);
+    else if (block?.type === 'text') text.push(block.text);
+    else if (['thinking', 'reasoning', 'think'].includes(block?.type)) journal.recordReasoning(`reason-${++state.msgSeq}`, block.thinking || block.think || block.text);
+    else if (block?.type === 'tool_use' || block?.type === 'tool_call') recordToolEvent(block, journal, state);
   }
-  const textCandidate = typeof ev.text === 'string' ? ev.text
-    : (typeof ev.content === 'string' ? ev.content
-      : (typeof ev.message === 'string' ? ev.message : ''));
-  if (textCandidate) {
-    journal.completeMessage(`${state.id}-msg-${++state.msgSeq}`, textCandidate);
-    return true;
+  if (blocks.some(Boolean)) state.started = true;
+  if (text.length) {
+    const id = state.streamId || message.id || data.messageId || data.message_id || `${state.id}-msg-${++state.msgSeq}`;
+    journal.completeMessage(id, text.join('\n'));
+    state.streamId = null;
   }
-  return false;
 }
 
 export function createDeclarativeRunner(spec) {
@@ -188,8 +292,15 @@ export function createDeclarativeRunner(spec) {
     steer: false,
     askGemini: false,
     boardMcp: false,
-    osSandbox: false,
-    resume: Boolean(spec.resume),
+    osSandbox: spec.readOnly === 'os_sandbox',
+    resume: true,
+    fork: Boolean(spec.fork),
+    interrupt: true,
+    readOnly: spec.readOnly,
+    effort: Boolean(spec.effort),
+    reconcile: false,
+    structuredOutput: true,
+    usage: true,
   });
 
   return {
@@ -256,13 +367,43 @@ export function createDeclarativeRunner(spec) {
         model,
         sandbox,
         timeoutSec,
-        threadId: runnerSessionId || threadId,
+        threadId: ctx.nativeFork?.id ? null : runnerSessionId || threadId,
         onIdentity,
       });
 
       const invocation = resolveExecutableInvocation(cliPath, { env });
       const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
-      const args = spec.buildArgs({ model, sandbox, runnerSessionId, gatewayUrl: cleanGateway });
+      const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
+      const canFork = capabilities.fork && supports(/--fork-session\b/);
+      const fork = canFork && ctx.nativeFork?.id ? ctx.nativeFork : null;
+      const level = String(ctx.effort || '').toLowerCase();
+      const effortArgs = level && spec.effort ? spec.effort(level, supports) : [];
+      const meta = setRunnerRuntimeMeta(journal, {
+        transport: 'cli', appliedEffort: effortArgs.length ? level : null,
+        appliedReadOnly: sandbox === 'read-only' ? capabilities.readOnly : null,
+        forkMode: journal.record.fork_mode ?? null,
+        runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: canFork },
+      });
+      if (ctx.nativeFork?.id && !fork) {
+        meta.forkMode = 'summary_fallback';
+        setRunnerRuntimeMeta(journal, meta);
+        await ctx.onForkMode?.(meta.forkMode);
+      }
+      let resumeId = ctx.nativeFork?.id ? null : runnerSessionId;
+      if (spec.id === 'pi' && !resumeId && (sessionId || sessionsDir)) {
+        const dir = resolve(sessionsDir || dirname(runFile), 'pi-sessions');
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const key = sessionId ? createHash('sha256').update(sessionId).digest('hex') : randomUUID();
+        resumeId = join(dir, key + '.jsonl');
+      }
+      // Kimi's print protocol emits chat messages without the native session ID.
+      // Its --session option creates the supplied ID on the first turn.
+      if (spec.id === 'kimi' && !resumeId && sessionId && supports(/--session\b/)) resumeId = randomUUID();
+      if (['pi', 'kimi'].includes(spec.id) && resumeId) journal.setIdentity(resumeId);
+      const turnPrompt = String(fork?.prompt ?? prompt ?? '');
+      const args = spec.buildArgs({ model, sandbox, runnerSessionId: resumeId, gatewayUrl: cleanGateway,
+        supports, fork, prompt: turnPrompt });
+      args.push(...effortArgs);
       const token = String(apiKey || '').trim() || 'gempt-local';
       const childEnv = buildRunnerBaseEnv({
         env,
@@ -307,7 +448,8 @@ export function createDeclarativeRunner(spec) {
 
       let timedOut = false;
       let stderr = '';
-      const parseState = { id: spec.id, msgSeq: 0, resultText: '', resultError: '', piTurnIndex: 0, piMessages: [] };
+      const parseState = { id: spec.id, msgSeq: 0, resultText: '', resultError: '', piTurnIndex: 0, piMessages: [],
+        shellTools: new Set(), parentId: fork?.id, piSessionFile: spec.id === 'pi' && resumeId };
       const timer = scheduleTimeout(() => {
         timedOut = true;
         terminateProcessTree(child);
@@ -322,19 +464,18 @@ export function createDeclarativeRunner(spec) {
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (!ingestStructuredLine(parsed, journal, parseState) && spec.id !== 'pi') {
-            journal.appendDelta(`${spec.id}-raw`, `${trimmed}\n`);
-          }
-        } catch {
+        let parsed;
+        try { parsed = JSON.parse(trimmed); } catch {
+          parseState.started = true;
           journal.appendDelta(`${spec.id}-raw`, `${trimmed}\n`);
+          return;
         }
+        ingestStructuredLine(parsed, journal, parseState);
       });
 
       child.stdin.on('error', () => {});
       // Pi consumes piped prompts only after EOF. Keeping prompts on stdin also avoids argv limits.
-      child.stdin.end(String(prompt || ''));
+      child.stdin.end(spec.id === 'grok' ? '' : turnPrompt);
 
       const exitResult = await new Promise((resolveExit, rejectExit) => {
         child.once('error', (err) => {
@@ -357,6 +498,24 @@ export function createDeclarativeRunner(spec) {
         journal.finish('failed', msg);
         throw new Error(msg);
       }
+      if (fork && !parseState.started && !parseState.resultText && exitResult.code !== null
+        && (!parseState.sessionId || exitResult.code !== 0 || parseState.resultError)) {
+        meta.forkMode = 'summary_fallback';
+        setRunnerRuntimeMeta(journal, meta);
+        journal.save(true);
+        await ctx.onForkMode?.(meta.forkMode);
+        return this.runTurn({ ...ctx, nativeFork: null, runnerSessionId: null, threadId: null });
+      }
+      if (fork && !parseState.sessionId) {
+        const detail = 'Grok did not return a new forked session ID.';
+        journal.finish('failed', detail);
+        throw new Error(detail);
+      }
+      if (fork) {
+        meta.forkMode = 'native';
+        setRunnerRuntimeMeta(journal, meta);
+        await ctx.onForkMode?.(meta.forkMode);
+      }
       if (exitResult.code !== 0 || parseState.resultError) {
         const detail = parseState.resultError || stderr.trim()
           || `${spec.label} exited with code ${exitResult.code ?? exitResult.signal}`;
@@ -375,6 +534,7 @@ export function createDeclarativeRunner(spec) {
       journal.finish('completed');
 
       return {
+        ...meta,
         threadId: journal.getThreadId(),
         runnerSessionId: journal.getRunnerSessionId(),
         turnId: journal.getTurnId(),
