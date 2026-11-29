@@ -1618,6 +1618,7 @@ test('local turn errors interrupt, while transport loss probes without cancellin
 test('expired connecting runs and persisted terminal events reconcile without a remote hold', () => {
   const expired = { source: 'magpie_exec', state: 'running', deadline: 1 };
   assert.equal(reconcileRunState({ ...expired }).state, 'failed');
+  assert.equal(reconcileRunState({ ...expired, state: 'outcome_unknown' }).state, 'failed');
   for (const [pid, message] of [[2_147_483_000, /exited before connecting/], [process.pid, /timed out connecting/]]) {
     const run = reconcileRunState({ ...expired, pid, progress: { phase: 'connecting' } });
     assert.equal(run.state, 'failed');

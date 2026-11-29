@@ -228,7 +228,7 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
 }
 
 export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
-  if (record.remote_turn_unconfirmed && !runnerCanReconcile(record)) {
+  if ((record.remote_turn_unconfirmed || record.state === 'outcome_unknown') && !runnerCanReconcile(record)) {
     record.state = 'failed';
     record.error = (record.cli || 'Codex') + ' worker exited without saving its result.';
     record.pending_tool_call = null;
