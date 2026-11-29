@@ -1,20 +1,20 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { normalizeUsage, cacheHitRatio } from '../token-usage.mjs';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
   cliSupportsFlag,
   findExecutable,
   resolveExecutableInvocation,
-  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
   createRunJournal,
+  TurnInterrupted,
   getBoardMcpSpec,
   isRunInterruptRequested,
   markRunInterruptRequested,
@@ -165,7 +165,8 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
     } else if (type === 'session.idle' || (type === 'session.status' && props?.status?.type === 'idle')) {
       onIdle?.();
     } else if (type === 'session.error') {
-      onError?.(new Error(String(props?.error?.message || props?.error || 'OpenCode session error.')));
+      const detail = String(props?.error?.data?.message || props?.error?.message || props?.error?.name || 'OpenCode session error.');
+      onError?.(props?.error?.name === 'MessageAbortedError' ? new TurnInterrupted(detail) : new Error(detail));
     }
   };
 
@@ -223,13 +224,14 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     }
   }
 
+  let messageInFlight = false;
   try {
     const inspect = ctx.sandbox === 'read-only';
     const agent = inspect ? { agent: 'plan' } : {};
-    const meta = setRunnerRuntimeMeta(journal, {
+    const meta = journal.setRuntimeMeta({
       transport: 'serve', appliedEffort: ctx.effort || null,
       appliedReadOnly: inspect ? 'permission_deny' : null, forkMode: journal.record.fork_mode ?? null,
-      runtimeCapabilities: { steer: true, interrupt: true, reconcile: true, fork: true },
+      runtimeCapabilities: { ...opencodeRunner.capabilities },
     });
     let ocSessionId = ctx.nativeFork?.id ? '' : ctx.runnerSessionId || '';
     let prompt = ctx.prompt;
@@ -249,7 +251,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
         prompt = ctx.nativeFork.prompt ?? prompt;
       }
       meta.forkMode = ocSessionId ? 'native' : 'summary_fallback';
-      setRunnerRuntimeMeta(journal, meta);
+      journal.setRuntimeMeta(meta);
       await ctx.onForkMode?.(meta.forkMode);
     } else if (ocSessionId) {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -291,7 +293,11 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     }
 
     journal.record.server_url = baseUrl;
-    journal.setIdentity(ocSessionId, undefined, { server_url: baseUrl, session_id: ocSessionId, message_started_at: Date.now() });
+    // OpenCode sorts native IDs by a six-byte timestamp/sequence prefix.
+    const prefix = BigInt.asUintN(48, BigInt(Date.now()) << 12n).toString(16).padStart(12, '0');
+    const messageId = 'msg_' + prefix + randomBytes(7).toString('hex');
+    journal.setIdentity(ocSessionId, undefined, { server_url: baseUrl, session_id: ocSessionId,
+      message_id: messageId, message_started_at: Date.now() });
 
     let resolveIdle;
     let rejectStream;
@@ -322,11 +328,13 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
 
     try {
       const messagePayload = {
+        messageID: messageId,
         ...(inspect ? inspectMessageOptions : {}),
         ...(ctx.effort ? { variant: ctx.effort } : {}),
         parts: [{ type: 'text', text: String(prompt || '') }],
         ...(ctx.model ? { model: { providerID: 'magpie', modelID: ctx.model } } : {}),
       };
+      messageInFlight = true;
       const msgRes = await fetch(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -334,6 +342,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
         signal: abortController.signal,
       });
       if (!msgRes.ok) {
+        if (msgRes.status < 500) messageInFlight = false;
         const errBody = await msgRes.text().catch(() => '');
         throw new Error(`OpenCode POST /session/${ocSessionId}/message failed (${msgRes.status}): ${errBody}`);
       }
@@ -342,6 +351,12 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       const ct = String(msgRes.headers.get('content-type') || '');
       if (ct.includes('application/json')) {
         const data = await msgRes.json().catch(() => null);
+        if (data?.info?.error) {
+          messageInFlight = false;
+          const { name, message, data: detail } = data.info.error;
+          const reason = detail?.message || message || name || 'OpenCode session failed.';
+          throw name === 'MessageAbortedError' ? new TurnInterrupted(reason) : new Error(reason);
+        }
         if (data?.info?.tokens) journal.recordUsage(data.info.tokens, data.info.id);
         if (data?.usage) journal.recordUsage(data.usage);
         responseText = extractPartsText(data?.parts) || String(data?.text || '');
@@ -358,17 +373,16 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
         : [idlePromise, streamClosed]);
       abortController.signal.throwIfAborted();
       if (streamError && !responseText) throw streamError;
+      messageInFlight = false;
       abortController.abort();
       await streamClosed;
 
       if (isRunInterruptRequested(journal.directory)) {
-        journal.finish('interrupted', 'OpenCode turn interrupted.');
         throw new TurnInterrupted('OpenCode turn interrupted.');
       }
 
       const finalText = responseText || journal.getText();
       if (!finalText) {
-        journal.finish('failed', 'OpenCode finished without an assistant message.');
         throw new Error('OpenCode finished without an assistant message.');
       }
       journal.finish('completed');
@@ -390,9 +404,13 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       abortController.signal.removeEventListener('abort', onAbort);
     }
   } catch (err) {
-    if (isRunInterruptRequested(journal.directory)) {
+    if (err instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
       journal.finish('interrupted', 'OpenCode turn interrupted.');
       throw new TurnInterrupted('OpenCode turn interrupted.');
+    }
+    // A disconnected client cannot establish that an independently owned server stopped.
+    if (externalUrl && messageInFlight) {
+      throw Object.assign(err, { remoteTurnUnconfirmed: true });
     }
     if (abortController.signal.aborted && abortController.signal.reason instanceof Error) {
       journal.finish('failed', abortController.signal.reason.message);
@@ -414,11 +432,13 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
   const supports = (flag) => cliSupportsFlag(cliPath, flag, ['run'], { env: ctx.env, cwd: ctx.cwd });
   const canFork = supports(/--fork\b(?!-)/);
   const fork = canFork && ctx.nativeFork?.id ? ctx.nativeFork : null;
-  const appliedEffort = ctx.effort && supports(/--variant\b/) ? ctx.effort : null;
-  const meta = setRunnerRuntimeMeta(journal, {
+  const canSetEffort = supports(/--variant\b/);
+  const appliedEffort = canSetEffort && ctx.effort || null;
+  const meta = journal.setRuntimeMeta({
     transport: 'cli', appliedEffort, appliedReadOnly: ctx.sandbox === 'read-only' ? 'permission_deny' : null,
     forkMode: journal.record.fork_mode ?? null,
-    runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: canFork },
+    runtimeCapabilities: { ...opencodeRunner.capabilities, persistent: false,
+      steer: false, reconcile: false, effort: canSetEffort, fork: canFork },
   });
   if (ctx.sandbox === 'read-only' && supports(/--agent\b/)) args.push('--agent', 'plan');
   if (appliedEffort) args.push('--variant', appliedEffort);
@@ -426,7 +446,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
   if (fork) args.push('--session', fork.id, '--fork');
   else if (ctx.nativeFork?.id) {
     meta.forkMode = 'summary_fallback';
-    setRunnerRuntimeMeta(journal, meta);
+    journal.setRuntimeMeta(meta);
     await ctx.onForkMode?.(meta.forkMode);
   } else if (ctx.runnerSessionId) args.push('--session', String(ctx.runnerSessionId));
 
@@ -468,6 +488,8 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
       if (ev.delta || ev.text) started = true;
       if (ev.type === 'text' && typeof ev.part?.text === 'string') {
         journal.completeMessage(ev.part.id || `oc-run-${++msgSeq}`, ev.part.text);
+      } else if (ev.type === 'reasoning' && ev.part?.text) {
+        journal.recordReasoning(ev.part.id || `oc-reason-${++msgSeq}`, ev.part.text);
       } else if (ev.type === 'step_finish' && ev.part?.tokens) {
         journal.recordUsage(ev.part.tokens, ev.part.id);
       } else if (typeof ev.text === 'string' && ev.text) {
@@ -506,8 +528,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
   }
   if (fork && !started && exitResult.code !== null && (!childSessionId || exitResult.code !== 0)) {
     meta.forkMode = 'summary_fallback';
-    setRunnerRuntimeMeta(journal, meta);
-    journal.save(true);
+    journal.setRuntimeMeta(meta);
     await ctx.onForkMode?.(meta.forkMode);
     return opencodeRunner.runTurn({ ...ctx, runnerSessionId: null, threadId: null, nativeFork: null,
       env: { ...(ctx.env ?? process.env), GEMPT_OPENCODE_FORCE_RUN: '1' } });
@@ -519,7 +540,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
   }
   if (fork) {
     meta.forkMode = 'native';
-    setRunnerRuntimeMeta(journal, meta);
+    journal.setRuntimeMeta(meta);
     await ctx.onForkMode?.(meta.forkMode);
   }
   if (exitResult.code !== 0) {
@@ -638,13 +659,15 @@ export const opencodeRunner = {
   },
 
   canReconcile(record) {
-    return record?.transport === 'serve' && Boolean(record.server_url && record.runner_session_id);
+    return (record?.transport ?? 'serve') === 'serve' && Boolean(
+      (record.server_url || record.runner_meta?.server_url) && (record.runner_session_id || record.runner_meta?.session_id));
   },
 
   async probeTurn(record, opts = {}) {
-    const baseUrl = record?.server_url;
-    const sessionId = record?.runner_session_id;
-    if (record?.transport !== 'serve' || !baseUrl || !sessionId) return null;
+    if (!this.canReconcile(record)) return null;
+    const baseUrl = record.server_url || record.runner_meta.server_url;
+    const sessionId = record.runner_session_id || record.runner_meta.session_id;
+    const turnId = record.turn_id || record.progress?.turn_id;
     const signal = AbortSignal.timeout(3000);
     const get = (path) => (opts.fetch || fetch)(baseUrl.replace(/\/+$/, '') + path, { signal });
     try {
@@ -655,9 +678,7 @@ export const opencodeRunner = {
       }
       const status = (await statusResponse.json())?.[sessionId];
       const type = status?.type || status;
-      if (['busy', 'running', 'retry'].includes(type)) return { status: 'running' };
-      if (['error', 'failed'].includes(type)) return { status: 'failed', error: status.error?.message || status.message || 'OpenCode session failed.' };
-      if (type && !['idle', 'completed'].includes(type)) return { status: 'unknown' };
+      const busy = ['busy', 'running', 'retry'].includes(type);
       // OpenCode omits idle sessions from its status map. Only the last message can settle this turn.
       const messages = await get(`/session/${encodeURIComponent(sessionId)}/message`);
       if (!messages.ok) {
@@ -667,16 +688,29 @@ export const opencodeRunner = {
       const history = await messages.json();
       const last = Array.isArray(history) && history.at(-1);
       const info = last?.info ?? last;
-      if (info?.role !== 'assistant' || info.time?.created < record.runner_meta?.message_started_at) return { status: 'unknown' };
+      const messageId = record.runner_meta?.message_id;
+      if (messageId) {
+        const parent = info?.role === 'user' ? info.id : info?.parentID;
+        if (parent !== messageId) return { status: 'unknown' };
+        if (busy) return { status: 'running', turnId };
+      } else {
+        // Legacy sessions have only a timestamp. Never abort a busy session on that basis.
+        const start = record.runner_meta?.message_started_at;
+        if (busy || !Number.isFinite(start) || !Number.isFinite(info?.time?.created)
+            || info.time.created < start) return { status: 'unknown' };
+      }
+      if (['failed', 'error'].includes(type)) return { status: 'failed', turnId,
+        error: status.error?.message || status.message || 'OpenCode session failed.' };
+      if ((type && !['idle', 'completed'].includes(type)) || info?.role !== 'assistant') return { status: 'unknown' };
       if (info.error) {
         const error = String(info.error.data?.message || info.error.message || info.error.name || info.error);
-        return { status: info.error.name === 'MessageAbortedError' ? 'interrupted' : 'failed', error };
+        return { status: info.error.name === 'MessageAbortedError' ? 'interrupted' : 'failed', turnId, error };
       }
       const text = extractPartsText(last.parts) || last.text;
       if (!text || (info.time && !info.time.completed)) return { status: 'unknown' };
       const usage = normalizeUsage(info.tokens || last.usage || {});
       if (Object.keys(usage).length) usage.cache_hit_ratio = cacheHitRatio(usage);
-      return { status: 'completed', text, usage };
+      return { status: 'completed', turnId, text, ...(Object.keys(usage).length ? { usage } : {}) };
     } catch {
       return null;
     }
@@ -720,14 +754,15 @@ export const opencodeRunner = {
 
   async interrupt(record, { runDir, settleTurn } = {}) {
     const unconfirmed = Boolean(record.remote_turn_unconfirmed);
-    if (!unconfirmed && runDir) markRunInterruptRequested(runDir);
     const serverUrl = record?.server_url || record?.runner_meta?.server_url;
     const ocSessionId = record?.runner_session_id || record?.runner_meta?.session_id;
+    const external = Boolean(serverUrl && !record.runner_pid);
+    if (!unconfirmed && !external && runDir) markRunInterruptRequested(runDir);
     const receipt = { ok: true, run_id: record.run_id, session_id: record.session_id, cli: this.id };
     const settleTerminal = async (evidence) => {
       if (!['completed', 'failed', 'interrupted'].includes(evidence?.status)) return false;
-      await settleTurn?.(evidence, { interruptConfirmed: true });
-      return true;
+      const settled = await settleTurn?.(evidence, { interruptConfirmed: true });
+      return Boolean(settled && !settled.remote_turn_unconfirmed);
     };
     if (unconfirmed) {
       const evidence = await this.probeTurn(record);
@@ -743,9 +778,10 @@ export const opencodeRunner = {
           signal: AbortSignal.timeout(3000),
         });
         await res.body?.cancel();
-        if (!res.ok && unconfirmed) throw new Error(`OpenCode abort failed (${res.status}).`);
+        if (!res.ok && (external || unconfirmed)) throw new Error(`OpenCode abort failed (${res.status}).`);
+        if (external && !unconfirmed && runDir) markRunInterruptRequested(runDir);
       } catch (err) {
-        if (unconfirmed) throw Object.assign(new Error('Remote OpenCode abort failed.', { cause: err }), { status: 503 });
+        if (external || unconfirmed) throw Object.assign(new Error('Remote OpenCode abort failed.', { cause: err }), { status: 503 });
       }
     }
     if (unconfirmed) {

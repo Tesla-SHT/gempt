@@ -266,18 +266,6 @@ export function cliSupportsFlag(binPath, flagPattern, subcommandArgs = [], opts 
   return typeof flagPattern === 'string' && help.text.includes(flagPattern);
 }
 
-export function setRunnerRuntimeMeta(journal, meta) {
-  Object.assign(journal.record, {
-    transport: meta.transport,
-    applied_effort: meta.appliedEffort,
-    applied_read_only: meta.appliedReadOnly,
-    runtime_capabilities: meta.runtimeCapabilities,
-    fork_mode: meta.forkMode,
-  });
-  journal.setRuntimeMeta?.(meta);
-  return meta;
-}
-
 export function buildRunnerBaseEnv({
   env = process.env,
   gatewayUrl = '',

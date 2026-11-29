@@ -1160,14 +1160,15 @@ export function createExecutionTools({
           }
         }
 
-        const requestedSandbox = args.sandbox || hostDefaultSandbox;
+        const sandbox = args.access === 'inspect' ? 'read-only' : args.sandbox;
+        const requestedSandbox = sandbox || hostDefaultSandbox;
         const sandboxUpgraded = Boolean(allowSandboxUpgrade && priorSession?.sandbox === 'read-only'
           && ['workspace-write', 'danger-full-access'].includes(requestedSandbox));
         const ceiling = priorSession && !sandboxUpgraded && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[hostDefaultSandbox]
           ? priorSession.sandbox : hostDefaultSandbox;
         let effectiveSandbox = ceiling;
-        if (args?.sandbox) {
-          const reqSbx = String(args.sandbox).trim();
+        if (sandbox) {
+          const reqSbx = String(sandbox).trim();
           if (!VALID_SANDBOXES.includes(reqSbx)) {
             throw new Error(`Invalid sandbox '${reqSbx}'. Expected one of: ${VALID_SANDBOXES.join(', ')}.`);
           }

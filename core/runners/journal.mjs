@@ -5,7 +5,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveNodeExecutable } from '../node-executable.mjs';
-import { saveRun } from '../runs.mjs';
+import { saveRun } from '../run-journal.mjs';
+
+export class TurnInterrupted extends Error {}
 
 const BOARD_MCP_PATH = fileURLToPath(new URL('../board-mcp.mjs', import.meta.url));
 
@@ -149,6 +151,7 @@ export function createRunJournal({
       if (meta[key] !== undefined) record[field] = meta[key];
     }
     save(true);
+    return meta;
   };
 
   const setRunnerPid = (pid) => {

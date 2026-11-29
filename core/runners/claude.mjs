@@ -1,18 +1,17 @@
 import { scheduleTimeout } from '../timeout.mjs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
   cliSupportsFlag,
   findExecutable,
   resolveExecutableInvocation,
-  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
   createBoardMcpConfigFile,
   createRunJournal,
+  TurnInterrupted,
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
@@ -118,24 +117,20 @@ export const claudeRunner = {
     ];
     if (model) args.push('--model', model);
     const level = String(ctx.effort || '').toLowerCase();
-    const appliedEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(level)
-      && cliSupportsFlag(cliPath, /--effort\b/, [], { cwd, env }) ? level : null;
+    const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
+    const canSetEffort = supports(/--effort\b/);
+    const appliedEffort = canSetEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(level) ? level : null;
     if (appliedEffort) args.push('--effort', appliedEffort);
-    let fork = ctx.nativeFork;
-    if (fork) {
-      const help = spawnSync(invocation.command, invocation.buildArgs(['--help']), {
-        cwd, env, encoding: 'utf8', windowsHide: true, timeout: 5000, ...invocation.options,
-      });
-      if (help.status !== 0 || !/--resume\b/.test(help.stdout) || !/--fork-session\b/.test(help.stdout)) fork = null;
-    }
-    const meta = setRunnerRuntimeMeta(journal, {
+    const canFork = supports(/--resume\b/) && supports(/--fork-session\b/);
+    const fork = canFork && ctx.nativeFork;
+    const meta = journal.setRuntimeMeta({
       transport: 'cli', appliedEffort, appliedReadOnly: sandbox === 'read-only' ? 'plan_mode' : null,
       forkMode: journal.record.fork_mode ?? null,
-      runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: Boolean(fork) || !ctx.nativeFork },
+      runtimeCapabilities: { ...this.capabilities, effort: canSetEffort, fork: canFork },
     });
     if (ctx.nativeFork && !fork) {
       meta.forkMode = 'summary_fallback';
-      setRunnerRuntimeMeta(journal, meta);
+      journal.setRuntimeMeta(meta);
       await ctx.onForkMode?.('summary_fallback');
     }
     if (fork) {
@@ -205,7 +200,7 @@ export const claudeRunner = {
         const id = ev.session_id.trim();
         if (fork && id !== fork.id && journal.record.fork_mode !== 'native') {
           meta.forkMode = 'native';
-          setRunnerRuntimeMeta(journal, meta);
+          journal.setRuntimeMeta(meta);
           forkRecorded = ctx.onForkMode?.('native');
           forkRecorded?.catch(() => {});
         }
@@ -216,6 +211,8 @@ export const claudeRunner = {
         const delta = ev.event.delta;
         if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
           journal.appendDelta('claude-stream', delta.text);
+        } else if (delta?.type === 'thinking_delta') {
+          journal.recordReasoning(`reason-${++msgCounter}`, delta.thinking);
         }
         return;
       }
@@ -308,9 +305,8 @@ export const claudeRunner = {
     if (exitResult.code !== 0 || resultIsError) {
       const detail = resultText || stderr.trim() || `Claude exited with code ${exitResult.code ?? exitResult.signal}`;
       if (fork && !assistantStarted && exitResult.code !== null) {
-        journal.record.fork_mode = 'summary_fallback';
+        journal.setRuntimeMeta({ forkMode: 'summary_fallback' });
         await ctx.onForkMode?.('summary_fallback');
-        journal.save(true);
         return this.runTurn({ ...ctx, nativeFork: null, threadId: null, runnerSessionId: null });
       }
       journal.finish('failed', detail);

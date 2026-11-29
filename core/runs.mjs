@@ -14,7 +14,7 @@ import { readHostContext } from './host-context.mjs';
 import { atomicJson, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
-import { turnEvidence } from './run-journal.mjs';
+import { saveRun, turnEvidence } from './run-journal.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { resolveImplicitSwarmId, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
@@ -114,17 +114,7 @@ export function runDirectory(runId, sessionsDir) {
   return join(resolveSessionsDir(sessionsDir), 'runs', runId);
 }
 
-export function saveRun(file, record) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      atomicJson(file, record);
-      return;
-    } catch (error) {
-      if (attempt === 4 || process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
-      Atomics.wait(readRetry, 0, 0, 20);
-    }
-  }
-}
+export { saveRun };
 
 // Commit final identity before exposing a terminal receipt to waiters or recovery readers.
 export function saveCompletedRun(file, record, sessionsDir) {
@@ -174,7 +164,12 @@ function applyTerminal(record, turn, evidence = {}) {
   if (record.state === 'finished') {
     const text = turn.items?.filter((item) => item.type === 'agentMessage').map((item) => item.text).filter(Boolean).join('\n\n')
       || turn.text || evidence.text || record.result?.text || record.progress.last_message || '';
-    record.result = { cli: record.cli || 'codex', model: record.model, ...record.result, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
+    record.result = { cli: record.cli || 'codex', model: record.model, ...record.result,
+      transport: record.transport ?? record.result?.transport,
+      applied_effort: record.applied_effort ?? record.result?.applied_effort ?? null,
+      applied_read_only: record.applied_read_only ?? record.result?.applied_read_only ?? null,
+      runtime_capabilities: runtimeCapabilities(record), native_session_id: nativeSessionId(record),
+      runner_session_id: record.runner_session_id, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
       text, usage: evidence.usage ?? turn.usage ?? record.result?.usage ?? record.progress.token_usage ?? {} };
     delete record.error;
   } else {
@@ -692,7 +687,8 @@ export async function dispatchRun(args, {
       }
       upsertRunLineage({ run_id: id, session_id: prior?.session_id || sessionId, swarm_id: record.swarm_id,
         worker_name: record.swarm_agent, parent_run_id: swarmFork?.parentRunId,
-        parent_worker: swarmFork?.parentWorker, parent_native_session_id: swarmFork?.source?.id, parent_cli: swarmFork?.source?.cli,
+        parent_worker: swarmFork?.parentWorker, parent_native_session_id: swarmFork?.source?.native_session_id || swarmFork?.source?.id,
+        parent_cli: swarmFork?.source?.cli,
         cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
         model: args.model || prior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
         created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions });

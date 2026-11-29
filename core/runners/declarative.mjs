@@ -5,18 +5,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
   cliSupportsFlag,
   findExecutable,
   isUsableCopilotExecutable,
   resolveExecutableInvocation,
-  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
   createRunJournal,
+  TurnInterrupted,
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
@@ -64,7 +63,7 @@ export const DECLARATIVE_SPECS = [
     effort: (level, supports) => {
       const off = ['none', 'off'].includes(level);
       const flag = off ? '--no-thinking' : '--thinking';
-      return supports(flag) ? [flag] : [];
+      return supports(off ? /--no-thinking\b(?!-)/ : /--thinking\b(?!-)/) ? [flag] : [];
     },
     buildArgs: ({ model, sandbox, runnerSessionId }) => ['--print', '--output-format', 'stream-json',
       ...(model ? ['--model', model] : []), ...(sandbox === 'read-only' ? ['--plan'] : []),
@@ -218,6 +217,7 @@ function ingestStructuredLine(envelope, journal, state) {
   const type = ev.type || data.type || '';
   const usage = data.usage ?? message.usage ?? data.stats ?? data.tokens ?? data.usageMetadata
     ?? (type === 'assistant.usage' ? data : undefined);
+  if (usage || message.role === 'tool') state.started = true;
   recordTokenUsage(usage, journal, data.apiCallId || (message === data ? undefined : message.id));
   if (type === 'error' || type === 'session.error' || (type === 'result' && (ev.is_error || ev.error || ev.status === 'error'))) {
     state.resultError = String(data.error?.message || data.error || data.message || data.result || 'CLI reported error.');
@@ -374,22 +374,26 @@ export function createDeclarativeRunner(spec) {
       const invocation = resolveExecutableInvocation(cliPath, { env });
       const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
       const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
-      const canFork = capabilities.fork && supports(/--fork-session\b/);
+      const structuredOutput = !['grok', 'copilot'].includes(spec.id) || supports(/--output-format\b/);
+      const canResume = structuredOutput && (spec.id !== 'kimi' || supports(/--session\b(?!-)/));
+      const canFork = structuredOutput && capabilities.fork && supports(/--fork-session\b/);
       const fork = canFork && ctx.nativeFork?.id ? ctx.nativeFork : null;
       const level = String(ctx.effort || '').toLowerCase();
       const effortArgs = level && spec.effort ? spec.effort(level, supports) : [];
-      const meta = setRunnerRuntimeMeta(journal, {
-        transport: 'cli', appliedEffort: effortArgs.length ? level : null,
+      const meta = journal.setRuntimeMeta({
+        transport: 'cli', appliedEffort: effortArgs.length
+          ? (spec.id === 'kimi' ? (effortArgs.includes('--thinking') ? 'on' : 'off') : level) : null,
         appliedReadOnly: sandbox === 'read-only' ? capabilities.readOnly : null,
         forkMode: journal.record.fork_mode ?? null,
-        runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: canFork },
+        runtimeCapabilities: { ...capabilities, fork: canFork, resume: canResume, structuredOutput, usage: structuredOutput,
+          effort: Boolean(spec.effort?.('high', supports).length || effortArgs.length) },
       });
       if (ctx.nativeFork?.id && !fork) {
         meta.forkMode = 'summary_fallback';
-        setRunnerRuntimeMeta(journal, meta);
+        journal.setRuntimeMeta(meta);
         await ctx.onForkMode?.(meta.forkMode);
       }
-      let resumeId = ctx.nativeFork?.id ? null : runnerSessionId;
+      let resumeId = !canResume || ctx.nativeFork?.id ? null : runnerSessionId;
       if (spec.id === 'pi' && !resumeId && (sessionId || sessionsDir)) {
         const dir = resolve(sessionsDir || dirname(runFile), 'pi-sessions');
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -398,7 +402,7 @@ export function createDeclarativeRunner(spec) {
       }
       // Kimi's print protocol emits chat messages without the native session ID.
       // Its --session option creates the supplied ID on the first turn.
-      if (spec.id === 'kimi' && !resumeId && sessionId && supports(/--session\b/)) resumeId = randomUUID();
+      if (spec.id === 'kimi' && canResume && !resumeId && sessionId) resumeId = randomUUID();
       if (['pi', 'kimi'].includes(spec.id) && resumeId) journal.setIdentity(resumeId);
       const turnPrompt = String(fork?.prompt ?? prompt ?? '');
       const args = spec.buildArgs({ model, sandbox, runnerSessionId: resumeId, gatewayUrl: cleanGateway,
@@ -501,8 +505,7 @@ export function createDeclarativeRunner(spec) {
       if (fork && !parseState.started && !parseState.resultText && exitResult.code !== null
         && (!parseState.sessionId || exitResult.code !== 0 || parseState.resultError)) {
         meta.forkMode = 'summary_fallback';
-        setRunnerRuntimeMeta(journal, meta);
-        journal.save(true);
+        journal.setRuntimeMeta(meta);
         await ctx.onForkMode?.(meta.forkMode);
         return this.runTurn({ ...ctx, nativeFork: null, runnerSessionId: null, threadId: null });
       }
@@ -513,7 +516,7 @@ export function createDeclarativeRunner(spec) {
       }
       if (fork) {
         meta.forkMode = 'native';
-        setRunnerRuntimeMeta(journal, meta);
+        journal.setRuntimeMeta(meta);
         await ctx.onForkMode?.(meta.forkMode);
       }
       if (exitResult.code !== 0 || parseState.resultError) {

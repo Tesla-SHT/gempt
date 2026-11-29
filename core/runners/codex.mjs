@@ -2,7 +2,6 @@ import { pidAlive } from '../../magpie_plugin/lib/app-server-process.mjs';
 import {
   connectAppServer, readAppServerState, readServerTurn, terminalTurn, TERMINAL_INTERRUPT_ERR, textInput, UNAVAILABLE,
 } from '../../magpie_plugin/lib/app-server-client.mjs';
-import { runAppServer } from '../../magpie_plugin/lib/app-server-run.mjs';
 import { findExecutable } from './detect.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id || r.native_session_id;
@@ -170,6 +169,7 @@ export const codexRunner = {
   },
 
   async runTurn(ctx) {
+    const { runAppServer } = await import('../../magpie_plugin/lib/app-server-run.mjs');
     return runAppServer({
       configPath: ctx.configPath,
       env: ctx.env,

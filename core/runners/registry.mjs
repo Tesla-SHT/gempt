@@ -10,19 +10,7 @@ const ALL_RUNNERS = [
   claudeRunner,
   geminiRunner,
   ...declarativeRunners,
-].map((runner) => ({
-  ...runner,
-  capabilities: Object.freeze({
-    fork: false,
-    interrupt: true,
-    readOnly: runner.capabilities.osSandbox ? 'os_sandbox' : 'none',
-    effort: false,
-    reconcile: false,
-    structuredOutput: true,
-    usage: true,
-    ...runner.capabilities,
-  }),
-}));
+];
 
 const RUNNER_MAP = new Map(ALL_RUNNERS.map((runner) => [runner.id, runner]));
 

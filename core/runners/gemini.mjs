@@ -4,16 +4,15 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
   findExecutable,
   resolveExecutableInvocation,
-  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
   createRunJournal,
+  TurnInterrupted,
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
@@ -164,10 +163,10 @@ export const geminiRunner = {
         onIdentity,
       });
       const promptText = String(turnPrompt || '');
-      meta = setRunnerRuntimeMeta(journal, {
+      meta = journal.setRuntimeMeta({
         transport: 'cli', appliedEffort: null, appliedReadOnly: sandbox === 'read-only' ? 'plan_mode' : null,
         forkMode: journal.record.fork_mode ?? null,
-        runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: false },
+        runtimeCapabilities: { ...this.capabilities },
       });
       const useInlinePrompt = promptText.length <= 4000 && !invocation.options.windowsVerbatimArguments;
       stdinPrompt = useInlinePrompt ? '' : promptText;

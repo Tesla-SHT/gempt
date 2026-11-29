@@ -1,5 +1,5 @@
 import { deadlineForTimeout, scheduleTimeout } from '../../core/timeout.mjs';
-import { getBoardMcpSpec } from '../../core/runners/journal.mjs';
+import { getBoardMcpSpec, TurnInterrupted } from '../../core/runners/journal.mjs';
 import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -11,7 +11,7 @@ import {
 import { saveRun, toolReplyPath } from '../../core/runs.mjs';
 import { readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 
-export class TurnInterrupted extends Error {}
+export { TurnInterrupted };
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
   effort, sandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, sandboxUpgraded, interruptConfirmMs = 3000,

@@ -1,7 +1,7 @@
 import { scheduleTimeout } from '../../core/timeout.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { expandUser, resolveConfigPath } from './backend.mjs';
+import { expandUser, resolveConfigPath } from '../../core/config.mjs';
 import { openAppServerSocket } from './app-server-socket.mjs';
 
 export const UNAVAILABLE = '未检测到 Magpie 插件托管的共享 codex app-server（请先启动 Magpie 并确认 GemPT 插件已启用）。';

@@ -13,14 +13,16 @@ import { getExecutionConfig, RUNNER_IDS } from '../core/config.mjs';
 import { runSwarmOperation } from '../core/swarm-service.mjs';
 import { handleTool } from '../core/mcp-server.mjs';
 import { createBoardMcpConfigFile, getBoardMcpSpec } from '../core/runners/journal.mjs';
-import { runLiveOperation } from '../core/live-service.mjs';
+import { runLiveOperation, runSummary } from '../core/live-service.mjs';
+import { turnEvidence } from '../core/run-journal.mjs';
 import {
-  buildRunnerBaseEnv, findExecutable, getExecutableSearchDirs, resolveExecutableInvocation, terminateProcessTree,
+  buildRunnerBaseEnv, clearCliHelpCache, cliSupportsFlag, findExecutable, getExecutableSearchDirs,
+  probeCliHelp, resolveExecutableInvocation, terminateProcessTree,
 } from '../core/runners/detect.mjs';
 import {
   CLI_CHOICES, detectAvailableRunners, getRunner, listRunners, preferredRunnerForModel, resolveRunnerId,
 } from '../core/runners/registry.mjs';
-import { dispatchRun, interruptRun, readRun, runDirectory, steerRun, waitForRun } from '../core/runs.mjs';
+import { dispatchRun, interruptRun, readRun, reconcileRunState, refreshRun, runDirectory, steerRun, waitForRun } from '../core/runs.mjs';
 import { handleBoardAction, handleSwarmAction } from '../core/swarm-engine.mjs';
 import { getRunLineage, getSwarmOverview, readBoardMessages } from '../core/swarm-bus.mjs';
 import { waitForBoard } from '../core/wait.mjs';
@@ -50,6 +52,71 @@ function makeFakeBin(dir, name) {
   writeFileSync(file, process.platform === 'win32' ? '@echo off\r\necho ok\r\n' : '#!/bin/sh\necho ok\n', 'utf8');
   if (process.platform !== 'win32') chmodSync(file, 0o755);
   return file;
+}
+
+test('CLI help is cached per executable and subcommand, including failed probes, until cleared', (t) => {
+  const dir = makeTmp(t);
+  const calls = join(dir, 'help.log');
+  const cli = makeMockCli(dir, 'help', `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+    console.error('--variant');
+    process.exitCode = process.argv.includes('fail') ? 2 : 0;
+  `);
+  t.after(clearCliHelpCache);
+  assert.equal(probeCliHelp(cli, ['run']).ok, true);
+  assert.equal(cliSupportsFlag(cli, /--variant\b/, ['run']), true);
+  assert.equal(cliSupportsFlag(cli, '--missing', ['run']), false);
+  assert.equal(cliSupportsFlag(cli, '--variant', ['fail']), false);
+  assert.equal(probeCliHelp(cli, ['fail']).ok, false);
+  assert.equal(cliSupportsFlag(join(dir, 'missing'), '--variant'), false);
+  clearCliHelpCache();
+  assert.equal(cliSupportsFlag(cli, '--variant', ['run']), true);
+  assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse),
+    [['run', '--help'], ['fail', '--help'], ['run', '--help']]);
+});
+
+test('each runner imports independently and exposes its inspect route and Live controls', (t) => {
+  const keys = ['persistent', 'steer', 'askGemini', 'boardMcp', 'osSandbox', 'resume', 'fork',
+    'interrupt', 'readOnly', 'effort', 'reconcile', 'structuredOutput', 'usage'].sort();
+  for (const module of ['opencode', 'claude', 'gemini', 'declarative', 'codex', 'registry']) {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `await import('./core/runners/${module}.mjs')`],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const { id, capabilities } of listRunners()) {
+    const directory = makeTmp(t);
+    makeFakeBin(directory, getRunner(id).binaryNames[0]);
+    const route = resolveRunnerId({ access: 'inspect', env: { PATH: directory }, opts: { includeFallbackDirs: false } });
+    assert.equal(route.cli, id);
+    assert.deepEqual(Object.keys(route.info.capabilities).sort(), keys);
+    assert.deepEqual(route.info.capabilities, capabilities);
+    assert.equal(capabilities.fork, ['codex', 'opencode', 'claude', 'grok'].includes(id));
+    assert.equal(capabilities.effort, ['codex', 'opencode', 'claude', 'pi', 'kimi', 'copilot'].includes(id));
+    assert.equal(capabilities.osSandbox, ['codex', 'grok'].includes(id));
+    assert.equal(capabilities.askGemini, id === 'codex');
+    assert.equal(capabilities.boardMcp, ['codex', 'opencode', 'claude'].includes(id));
+    const remote = ['codex', 'opencode'].includes(id);
+    assert.deepEqual([capabilities.persistent, capabilities.reconcile, capabilities.steer], [remote, remote, remote]);
+    assert.deepEqual([capabilities.resume, capabilities.usage, capabilities.structuredOutput], [true, true, true]);
+    const record = { cli: id, runner_session_id: 'native', codex_thread_id: 'native', turn_id: 'turn',
+      server_url: 'http://localhost', state: 'running' };
+    const live = runSummary(record);
+    assert.deepEqual([live.can_steer, live.can_interrupt], [remote, true]);
+    const finished = runSummary({ ...record, state: 'finished' });
+    assert.deepEqual([finished.can_steer, finished.can_interrupt], [false, false]);
+  }
+});
+
+function checkReceipt(done, sessionsDir, { readOnly, effort, transport = 'cli' }) {
+  const session = JSON.parse(readFileSync(join(sessionsDir, done.session_id + '.json')));
+  for (const data of [done, done.result, session, Object.values(session.turn_details).at(-1)]) {
+    assert.deepEqual([data.applied_read_only, data.applied_effort, data.transport], [readOnly, effort, transport], done.cli);
+    assert.deepEqual(data.runtime_capabilities, done.runtime_capabilities);
+    assert.equal(Object.keys(data.runtime_capabilities).length, 13);
+  }
+  const journal = join(runDirectory(done.run_id, sessionsDir), 'events.jsonl');
+  assert.deepEqual(turnEvidence(journal, done.codex_thread_id, done.turn_id).usage, done.result.usage);
 }
 
 async function startMockGateway(t, models = ['codex/gpt-6.2-sol', 'claude/claude-sonnet-4', 'gemini/gemini-2.5-pro']) {
@@ -268,25 +335,29 @@ test('Windows batch fallback executes spaced npm.cmd and .bat paths with intact 
   }
 });
 
-test('POSIX runner termination signals both the detached runner and its child', {
-  skip: process.platform === 'win32', timeout: 5000,
-}, async (t) => {
+test('runner termination stops the detached runner and its child', { timeout: 5000 }, async (t) => {
   const worker = `process.on('SIGTERM', () => { console.log('child stopped'); process.exit(0); });
-    console.log('ready'); setInterval(() => {}, 1000);`;
+    console.log(process.pid); setInterval(() => {}, 1000);`;
   const runner = spawn(process.execPath, ['-e', `
-    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'inherit' });
+    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'inherit', windowsHide: true });
     setInterval(() => {}, 1000);
-  `], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  `], { detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = once(runner, 'close');
   t.after(() => {
     if (runner.pid && runner.signalCode === null) terminateProcessTree(runner);
     else if (runner.pid && !runner.stdout.readableEnded) terminateProcessTree(runner.pid);
   });
   const lines = createInterface({ input: runner.stdout })[Symbol.asyncIterator]();
-  assert.equal((await lines.next()).value, 'ready');
+  const childPid = Number((await lines.next()).value);
+  assert.ok(Number.isSafeInteger(childPid) && childPid > 1);
   assert.equal(terminateProcessTree(runner.pid), true);
-  assert.equal((await lines.next()).value, 'child stopped');
-  assert.deepEqual(await closed, [null, 'SIGTERM']);
+  if (process.platform === 'win32') {
+    await closed;
+    for (const pid of [runner.pid, childPid]) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } else {
+    assert.equal((await lines.next()).value, 'child stopped');
+    assert.deepEqual(await closed, [null, 'SIGTERM']);
+  }
 });
 
 test('board MCP config and spec omit empty run IDs and forward the supplied run ID', (t) => {
@@ -317,7 +388,7 @@ let stdinText = '';
 for await (const chunk of process.stdin) stdinText += chunk;
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
-  console.log('--resume ID' + (process.env.MOCK_NO_FORK ? '' : ' --fork-session'));
+  console.log('--resume ID' + (process.env.MOCK_NO_FORK ? '' : ' --effort LEVEL --fork-session'));
   process.exit(0);
 }
 if (args.includes('--fork-session') && process.env.MOCK_BAD_PARENT) {
@@ -345,6 +416,7 @@ console.log(JSON.stringify({
   message: {
     id: 'msg_1',
     content: [
+      { type: 'thinking', thinking: 'Claude reasoning' },
       { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'echo claude-ok' } },
       { type: 'tool_use', id: 'tu_2', name: 'Edit', input: { file_path: 'src/app.js' } },
       { type: 'text', text: resumeIdx >= 0 ? 'Resumed turn complete.' : 'First turn complete.' },
@@ -378,6 +450,7 @@ console.log(JSON.stringify({
   // Turn 1: inspect (read-only -> --permission-mode plan)
   const r1 = await dispatchRun({
     goal: 'Inspect repo files',
+    reasoning_effort: 'high',
     cwd,
     access: 'inspect',
     sandbox: 'read-only',
@@ -394,6 +467,9 @@ console.log(JSON.stringify({
   assert.equal(done1.result.cli, 'claude');
   assert.match(done1.result.text, /First turn complete/);
   assert.equal(done1.runner_session_id, 'claude-sess-777');
+  checkReceipt(done1, sessionsDir, { readOnly: 'plan_mode', effort: 'high' });
+  const claudeEvents = readFileSync(join(runDirectory(r1.run_id, sessionsDir), 'events.jsonl'), 'utf8');
+  assert.match(claudeEvents, /"type":"reasoning","summary":\["Claude reasoning"\]/);
   const lineage = getRunLineage(r1.run_id, { sessionsDir });
   assert.equal(lineage.protocol, 'anthropic-messages');
   assert.equal(lineage.native_session_id, done1.runner_session_id);
@@ -449,6 +525,11 @@ console.log(JSON.stringify({
     const invocation = JSON.parse(readFileSync(captureFile, 'utf8').trim().split('\n').at(-1));
     assert.match(invocation.stdinText, /Fallback board summary/);
     assert.ok(!invocation.args.includes('--resume'));
+    if (flag === 'MOCK_NO_FORK') {
+      assert.equal(result.applied_effort, null);
+      assert.equal(result.runtime_capabilities.effort, false);
+      assert.ok(!invocation.args.includes('--effort'));
+    }
   }
   const solo = await runSwarmOperation('overview', { swarm_id: r2.swarm_id }, { sessionsDir, configPath });
   assert.equal(solo.head, 0);
@@ -471,6 +552,7 @@ console.log(JSON.stringify({
   assert.doesNotMatch(invocations[1].stdinText, /board_post|Shared message board protocol/);
   assert.equal(invocations.length, 2);
   assert.equal(invocations[0].anthropicBaseUrl, gatewayUrl);
+  assert.equal(invocations[0].args[invocations[0].args.indexOf('--effort') + 1], 'high');
   assert.equal(invocations[0].anthropicAuthToken, 'sk-test-magpie');
   assert.ok(invocations[0].args.includes('--permission-mode') && invocations[0].args.includes('plan'));
   assert.equal(invocations[0].swarmId, 'sw-claude');
@@ -501,10 +583,12 @@ const log = (entry) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify
 const sub = args[0];
 
 if (sub === 'run') {
+  if (args.includes('--help')) { console.log('--variant --agent --fork'); process.exit(0); }
   let prompt = '';
   for await (const c of process.stdin) prompt += c;
   log({ mode: 'run', args, promptLen: prompt.length, ocConfig: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}') });
   console.log(JSON.stringify({ type: 'text', sessionID: 'oc-run-sess-1', part: { id: 'p1', text: 'Fallback run succeeded.' } }));
+  console.log(JSON.stringify({ type: 'reasoning', part: { id: 'r1', text: 'CLI thought' } }));
   console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input_tokens: 50, output_tokens: 20 } } }));
   process.exit(0);
 }
@@ -542,7 +626,7 @@ if (sub === 'serve') {
       return res.end('{}');
     }
     if (req.method === 'POST' && url.pathname === '/session') {
-      log({ mode: 'serve', action: 'create_session', ocConfig: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}') });
+      log({ mode: 'serve', action: 'create_session', body, ocConfig: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}') });
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ id: 'oc-srv-1' }));
     }
@@ -562,7 +646,7 @@ if (sub === 'serve') {
     }
     if (req.method === 'POST' && url.pathname === '/session/oc-srv-1/message') {
       const text = body?.parts?.[0]?.text || '';
-      log({ mode: 'serve', action: 'message', text });
+      log({ mode: 'serve', action: 'message', text, body });
       if (text === 'EXIT_DURING_MESSAGE') process.exit(17);
       if (['SSE_EOF', 'SSE_DONE', 'SSE_DISCONNECT', 'POST_TEXT_AFTER_EOF', 'POST_BEFORE_IDLE'].includes(text)) {
         while (!sseClients.size) await new Promise((r) => setTimeout(r, 10));
@@ -598,6 +682,7 @@ if (sub === 'serve') {
         while (!aborted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
       }
       broadcast({ type: 'message.updated', properties: { sessionID: 'oc-srv-1', info: { tokens: { input: 88, output: 33, cache: { read: 24, write: 8 } } } } });
+      broadcast({ type: 'message.part.updated', properties: { sessionID: 'oc-srv-1', part: { id: 'r1', type: 'reasoning', text: 'Serve thought' } } });
       broadcast({ type: 'session.idle', properties: { sessionID: 'oc-srv-1' } });
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ info: { id: 'oc-m1' }, parts: [{ type: 'text', text: steered ? 'Serve streaming reply. Steered!' : 'Serve streaming reply.' }] }));
@@ -621,6 +706,7 @@ if (sub === 'serve') {
   // 1. Serve mode + mid-turn steer
   const r1 = await dispatchRun({
     goal: 'HOLD_FOR_STEER test opencode serve',
+    sandbox: 'read-only', access: 'inspect', reasoning_effort: 'high',
     cwd,
     cli: 'opencode',
     model: 'deepseek/deepseek-r1',
@@ -644,12 +730,13 @@ if (sub === 'serve') {
   assert.equal(done1.state, 'finished', done1.error || 'opencode serve failed');
   assert.match(done1.result.text, /Serve streaming reply/);
   assert.match(done1.result.text, /Steered!/);
+  checkReceipt(done1, sessionsDir, { readOnly: 'permission_deny', effort: 'high', transport: 'serve' });
 
   assert.equal(done1.result.usage.input_tokens, 120);
   assert.equal(done1.result.usage.cache_write_tokens, 8);
   assert.equal(done1.result.usage.cache_hit_ratio, .2);
   const priorGoal = 'Continue in the same session ' + '语'.repeat(1800) + ' 完整尾部';
-  const resumed = await dispatchRun({ session_id: done1.session_id, cwd, goal: priorGoal },
+  const resumed = await dispatchRun({ session_id: done1.session_id, cwd, access: 'inspect', goal: priorGoal },
     { configPath, sessionsDir, env });
   assert.equal(resumed.runner_session_id, 'oc-srv-1');
   const lineage = getRunLineage(resumed.run_id, { sessionsDir });
@@ -659,7 +746,7 @@ if (sub === 'serve') {
   assert.deepEqual(log.filter((e) => e.action === 'lookup').map((e) => e.attempt), [1, 2]);
   assert.equal(log.filter((e) => e.action === 'create_session').length, 1);
 
-  const resumeArgs = { session_id: done1.session_id, cwd, goal: 'Follow up after outage' };
+  const resumeArgs = { session_id: done1.session_id, cwd, access: 'inspect', goal: 'Follow up after outage' };
   await assert.rejects(dispatchRun(resumeArgs, { configPath, sessionsDir, env: { ...env, MOCK_LOOKUP_STATUS: '503' } }),
     /preserving session oc-srv-1/);
   const outageLog = readFileSync(logFile, 'utf8').trim().split('\n').map(JSON.parse);
@@ -699,6 +786,7 @@ if (sub === 'serve') {
   // 3. Fallback `opencode run --format json`
   const r3 = await dispatchRun({
     goal: 'Run fallback test', host_conversation_id: 'opencode-solo',
+    sandbox: 'read-only', access: 'inspect', reasoning_effort: 'high',
     cwd,
     cli: 'opencode',
     model: 'deepseek/deepseek-r1',
@@ -707,12 +795,30 @@ if (sub === 'serve') {
   const done3 = await waitForRun(r3.run_id, { sessionsDir, timeoutSec: 15 });
   assert.equal(done3.state, 'finished', done3.error || 'opencode run fallback failed');
   assert.match(done3.result.text, /Fallback run succeeded/);
+  checkReceipt(done3, sessionsDir, { readOnly: 'permission_deny', effort: 'high' });
+  for (const done of [done1, done3]) {
+    const serve = done.transport === 'serve';
+    const caps = done.runtime_capabilities;
+    assert.deepEqual([caps.persistent, caps.reconcile, caps.steer, caps.interrupt], [serve, serve, serve, true]);
+    assert.match(readFileSync(join(runDirectory(done.run_id, sessionsDir), 'events.jsonl'), 'utf8'),
+      /"type":"reasoning","summary":\["(?:Serve|CLI) thought"\]/);
+  }
   const ocBoard = await getSwarmOverview(r3.swarm_id, { sessionsDir });
   assert.equal(ocBoard.head, 0);
   assert.equal(ocBoard.roster[0].cli, 'opencode');
 
   const events = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const firstSession = events.find((e) => e.mode === 'serve' && e.action === 'create_session');
+  assert.equal(firstSession.ocConfig.permission.edit, 'deny');
+  assert.ok(firstSession.body.permission.some((rule) => rule.permission === 'bash' && rule.action === 'deny'));
+  for (const action of ['steer', 'message']) {
+    const { body } = events.find((entry) => entry.action === action);
+    assert.deepEqual([body.agent, body.variant, body.tools.edit], ['plan', 'high', false]);
+  }
+  const cliCall = events.find((entry) => entry.mode === 'run');
+  assert.equal(cliCall.ocConfig.permission.bash, 'deny');
+  assert.equal(cliCall.args[cliCall.args.indexOf('--agent') + 1], 'plan');
+  assert.equal(cliCall.args[cliCall.args.indexOf('--variant') + 1], 'high');
   assert.equal(firstSession.ocConfig.mcp.gempt_board.environment.GEMPT_RUN_ID, r1.run_id);
   assert.ok(events.some((e) => e.mode === 'serve' && e.action === 'steer'));
   assert.ok(events.some((e) => e.mode === 'serve' && e.action === 'abort'));
@@ -761,6 +867,182 @@ if (sub === 'serve') {
     assert.match(messageSignal.reason.message, /serve exited unexpectedly/);
     assert.equal(sseSignal.reason, messageSignal.reason);
   });
+});
+
+test('OpenCode serve reconciles a lost worker response and interrupts only its own remote turn', async (t) => {
+  const dir = makeTmp(t);
+  const cwd = join(dir, 'repo');
+  mkdirSync(cwd);
+  const sessionsDir = join(dir, 'sessions');
+  const configPath = join(dir, 'cfg', 'config.json');
+  mkdirSync(dirname(configPath));
+  const model = 'openai/gpt-5';
+  const gateway = await startMockGateway(t, [model]);
+  writeFileSync(configPath, JSON.stringify({ magpie: { base_url: gateway },
+    execution: { cli_paths: { opencode: process.execPath } } }));
+  let lastMessage;
+  let status = 'busy';
+  let history;
+  let aborts = 0;
+  let confirmAbort = false;
+  let abortStatus = 200;
+  let forkReply = 'child';
+  let disconnect = true;
+  const prompts = [];
+  const server = createServer(async (req, res) => {
+    const json = (data, code = 200) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    if (req.url === '/session/parent/fork') return json({ id: forkReply });
+    if (req.url === '/session') return json({ id: 'fresh' });
+    if (req.url === '/session/status') return json(status ? { fresh: { type: status } } : {});
+    if (req.method === 'POST' && req.url.endsWith('/abort')) {
+      aborts++;
+      if (confirmAbort) {
+        status = 'idle';
+        history = [{ info: { parentID: lastMessage, role: 'assistant', error: { name: 'MessageAbortedError' } } }];
+      }
+      return json(true, abortStatus);
+    }
+    if (req.method === 'GET' && req.url.endsWith('/message')) return json(history);
+    if (req.method === 'POST' && req.url.endsWith('/message')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      lastMessage = body.messageID;
+      prompts.push({ url: req.url, text: body.parts[0].text });
+      history = [{ info: { role: 'user', id: lastMessage } }];
+      if (disconnect) return req.socket.destroy();
+      return json({ text: 'Fork answer' });
+    }
+    json({}, 404);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const options = { configPath, sessionsDir, env: { ...process.env, GEMPT_DISABLE_IPC_DISPATCH: '1',
+    OPENCODE_SERVER_URL: 'http://127.0.0.1:' + server.address().port } };
+  const launch = { cli: 'opencode', model, cwd, goal: 'Summary with context' };
+  const lost = async (extra = {}) => {
+    const receipt = await dispatchRun({ ...launch, background: true }, { ...options, ...extra });
+    for (let n = 0; n < 200; n++) {
+      const record = readRun(receipt.run_id, sessionsDir);
+      if (record.remote_turn_unconfirmed) return record;
+      if (record.state === 'failed') assert.fail(record.error);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.fail('exec-worker did not persist remote_turn_unconfirmed');
+  };
+  const record = await lost();
+  assert.equal(record.runner_meta.message_id, lastMessage);
+  assert.ok(lastMessage.startsWith('msg_'));
+  const expired = { ...record, source: 'fixture', deadline: 1, state: 'running', progress: { phase: 'running' } };
+  delete expired.remote_turn_unconfirmed;
+  assert.equal(reconcileRunState(expired).state, 'outcome_unknown');
+  assert.equal(reconcileRunState({ ...expired, transport: 'cli' }).state, 'failed');
+  status = null;
+  history = [{ info: { role: 'assistant', parentID: lastMessage, time: { completed: Date.now() },
+    tokens: { input: 5, output: 2, cache: { read: 3, write: 1 } } }, parts: [{ type: 'text', text: 'Remote answer' }] }];
+  const completed = await refreshRun(record, options);
+  assert.equal(completed.remote_turn_unconfirmed, undefined);
+  assert.deepEqual([completed.state, completed.result.turn_id, completed.result.text], ['finished', record.turn_id, 'Remote answer']);
+  assert.deepEqual(completed.result.runtime_capabilities, record.runtime_capabilities);
+  assert.deepEqual([completed.result.transport, completed.result.native_session_id], ['serve', 'fresh']);
+  assert.deepEqual(completed.result.usage, { input_tokens: 9, cached_input_tokens: 3, cache_write_tokens: 1,
+    output_tokens: 2, total_tokens: 11, cache_hit_ratio: 3 / 9 });
+  assert.equal(readRun(record.run_id, sessionsDir).state, 'finished');
+
+  const active = await lost();
+  const interrupt = () => interruptRun(active.run_id, options);
+  status = 'busy';
+  history = [{ info: { role: 'user', id: 'someone-elses-message' } }];
+  await assert.rejects(interrupt, { status: 409 });
+  assert.equal(aborts, 0);
+  history = [{ info: { role: 'user', id: lastMessage } }];
+  abortStatus = 503;
+  await assert.rejects(interrupt, { status: 503 });
+  abortStatus = 200;
+  assert.equal((await interrupt()).cleared_unconfirmed, false);
+  assert.equal(readRun(active.run_id, sessionsDir).remote_turn_unconfirmed, true);
+  confirmAbort = true;
+  assert.equal((await interrupt()).cleared_unconfirmed, true);
+  const interrupted = readRun(active.run_id, sessionsDir);
+  assert.deepEqual([interrupted.state, interrupted.error, interrupted.remote_turn_unconfirmed],
+    ['interrupted', 'MessageAbortedError', undefined]);
+  assert.equal(aborts, 3);
+
+  const swarmFork = { source: { cli: 'opencode', model, native_session_id: 'parent' }, prompt: 'Lean child assignment' };
+  const before = prompts.length;
+  const late = await lost({ swarmFork });
+  history = [{ info: { role: 'assistant', parentID: lastMessage, error: { data: { message: 'Server failed' } } } }];
+  const failed = await refreshRun(late, options);
+  assert.deepEqual([failed.state, failed.error], ['failed', 'Server failed']);
+  assert.equal(prompts.length, before + 1);
+  disconnect = false;
+  for (const [id, mode, session] of [['child', 'native', 'child'], ['parent', 'summary_fallback', 'fresh']]) {
+    forkReply = id;
+    const result = await dispatchRun(launch, { ...options, swarmFork });
+    assert.deepEqual([result.fork_mode, result.runner_session_id], [mode, session]);
+    assert.equal(prompts.at(-1).url, '/session/' + session + '/message');
+    if (mode === 'native') assert.equal(prompts.at(-1).text, swarmFork.prompt);
+    else assert.match(prompts.at(-1).text, /Summary with context/);
+  }
+});
+
+test('Grok and OpenCode CLI fork use a fresh identity and only replay an early rejection', async (t) => {
+  const dir = makeTmp(t);
+  const cwd = join(dir, 'repo');
+  mkdirSync(cwd);
+  const sessionsDir = join(dir, 'sessions');
+  const configPath = join(dir, 'cfg', 'config.json');
+  mkdirSync(dirname(configPath));
+  const calls = join(cwd, 'calls.jsonl');
+  const model = 'openai/gpt-5';
+  const gateway = await startMockGateway(t, [model]);
+  const cliPath = makeMockCli(cwd, 'fork-cli', `
+    import { appendFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    if (args.includes('--help')) { console.log('--fork --fork-session --output-format'); process.exit(0); }
+    let stdin = '';
+    for await (const chunk of process.stdin) stdin += chunk;
+    const oc = args[0] === 'run';
+    const fork = args.includes(oc ? '--fork' : '--fork-session');
+    const mode = process.env.MOCK_FORK;
+    const prompt = oc ? stdin : args[args.indexOf('-p') + 1];
+    appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, prompt }) + '\\n');
+    const id = fork ? (mode === 'early' ? 'parent' : 'child') : 'fresh';
+    console.log(JSON.stringify({ type: 'init', session_id: id }));
+    if (fork && mode === 'early') { console.error('missing parent'); process.exitCode = 1; }
+    else {
+      console.log(JSON.stringify(oc ? { type: 'text', part: { text: 'partial answer' } } : { type: 'assistant', message: { content: 'partial answer' } }));
+      if (fork && mode === 'late') { console.error('late fork failure'); process.exitCode = 1; }
+    }
+  `);
+  writeFileSync(configPath, JSON.stringify({ magpie: { base_url: gateway }, execution: { cli_paths: { grok: cliPath, opencode: cliPath } } }));
+  for (const cli of ['grok', 'opencode']) {
+    for (const mode of ['success', 'early', 'late']) {
+      writeFileSync(calls, '');
+      const run = dispatchRun({ cwd, cli, model, goal: 'Fallback summary', access: 'inspect', reasoning_effort: 'high' }, {
+        configPath, sessionsDir, env: { ...process.env, GEMPT_DISABLE_IPC_DISPATCH: '1', MOCK_FORK: mode, GEMPT_OPENCODE_FORCE_RUN: '1' },
+        swarmFork: { source: { cli, model, native_session_id: 'parent' }, prompt: 'Lean assignment' },
+      });
+      if (mode === 'late') await assert.rejects(run, /late fork failure/);
+      else {
+        const result = await run;
+        assert.equal(getRunLineage(result.run_id, { sessionsDir }).parent_native_session_id, 'parent');
+        assert.deepEqual([result.fork_mode, result.runner_session_id, result.applied_effort],
+          mode === 'success' ? ['native', 'child', null] : ['summary_fallback', 'fresh', null]);
+      }
+      const invocations = readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(invocations.length, mode === 'early' ? 2 : 1);
+      const [first, retry] = invocations;
+      const flag = cli === 'grok' ? '--resume' : '--session';
+      assert.deepEqual(first.args.slice(first.args.indexOf(flag), first.args.indexOf(flag) + 3),
+        [flag, 'parent', cli === 'grok' ? '--fork-session' : '--fork']);
+      assert.equal(first.prompt, 'Lean assignment');
+      if (retry) {
+        assert.ok(!retry.args.includes(flag));
+        assert.match(retry.prompt, /Fallback summary/);
+      }
+    }
+  }
 });
 
 test('Pi registers the gateway model, closes prompt stdin, and reconciles JSON message snapshots', async (t) => {
@@ -874,6 +1156,12 @@ test('gemini and all 7 declarative adapters wire Magpie + Swarm env and stream i
   const gatewayUrl = await startMockGateway(t);
 
   const targets = ['gemini', 'pi', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder'];
+  const inspectFlags = {
+    gemini: ['--approval-mode', 'plan', '--skip-trust'], pi: ['--tools', 'read,grep,find,ls'],
+    cursor: ['--mode', 'ask'], kimi: ['--plan'], grok: ['--sandbox', 'read-only'],
+    kilo: ['--mode', 'ask'], copilot: ['--deny-tool=write', '--deny-tool=shell'],
+    qoder: ['--permission-mode', 'default', '--allowed-tools', 'read,grep,find,ls'],
+  };
   const cliPaths = {};
   for (const id of targets) {
     cliPaths[id] = makeMockCli(dir, `mock-${id}`, `
@@ -882,8 +1170,14 @@ import { join } from 'node:path';
 let stdinText = '';
 for await (const c of process.stdin) stdinText += c;
 const id = ${JSON.stringify(id)};
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.log(process.env.MOCK_OLD_CLI ? '' : '--output-format --session --fork-session --thinking --reasoning-effort');
+  process.exit(0);
+}
 const summary = {
   cli: id,
+  args,
   openaiBase: process.env.OPENAI_BASE_URL || '',
   geminiBase: process.env.GEMINI_API_BASE || '',
   swarmId: process.env.GEMPT_SWARM_ID || '',
@@ -906,13 +1200,34 @@ if (id === 'gemini') {
   mkdirSync(chatsDir, { recursive: true });
   writeFileSync(chatPath, '{"sessionId":"gem-sess-1"}');
   console.log(JSON.stringify({ type: 'init', session_id: 'gem-sess-1' }));
+  console.log(JSON.stringify({ type: 'thought', text: 'adapter thought' }));
   console.log(JSON.stringify({ type: 'message', role: 'assistant', content: 'GEMINI_OK:' + JSON.stringify(summary) }));
   console.log(JSON.stringify({ type: 'result', status: 'success', stats: { models: { gem: {
     tokens: { prompt: 10, input: 4, candidates: 5, cached: 6, thoughts: 1, total: 16 } } } } }));
-} else if (id === 'grok' || id === 'copilot') {
+} else if ((id === 'grok' || id === 'copilot') && process.env.MOCK_OLD_CLI) {
   console.log('PLAIN_OK:' + JSON.stringify(summary));
 } else {
-  console.log(JSON.stringify({ session_id: id + '-sess-1', text: 'JSON_OK:' + JSON.stringify(summary), usage: { input_tokens: 11, output_tokens: 7 } }));
+  const path = args[args.indexOf('--session') + 1];
+  let sid = id + '-sess-1';
+  if (id === 'pi') {
+    summary.prior = existsSync(path) ? JSON.parse((await import('node:fs')).readFileSync(path)) : null;
+    writeFileSync(path, JSON.stringify({ prompt: stdinText }));
+  } else if (id === 'kimi') sid = path;
+  console.log(JSON.stringify({ type: 'init', session_id: sid }));
+  const text = 'JSON_OK:' + JSON.stringify(summary);
+  if (id === 'pi') {
+    console.log(JSON.stringify({ type: 'turn_end', message: { role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'adapter thought' }, { type: 'text', text }],
+      usage: { input: 6, cacheRead: 4, cacheWrite: 1, output: 7 } } }));
+  } else if (id === 'copilot') {
+    console.log(JSON.stringify({ type: 'assistant.reasoning_delta', data: { deltaContent: 'adapter thought' } }));
+    console.log(JSON.stringify({ type: 'assistant.usage', data: { inputTokens: 11, outputTokens: 7, cacheReadTokens: 4, reasoningTokens: 2 } }));
+    console.log(JSON.stringify({ type: 'assistant.message', data: { content: text } }));
+  } else {
+    console.log(JSON.stringify({ type: 'assistant', message: { role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'adapter thought' }, { type: 'text', text }],
+      usage: { input_tokens: 11, output_tokens: 7 } } }));
+  }
 }
 `);
   }
@@ -930,6 +1245,7 @@ if (id === 'gemini') {
   for (const id of targets) {
     const run = await dispatchRun({
       goal: `Test adapter ${id}`,
+      access: 'inspect', reasoning_effort: 'high',
       cwd,
       cli: id,
       model: id === 'gemini' ? 'gemini/gemini-2.5-pro' : 'openai/gpt-5',
@@ -948,6 +1264,30 @@ if (id === 'gemini') {
     const match = done.result.text.match(/(?:GEMINI|PLAIN|JSON)_OK:(\{.*\})/);
     assert.ok(match, `${id} output missing structured payload: ${done.result.text}`);
     const payload = JSON.parse(match[1]);
+    const flags = inspectFlags[id];
+    assert.deepEqual(payload.args.slice(payload.args.indexOf(flags[0]), payload.args.indexOf(flags[0]) + flags.length), flags, id);
+    const effort = { pi: 'high', kimi: 'on', copilot: 'high' }[id] ?? null;
+    checkReceipt(done, sessionsDir, { readOnly: getRunner(id).capabilities.readOnly, effort });
+    if (id === 'pi') assert.equal(payload.args[payload.args.indexOf('--thinking') + 1], 'high');
+    if (id === 'kimi') assert.ok(payload.args.includes('--thinking'));
+    if (id === 'copilot') assert.ok(payload.args.includes('--reasoning-effort=high'));
+    if (id !== 'gemini') assert.deepEqual([done.result.usage.input_tokens, done.result.usage.output_tokens], [11, 7]);
+    assert.match(readFileSync(join(runDirectory(done.run_id, sessionsDir), 'events.jsonl'), 'utf8'),
+      /"type":"reasoning","summary":\["adapter thought"\]/);
+    if (id !== 'gemini') {
+      const next = await dispatchRun({ goal: 'Resume inspection', cwd, session_id: done.session_id, sandbox: 'read-only' },
+        { configPath, sessionsDir, env });
+      const resumed = JSON.parse(next.text.match(/JSON_OK:(\{.*\})/)[1]);
+      if (id === 'copilot') assert.ok(resumed.args.includes('--resume=' + done.runner_session_id));
+      else {
+        const flag = ['pi', 'kimi', 'kilo'].includes(id) ? '--session' : '--resume';
+        assert.equal(resumed.args[resumed.args.indexOf(flag) + 1], done.runner_session_id);
+      }
+      if (id === 'pi') {
+        assert.ok(existsSync(done.runner_session_id));
+        assert.match(resumed.prior.prompt, /Test adapter pi/);
+      }
+    }
     assert.equal(payload.cli, id);
     assert.equal(payload.openaiBase, `${gatewayUrl}/v1`);
     if (id === 'gemini') {
@@ -956,7 +1296,7 @@ if (id === 'gemini') {
       assert.equal(done.result.usage.input_tokens, 10);
       assert.equal(done.result.usage.cache_hit_ratio, .6);
       const wake = async (goal) => {
-        const receipt = await dispatchRun({ cli: id, model: done.result.model, goal, cwd,
+        const receipt = await dispatchRun({ cli: id, model: done.result.model, goal, cwd, access: 'inspect',
           session_id: done.session_id, background: true }, { configPath, sessionsDir, env, swarmWake: true });
         return waitForRun(receipt.run_id, { sessionsDir, timeoutSec: 15 });
       };
@@ -981,11 +1321,16 @@ if (id === 'gemini') {
 
     const host_conversation_id = 'single-' + id;
     const soloResult = await handleTool('gpt_run', { cwd, cli: id, goal: 'Inspect the project', host_conversation_id,
-      background: true }, env, { configPath, sessionsDir });
+      background: true }, { ...env, MOCK_OLD_CLI: '1' }, { configPath, sessionsDir });
     const receipt = JSON.parse(soloResult.content[0].text);
     assert.ok(receipt.wait_command.includes(receipt.run_id));
     const solo = await waitForRun(receipt.run_id, { sessionsDir, timeoutSec: 15 });
     assert.equal(solo.state, 'finished', solo.error);
+    assert.equal(solo.applied_effort, null);
+    if (['grok', 'copilot'].includes(id)) {
+      assert.equal(solo.runtime_capabilities.structuredOutput, false);
+      assert.equal(solo.runtime_capabilities.usage, false);
+    }
     const board = await getSwarmOverview(solo.swarm_id, { sessionsDir });
     assert.equal(board.head, 0);
     assert.equal(board.roster.length, 1);

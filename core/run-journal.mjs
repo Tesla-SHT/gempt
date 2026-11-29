@@ -1,6 +1,22 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { normalizeUsage } from './token-usage.mjs';
 
+import { atomicJson } from './state.mjs';
+
+const writeRetry = new Int32Array(new SharedArrayBuffer(4));
+
+export function saveRun(file, record) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      atomicJson(file, record);
+      return;
+    } catch (error) {
+      if (attempt === 4 || process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      Atomics.wait(writeRetry, 0, 0, 20);
+    }
+  }
+}
+
 export function visitJournal(fd, size, offset, visit) {
   let position = offset;
   const chunk = Buffer.alloc(64 * 1024);
