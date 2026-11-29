@@ -236,6 +236,48 @@ export function resolveExecutableInvocation(cli, {
   throw new Error(`Cannot resolve Windows CLI shim (${cli}).`);
 }
 
+const cliHelpCache = new Map();
+
+export function clearCliHelpCache() {
+  cliHelpCache.clear();
+}
+
+export function probeCliHelp(binPath, subcommandArgs = [], opts = {}) {
+  try {
+    const key = JSON.stringify([binPath, subcommandArgs]);
+    if (cliHelpCache.has(key)) return cliHelpCache.get(key);
+    const invocation = resolveExecutableInvocation(binPath, opts);
+    const result = spawnSync(invocation.command, invocation.buildArgs([...subcommandArgs, '--help']), {
+      cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: 5000,
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...invocation.options,
+    });
+    const help = { ok: !result.error && result.status === 0, text: [result.stdout, result.stderr].filter(Boolean).join('\n') };
+    cliHelpCache.set(key, help);
+    return help;
+  } catch {
+    return { ok: false, text: '' };
+  }
+}
+
+export function cliSupportsFlag(binPath, flagPattern, subcommandArgs = [], opts = {}) {
+  const help = probeCliHelp(binPath, subcommandArgs, opts);
+  if (!help.ok) return false;
+  if (flagPattern instanceof RegExp) return new RegExp(flagPattern).test(help.text);
+  return typeof flagPattern === 'string' && help.text.includes(flagPattern);
+}
+
+export function setRunnerRuntimeMeta(journal, meta) {
+  Object.assign(journal.record, {
+    transport: meta.transport,
+    applied_effort: meta.appliedEffort,
+    applied_read_only: meta.appliedReadOnly,
+    runtime_capabilities: meta.runtimeCapabilities,
+    fork_mode: meta.forkMode,
+  });
+  journal.setRuntimeMeta?.(meta);
+  return meta;
+}
+
 export function buildRunnerBaseEnv({
   env = process.env,
   gatewayUrl = '',

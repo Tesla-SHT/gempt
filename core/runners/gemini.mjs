@@ -9,6 +9,7 @@ import {
   buildRunnerBaseEnv,
   findExecutable,
   resolveExecutableInvocation,
+  setRunnerRuntimeMeta,
   terminateProcessTree,
 } from './detect.mjs';
 import {
@@ -48,6 +49,13 @@ export const geminiRunner = {
     boardMcp: false,
     osSandbox: false,
     resume: true,
+    fork: false,
+    interrupt: true,
+    readOnly: 'plan_mode',
+    effort: false,
+    reconcile: false,
+    structuredOutput: true,
+    usage: true,
   }),
 
   detect(cfg = {}, env = process.env, opts = {}) {
@@ -124,6 +132,7 @@ export const geminiRunner = {
     let temporaryDir;
     let child;
     let journal;
+    let meta;
     let stdinPrompt;
     try {
       let resume = runnerSessionId;
@@ -155,6 +164,11 @@ export const geminiRunner = {
         onIdentity,
       });
       const promptText = String(turnPrompt || '');
+      meta = setRunnerRuntimeMeta(journal, {
+        transport: 'cli', appliedEffort: null, appliedReadOnly: sandbox === 'read-only' ? 'plan_mode' : null,
+        forkMode: journal.record.fork_mode ?? null,
+        runtimeCapabilities: { steer: false, interrupt: true, reconcile: false, fork: false },
+      });
       const useInlinePrompt = promptText.length <= 4000 && !invocation.options.windowsVerbatimArguments;
       stdinPrompt = useInlinePrompt ? '' : promptText;
       const args = ['-p', useInlinePrompt ? promptText : '', '--output-format', 'stream-json'];
@@ -181,6 +195,7 @@ export const geminiRunner = {
     let resultText = '';
     let resultError = '';
     let msgCounter = 0;
+    let reasoning = '';
     const toolNames = new Map();
 
     const timer = scheduleTimeout(() => {
@@ -198,6 +213,16 @@ export const geminiRunner = {
       if (typeof sid === 'string' && sid.trim()) {
         journal.setIdentity(sid.trim());
       }
+      const isThought = ['thought', 'thinking', 'reasoning'].includes(ev.type)
+        || ev.thought === true || ev.thinking === true;
+      const thought = isThought ? (ev.text || ev.content || ev.delta || ev.thought || ev.thinking || ev.reasoning)
+        : (ev.thought || ev.thinking || ev.reasoning);
+      const thoughtText = typeof thought === 'string' ? thought : thought?.text;
+      if (thoughtText) {
+        reasoning += thoughtText;
+        journal.recordReasoning('gemini-reasoning', reasoning);
+      }
+      if (isThought) return;
       if (ev.type === 'message' && (ev.role === 'assistant' || ev.role === 'model' || !ev.role)) {
         const chunk = typeof ev.content === 'string' ? ev.content : (typeof ev.text === 'string' ? ev.text : '');
         if (chunk) {
@@ -290,6 +315,7 @@ export const geminiRunner = {
     journal.finish('completed');
 
     return {
+      ...meta,
       threadId: journal.getThreadId(),
       runnerSessionId: journal.getRunnerSessionId(),
       turnId: journal.getTurnId(),
