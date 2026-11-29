@@ -1,5 +1,5 @@
 import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
-import { isRunOccupying, readRun, reconcileRunState, stateEntries } from '../../core/runs.mjs';
+import { isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, stateEntries } from '../../core/runs.mjs';
 import { isValidSessionId } from '../../core/state.mjs';
 import {
   existsSync, lstatSync, readdirSync, statSync,
@@ -245,6 +245,7 @@ export function readActiveRuns(sessionsDir) {
     try { reconciled = readRun(id, sessionsDir, { stat, readonly: true, allowLegacyId: true }); } catch { continue; }
     if (!isRunOccupying(reconciled, nowMs, modifiedMs)) continue;
     result.push({
+      ...runRuntimeSummary(reconciled),
       run_id: id,
       state: reconciled.state,
       session_id: reconciled.session_id ?? null,
@@ -366,6 +367,7 @@ function activityRequest(source, context) {
     || promptSection(prompt, 'Required Verification');
   return {
     ...context,
+    ...(context.mode === 'exec' ? runRuntimeSummary({ ...context, ...source }) : {}),
     timestamp: activityTime(source.timestamp, source.finished_at, source.updated_at, source.started_at, source.created_at),
     started_at: activityTime(source.started_at),
     finished_at: activityTime(source.finished_at),
@@ -447,7 +449,7 @@ function readActivitySession(dir, id) {
       id: `${id}:${turn}`, session_id: id, turn, mode,
       run_id: ACTIVITY_RUN_ID.test(source.run_id ?? '') ? source.run_id : '',
       cwd: data.cwd, agent: data.agent, model: data.model, tier: data.tier,
-      reasoning_effort: data.reasoning_effort, codex_thread_id: data.codex_thread_id,
+      cli: source.cli || data.cli, reasoning_effort: data.reasoning_effort, codex_thread_id: data.codex_thread_id,
     });
   });
   return { id, mode, created_at: created, updated_at: updated, requests, runs: [],
@@ -469,12 +471,18 @@ function readActivityRun(dir, id, liveRunChecks) {
         state: data.state,
         pid: data.pid,
         source: data.source,
+        cli: data.cli,
+        runtime_capabilities: data.runtime_capabilities,
+        runner_session_id: data.runner_session_id,
+        native_session_id: data.native_session_id,
+        codex_thread_id: data.codex_thread_id || data.thread_id || data.progress?.thread_id,
+        server_url: data.server_url || data.runner_meta?.server_url,
         deadline: data.deadline,
         created_at: data.created_at,
         started_at: data.started_at,
         finished_at: data.finished_at,
         unconfirmed_at: data.unconfirmed_at,
-        turn_id: data.turn_id,
+        turn_id: data.turn_id || data.progress?.turn_id,
         remote_turn_unconfirmed: data.remote_turn_unconfirmed,
         progress: data.progress ? { updated_at: data.progress.updated_at } : null,
       },
@@ -522,6 +530,10 @@ function joinActivityRun(session, request, turn) {
   }
   if (target) {
     target.run_id = request.run_id;
+    for (const key of ['cli', 'transport', 'requested_effort', 'requested_sandbox', 'applied_effort', 'applied_read_only', 'native_session_id',
+      'runtime_capabilities', 'can_steer', 'can_interrupt', 'can_control', 'control_reason']) {
+      target[key] = request[key];
+    }
     if (request.progress || !ACTIVE_RUN_STATES.has(request.status)) target.status = request.status;
     for (const key of ['state', 'progress', 'pending_tool_call', 'remote_turn_unconfirmed']) {
       if (request[key]) target[key] = request[key];

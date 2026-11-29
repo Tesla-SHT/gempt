@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { normalizeUsage } from './token-usage.mjs';
 
 export function visitJournal(fd, size, offset, visit) {
   let position = offset;
@@ -45,7 +46,10 @@ export function turnEvidence(file, threadId, turnId) {
     visitJournal(fd, fstatSync(fd).size, 0, ({ method, params, runUsage }) => {
       if ((threadId && params?.threadId !== threadId) || (params?.turnId ?? params?.turn?.id) !== turnId) return;
       if (method === 'turn/completed' && params.turn?.id === turnId) terminal = params.turn;
-      if (method === 'thread/tokenUsage/updated' && runUsage) usage = runUsage;
+      if (method === 'thread/tokenUsage/updated') {
+        const tokens = runUsage || normalizeUsage(params?.tokenUsage?.last || params?.tokenUsage?.total || {});
+        if (Object.keys(tokens).length) usage = tokens;
+      }
       if (method === 'item/completed' && params.item?.type === 'agentMessage') {
         messages.set(params.item.id, params.item.text);
       } else if (method === 'item/agentMessage/delta') {

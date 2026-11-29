@@ -16,8 +16,8 @@ import { readNativeRun, startNativeRun, waitForNativeRun } from './native-runs.m
 import { readAppServerState } from './app-server-client.mjs';
 import { findCodexCli } from './app-server-manager.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
-import { detectAvailableRunners, getRunner, resolveRunnerId } from '../../core/runners/registry.mjs';
-import { listActiveRoster, runDirectory } from '../../core/runs.mjs';
+import { detectAvailableRunners, getRunner, nativeSessionId, resolveRunnerId } from '../../core/runners/registry.mjs';
+import { listActiveRoster, runDirectory, saveRun } from '../../core/runs.mjs';
 import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
@@ -1198,6 +1198,8 @@ export function createExecutionTools({
         let resolvedRunner = resolveRunnerId({
           requested: requestedCli,
           model: targetModel,
+          access: args.access,
+          sandbox: effectiveSandbox,
           cfg: cfgForDetect,
           env,
         });
@@ -1228,9 +1230,9 @@ export function createExecutionTools({
 
         const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
         const sameCli = priorSession && (priorSession.cli || 'codex') === resolvedCli;
-        const resumeId = resolvedCli !== 'codex' && priorSession && Object.hasOwn(priorSession, 'runner_session_id')
-          ? priorSession.runner_session_id : priorSession?.codex_thread_id;
-        const canResumeRunner = Boolean(sameCli && !sandboxUpgraded && runner.capabilities.resume && resumeId);
+        const resumeId = nativeSessionId(priorSession);
+        const canResumeRunner = Boolean(sameCli && !sandboxUpgraded && runner.capabilities.resume
+          && priorSession.runtime_capabilities?.resume !== false && resumeId);
         const previousRunId = resolvedCli === 'gemini' && canResumeRunner
           ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
         const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
@@ -1290,8 +1292,13 @@ export function createExecutionTools({
         const recordIdentity = (patch) => upsertRunLineage({ run_id: args.run_id, session_id: sessionId,
           cli: resolvedCli, model: targetModel, ...patch }, { sessionsDir: resolvedSessionsDir });
         recordIdentity({});
-        const nativeFork = !priorSession && source?.cli === resolvedCli && source.model === targetModel
-          ? { id: source.id, prompt: swarmFork.prompt } : null;
+        const parentId = source?.native_session_id || source?.id;
+        const nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
+          && source.model === targetModel && source.runtime_capabilities?.fork !== false
+          && typeof parentId === 'string' && parentId.trim()
+          ? { id: parentId, prompt: swarmFork.prompt } : null;
+        const requestedSettings = { requested_effort: effort ?? null, requested_sandbox: requestedSandbox };
+        saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli });
         let res;
         try {
           res = await runner.runTurn({
@@ -1319,7 +1326,7 @@ export function createExecutionTools({
             model: targetModel,
             effort,
             sandbox: effectiveSandbox,
-            threadId: canResumeRunner ? priorSession?.codex_thread_id : undefined,
+            threadId: canResumeRunner ? resumeId : undefined,
             runnerSessionId: canResumeRunner ? resumeId : undefined,
             sandboxUpgraded,
             gatewayUrl: runtime.baseUrl,
@@ -1330,7 +1337,8 @@ export function createExecutionTools({
             swarmId: boardId,
             swarmAgent: boardAgent,
             onIdentity(threadId, turnId, observedSandbox, runnerSid) {
-              recordIdentity({ native_session_id: resolvedCli === 'codex' ? threadId : runnerSid });
+              session.native_session_id = runnerSid || (resolvedCli === 'codex' ? threadId : null);
+              recordIdentity({ native_session_id: session.native_session_id });
               session.cli = resolvedCli;
               session.codex_thread_id = threadId;
               session.runner_session_id = runnerSid || null;
@@ -1357,6 +1365,16 @@ export function createExecutionTools({
 
         const turn = priorTurns.filter((entry) => !entry.role || entry.role === 'user').length + 1;
         const timestamp = nowIso();
+        const record = JSON.parse(readFileSync(execRunFile, 'utf8'));
+        const runtimeMeta = {
+          ...requestedSettings,
+          transport: res.transport ?? record.transport ?? null,
+          applied_effort: res.appliedEffort !== undefined ? res.appliedEffort : record.applied_effort ?? null,
+          applied_read_only: res.appliedReadOnly !== undefined ? res.appliedReadOnly : record.applied_read_only ?? null,
+          runtime_capabilities: { ...runner.capabilities, ...record.runtime_capabilities, ...res.runtimeCapabilities },
+          native_session_id: res.nativeSessionId || res.runnerSessionId || nativeSessionId(record),
+        };
+        saveRun(execRunFile, { ...record, ...runtimeMeta });
         const boardToolMode = !explicitWorker ? 'none'
           : (res.boardToolMode || (resolvedCli === 'codex'
             ? (session.codex_dynamic_board_tools ? 'dynamic' : 'mcp')
@@ -1370,6 +1388,7 @@ export function createExecutionTools({
         saveSession(resolvedSessionsDir, {
           ...session,
           ...boardTelemetry,
+          ...runtimeMeta,
           cli: resolvedCli,
           sandbox: res.sandbox,
           codex_thread_id: res.threadId,
@@ -1380,7 +1399,7 @@ export function createExecutionTools({
             ...priorSession?.turn_details,
             [turn]: {
               goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: resolved.tier, model: targetModel,
-              reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry,
+              reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
               elapsed_sec: res.elapsedSec, usage: res.usage, verification: args.verification, commands: res.commands,
             },
           },
@@ -1390,12 +1409,16 @@ export function createExecutionTools({
           mode: 'exec',
           tier: resolved.tier,
           model: targetModel,
-          effort,
+          effort: runtimeMeta.applied_effort || (effort ? 'not_applied' : 'default'),
           sessionId,
           elapsedSec: res.elapsedSec,
           usage: res.usage,
           extra: {
             ...(resolvedCli !== 'codex' ? { cli: resolvedCli } : {}),
+            requested_effort: effort,
+            applied_effort: runtimeMeta.applied_effort ?? 'none',
+            applied_read_only: runtimeMeta.applied_read_only ?? 'none',
+            transport: runtimeMeta.transport,
             sandbox: res.sandbox,
             codex_thread: res.threadId,
             escalated: resolved.escalated ? 'yes' : '',
@@ -1404,6 +1427,7 @@ export function createExecutionTools({
         });
         return {
           summary,
+          ...runtimeMeta,
           ...boardTelemetry,
           ...(swarmFork ? { fork_mode: res.forkMode || 'summary_fallback' } : {}),
           text: `${summary}\n\n${res.text}`,

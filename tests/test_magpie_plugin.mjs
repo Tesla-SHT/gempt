@@ -1712,7 +1712,7 @@ test('history API paginates GemPT dispatches, correlates exec receipts and retur
   saveRun(runOnly, { state: 'finished', cwd: alpha, finished_at: stamp(12),
     result: { session_id: 'exec-orphan', turns: 3, text: 'receipt only', tier: 'fable' } });
   saveRun(failed, { state: 'failed', cwd: alpha, finished_at: stamp(13), goal: 'standalone failure', error: 'failed to start' });
-  saveRun(expired, { state: 'running', deadline: 1, created_at: stamp(14) });
+  saveRun(expired, { state: 'running', deadline: 1, created_at: stamp(14), codex_thread_id: 'expired-thread', turn_id: 'expired-turn' });
   saveRun(queued, { state: 'queued', pid: process.pid, created_at: stamp(15) });
   saveRun(running, { state: 'running', started_at: stamp(16) });
   for (let i = 1; i <= 7; i += 1) {

@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
@@ -46,6 +47,36 @@ export function isRecentUnconfirmedRun(record, nowMs = Date.now(), modifiedAtMs 
 
 export function isRunOccupying(record, nowMs = Date.now(), modifiedAtMs = null) {
   return Boolean(record) && (ACTIVE_STATES.has(record.state) || isRecentUnconfirmedRun(record, nowMs, modifiedAtMs));
+}
+
+// Both Console activity and Live must describe the same controls as the control endpoint.
+export function runRuntimeSummary(record) {
+  const result = record.result || {};
+  const cli = record.cli || result.cli || 'codex';
+  const runtime = {
+    ...result, ...record, cli,
+    runtime_capabilities: record.runtime_capabilities ?? result.runtime_capabilities,
+  };
+  const canSteer = runnerCanControl(runtime, 'steer');
+  const canInterrupt = runnerCanControl(runtime, 'interrupt');
+  let reason = null;
+  if (!canSteer && !canInterrupt) {
+    reason = record.state === 'queued' ? 'waiting_for_turn'
+      : ACTIVE_STATES.has(record.state) ? 'control_unavailable' : 'inactive';
+  }
+  const stringField = (value, max) => typeof value === 'string' ? value.slice(0, max) || null : null;
+  return {
+    cli: stringField(cli, 32), can_control: canSteer, can_steer: canSteer, can_interrupt: canInterrupt,
+    control_reason: reason,
+    native_session_id: stringField(nativeSessionId(runtime), 512),
+    codex_thread_id: stringField(runtime.codex_thread_id, 512),
+    transport: stringField(runtime.transport, 64),
+    requested_effort: stringField(runtime.requested_effort, 32),
+    requested_sandbox: stringField(runtime.requested_sandbox, 32),
+    applied_effort: stringField(runtime.applied_effort, 32),
+    applied_read_only: stringField(runtime.applied_read_only, 32),
+    runtime_capabilities: runtimeCapabilities(runtime),
+  };
 }
 
 export function runBoardTelemetry(record) {

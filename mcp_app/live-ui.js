@@ -589,7 +589,7 @@ export function mountLive({ transport, sidecar }) {
 
 
   function renderControls(run = currentRun()) {
-    const usable = !controlsReadOnly && run?.can_control && !control;
+    const usable = !controlsReadOnly && run?.can_steer && !control;
     $("controls").hidden = !active.has(run?.state);
     const instruction = tr("补充执行指令");
     $("steer").placeholder = instruction + "…";
@@ -599,7 +599,7 @@ export function mountLive({ transport, sidecar }) {
     $("interrupt").disabled = controlsReadOnly || !run?.can_interrupt || Boolean(control);
     $("cancel-interrupt").hidden = !confirming;
     put("interrupt", confirming ? tr("确认中止") : tr("中止"));
-    const canConfirmInterrupt = Boolean(run?.remote_turn_unconfirmed && (run?.can_interrupt ?? run?.can_control));
+    const canConfirmInterrupt = Boolean(run?.remote_turn_unconfirmed && run.can_interrupt);
     $("unconfirmed-interrupt").hidden = !canConfirmInterrupt;
     $("unconfirmed-interrupt").disabled = controlsReadOnly || !canConfirmInterrupt || Boolean(control);
     if (controlsReadOnly) setControlStatus(tr("嵌入式只读视图"));
@@ -678,10 +678,10 @@ export function mountLive({ transport, sidecar }) {
     const unconfirmed = Boolean(run.remote_turn_unconfirmed);
     $("unconfirmed-banner").hidden = !unconfirmed;
     if (unconfirmed) {
-      const canConfirmInterrupt = Boolean((run.can_interrupt ?? run.can_control));
+      const canConfirmInterrupt = Boolean(run.can_interrupt);
       put("unconfirmed-text", canConfirmInterrupt
-        ? tr("远端 Codex 回合可能仍在运行。请勿对同一会话盲目并发派发；可点击「尝试中断确认」向远端补发中断。")
-        : tr("远端 Codex 回合可能仍在运行。请勿对同一会话盲目并发派发，待确认远端结束后再继续。"));
+        ? tr("远端回合可能仍在运行。可点击「尝试中断确认」向远端补发中断。")
+        : tr("远端回合可能仍在运行。请等待当前回合结束后再继续。"));
     }
     $("open-run-session").hidden = !run.session_id;
 

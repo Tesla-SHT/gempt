@@ -10,7 +10,19 @@ const ALL_RUNNERS = [
   claudeRunner,
   geminiRunner,
   ...declarativeRunners,
-];
+].map((runner) => ({
+  ...runner,
+  capabilities: Object.freeze({
+    fork: false,
+    interrupt: true,
+    readOnly: runner.capabilities.osSandbox ? 'os_sandbox' : 'none',
+    effort: false,
+    reconcile: false,
+    structuredOutput: true,
+    usage: true,
+    ...runner.capabilities,
+  }),
+}));
 
 const RUNNER_MAP = new Map(ALL_RUNNERS.map((runner) => [runner.id, runner]));
 
@@ -20,6 +32,18 @@ export const CLI_CHOICES = Object.freeze(['auto', ...RUNNER_IDS]);
 export function getRunner(id) {
   const key = String(id || '').trim().toLowerCase();
   return RUNNER_MAP.get(key) || null;
+}
+
+export function runtimeCapabilities(record = {}) {
+  const runner = getRunner(record?.cli || 'codex');
+  if (!runner) return {};
+  return { ...runner.capabilities, ...record.runtime_capabilities };
+}
+
+export function nativeSessionId(record) {
+  return record?.native_session_id || record?.runner_session_id
+    || ((!record?.cli || record.cli === 'codex') && (record?.codex_thread_id || record?.thread_id || record?.progress?.thread_id))
+    || null;
 }
 
 export function listRunners() {
@@ -33,16 +57,24 @@ export function listRunners() {
 }
 
 export function detectAvailableRunners(cfg = {}, env = process.env, opts = {}) {
-  return ALL_RUNNERS.map((runner) => runner.detect(cfg, env, opts));
+  return ALL_RUNNERS.map((runner) => detectRunner(runner, cfg, env, opts));
 }
 
-export function preferredRunnerForModel(model) {
+function detectRunner(runner, cfg, env, opts) {
+  const info = runner.detect(cfg, env, opts);
+  return { ...info, capabilities: { ...runner.capabilities, ...info.capabilities } };
+}
+
+function modelAffinity(model) {
   const id = String(model || '').trim().toLowerCase();
-  if (!id) return 'codex';
   if (id.startsWith('codex/') || id.startsWith('openai/')) return 'codex';
   if (id.startsWith('claude/') || id.startsWith('anthropic/')) return 'claude';
   if (id.startsWith('gemini/') || id.startsWith('google/')) return 'gemini';
-  return 'opencode';
+  return null;
+}
+
+export function preferredRunnerForModel(model) {
+  return modelAffinity(model) || (String(model || '').trim() ? 'opencode' : 'codex');
 }
 
 export function buildZeroCliError(detected = []) {
@@ -60,7 +92,7 @@ export function buildZeroCliError(detected = []) {
   };
 }
 
-export function resolveRunnerId({ requested = '', model = '', cfg = {}, env = process.env, opts = {} } = {}) {
+export function resolveRunnerId({ requested = '', model = '', access, sandbox, cfg = {}, env = process.env, opts = {} } = {}) {
   const rawRequested = String(requested || '').trim().toLowerCase();
   const configuredDefault = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase() || 'auto';
   const target = rawRequested || configuredDefault || 'auto';
@@ -74,7 +106,7 @@ export function resolveRunnerId({ requested = '', model = '', cfg = {}, env = pr
         error: `Invalid execution CLI '${target}'. Expected one of: ${CLI_CHOICES.join(', ')}.`,
       };
     }
-    const info = runner.detect(cfg, env, opts);
+    const info = detectRunner(runner, cfg, env, opts);
     if (!info.available) {
       return {
         ok: false,
@@ -103,24 +135,17 @@ export function resolveRunnerId({ requested = '', model = '', cfg = {}, env = pr
 
   const preferred = preferredRunnerForModel(model);
   const matched = installed.find((entry) => entry.id === preferred);
-  if (matched) {
-    return {
-      ok: true,
-      cli: matched.id,
-      runner: getRunner(matched.id),
-      path: matched.path,
-      reason: 'model_affinity',
-      info: matched,
-    };
-  }
-
-  const fallback = installed[0];
+  const first = matched || installed[0];
+  const pinnedAffinity = matched && modelAffinity(model);
+  const preferReadOnly = !pinnedAffinity && (access === 'inspect' || sandbox === 'read-only')
+    && first.capabilities.readOnly === 'none';
+  const fallback = (preferReadOnly && installed.find((info) => info.capabilities.readOnly !== 'none')) || first;
   return {
     ok: true,
     cli: fallback.id,
     runner: getRunner(fallback.id),
     path: fallback.path,
-    reason: 'priority_fallback',
+    reason: fallback !== first ? 'read_only_fallback' : matched ? 'model_affinity' : 'priority_fallback',
     info: fallback,
   };
 }

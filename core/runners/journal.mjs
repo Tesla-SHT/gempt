@@ -77,6 +77,8 @@ export function createRunJournal({
   record.deadline = deadlineForTimeout(timeoutSec, startMs);
   record.codex_thread_id = resolvedThreadId;
   record.runner_session_id = threadId || null;
+  // resolvedThreadId can be a local journal correlation ID until the CLI reports its session.
+  record.native_session_id = threadId || null;
   record.turn_id = resolvedTurnId;
 
   const progress = {
@@ -104,7 +106,7 @@ export function createRunJournal({
     saveRun(runFile, { ...record, session_id: sessionId, progress });
   };
 
-  const emit = (method, params = {}) => {
+  const emit = (method, params = {}, fields = {}) => {
     const line = JSON.stringify({
       method,
       params: {
@@ -112,15 +114,17 @@ export function createRunJournal({
         turnId: progress.turn_id,
         ...params,
       },
+      ...fields,
     });
     appendFileSync(eventsPath, `${line}\n`, 'utf8');
   };
 
   const setIdentity = (nextThreadId, nextTurnId = progress.turn_id, runnerMeta) => {
     let changed = false;
-    if (nextThreadId && nextThreadId !== record.codex_thread_id) {
+    if (nextThreadId && nextThreadId !== record.runner_session_id) {
       record.codex_thread_id = progress.thread_id = String(nextThreadId);
       record.runner_session_id = String(nextThreadId);
+      record.native_session_id = record.runner_session_id;
       changed = true;
     }
     if (nextTurnId && nextTurnId !== record.turn_id) {
@@ -135,6 +139,16 @@ export function createRunJournal({
       save(true);
       onIdentity?.(record.codex_thread_id, record.turn_id, record.sandbox, record.runner_session_id);
     }
+  };
+
+  const setRuntimeMeta = (meta = {}) => {
+    for (const [key, field] of Object.entries({
+      transport: 'transport', appliedEffort: 'applied_effort', appliedReadOnly: 'applied_read_only',
+      forkMode: 'fork_mode', runtimeCapabilities: 'runtime_capabilities',
+    })) {
+      if (meta[key] !== undefined) record[field] = meta[key];
+    }
+    save(true);
   };
 
   const setRunnerPid = (pid) => {
@@ -236,7 +250,7 @@ export function createRunJournal({
           reasoningOutputTokens: usage.reasoning_tokens,
         },
       },
-    });
+    }, { runUsage: usage });
     save(false);
   };
 
@@ -261,6 +275,7 @@ export function createRunJournal({
     record,
     progress,
     setIdentity,
+    setRuntimeMeta,
     setRunnerPid,
     appendDelta,
     completeMessage,

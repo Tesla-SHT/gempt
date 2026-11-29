@@ -39,6 +39,8 @@ import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 import { deadlineForTimeout, scheduleTimeout } from '../core/timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { runAppServer } from '../magpie_plugin/lib/app-server-run.mjs';
+import { createRunJournal } from '../core/runners/journal.mjs';
+import { turnEvidence } from '../core/run-journal.mjs';
 
 const execFileAsync = promisify(execFile);
 const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
@@ -1615,6 +1617,7 @@ test('local turn errors interrupt, while transport loss probes without cancellin
 
 test('expired connecting runs and persisted terminal events reconcile without a remote hold', () => {
   const expired = { source: 'magpie_exec', state: 'running', deadline: 1 };
+  assert.equal(reconcileRunState({ ...expired }).state, 'failed');
   for (const [pid, message] of [[2_147_483_000, /exited before connecting/], [process.pid, /timed out connecting/]]) {
     const run = reconcileRunState({ ...expired, pid, progress: { phase: 'connecting' } });
     assert.equal(run.state, 'failed');
@@ -1627,6 +1630,34 @@ test('expired connecting runs and persisted terminal events reconcile without a 
     assert.equal(run.state, phase === 'completed' ? 'finished' : phase);
     assert.equal(run.remote_turn_unconfirmed, undefined);
     if (phase === 'completed') assert.equal(run.result.turn_id, 'turn');
+  }
+});
+
+test('runner usage survives journal recovery for new events and legacy tokenUsage envelopes', (t) => {
+  const f = fixture(t);
+  const runFile = join(f.root, 'state.json');
+  const events = join(f.root, 'events.jsonl');
+  saveRun(runFile, {});
+  const journal = createRunJournal({ runFile, sessionId: 'local', cli: 'pi', model: 'test' });
+  assert.equal(journal.record.native_session_id, null);
+  journal.setIdentity('native-session');
+  journal.setRuntimeMeta({ transport: 'stdio', appliedEffort: null, appliedReadOnly: 'tool_allowlist' });
+  journal.recordUsage({ input_tokens: 12, output_tokens: 7, cached_input_tokens: 5 });
+  journal.finish();
+  const record = JSON.parse(readFileSync(runFile, 'utf8'));
+  assert.equal(record.native_session_id, 'native-session');
+  assert.equal(record.applied_read_only, 'tool_allowlist');
+  const usageEvent = readFileSync(events, 'utf8').trim().split('\n').map(JSON.parse)
+    .find((event) => event.method === 'thread/tokenUsage/updated');
+  assert.equal(usageEvent.runUsage.total_tokens, 19);
+  const recovered = () => turnEvidence(events, record.native_session_id, record.turn_id).usage;
+  assert.deepEqual(recovered(), usageEvent.runUsage);
+  const legacyTokens = usageEvent.params.tokenUsage.last;
+  delete usageEvent.runUsage;
+  for (const field of ['last', 'total']) {
+    usageEvent.params.tokenUsage = { [field]: legacyTokens };
+    writeFileSync(events, JSON.stringify(usageEvent) + '\n');
+    assert.deepEqual(recovered(), { input_tokens: 12, output_tokens: 7, cached_input_tokens: 5, total_tokens: 19 });
   }
 });
 

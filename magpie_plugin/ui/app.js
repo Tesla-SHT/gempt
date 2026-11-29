@@ -351,7 +351,11 @@ export function mountConsole(root, transport, {
       } else {
         const picked = runners.find((r) => r.id === current);
         if (picked?.available) {
-          hint.textContent = tr('{0} 已就绪 · {1}', picked.label, picked.path);
+          const caps = picked.capabilities || {};
+          hint.textContent = [tr('{0} 已就绪 · {1}', picked.label, picked.path),
+            caps.readOnly && caps.readOnly !== 'none' && tr('只读模式 {0}', caps.readOnly),
+            caps.effort && tr('推理强度'), caps.fork && tr('原生分叉'), caps.resume && tr('恢复会话'),
+          ].filter(Boolean).join(' · ');
         } else if (picked) {
           hint.textContent = tr('{0} 尚未安装 · 安装命令：{1}', picked.label, picked.install_hint);
         } else {
@@ -855,7 +859,7 @@ export function mountConsole(root, transport, {
     succeeded: '成功', finished: '成功', failed: '失败', retried: '重试', running: '运行中', queued: '排队中',
     waiting_gemini: '等待 Gemini', interrupted: '已中止', outcome_unknown: '状态未知', canceled: '已取消',
   };
-  const phases = { ...statuses, connecting: '连接 Codex', completed: '已完成' };
+  const phases = { ...statuses, connecting: '正在连接执行服务', completed: '已完成' };
   const activeRunStates = new Set(['queued', 'running', 'waiting_gemini']);
   const interrupts = new Set();
   const checks = { passed: '已通过', failed: '失败', unverified: '未验证', not_requested: '未要求' };
@@ -1588,7 +1592,7 @@ export function mountConsole(root, transport, {
     badge.dataset.status = status;
     if (unconfirmed) {
       badge.dataset.unconfirmed = 'true';
-      badge.title = tr('远端 Codex 回合可能仍在运行，请勿同会话盲目并发派发；可尝试中止以确认终态');
+      badge.title = tr('远端回合可能仍在运行，请等待当前回合结束');
       badge.style.color = 'var(--activity-amber, var(--gp-warn))';
       badge.style.fontWeight = '600';
     }
@@ -1613,9 +1617,9 @@ export function mountConsole(root, transport, {
       control.title = tr('嵌入式只读视图');
       return control;
     }
-    if (runState(run) === 'queued') {
+    if (!run.can_interrupt) {
       control.disabled = true;
-      control.title = tr('等待 Codex 启动当前轮');
+      control.title = run.control_reason === 'waiting_for_turn' ? tr('等待执行器启动当前轮') : tr('当前回合无法中止');
       return control;
     }
     const id = run.run_id;
@@ -2049,7 +2053,14 @@ export function mountConsole(root, transport, {
     add(tr('响应模型'), r.model);
     add(tr('供应商 · 账号'), providerText(r));
     add(tr('档位'), r.tier && titleCaseTier(r.tier));
-    add(tr('推理强度'), r.reasoning_effort);
+    if (r.requested_effort && r.requested_effort !== r.applied_effort) {
+      add(tr('请求的推理强度'), r.requested_effort);
+      add(tr('实际推理强度'), r.applied_effort || tr('未应用'));
+    } else {
+      add(tr('推理强度'), r.applied_effort || r.reasoning_effort);
+    }
+    add(tr('执行方式'), r.transport);
+    add(tr('只读模式'), r.applied_read_only);
     add(tr('耗时'), duration(r.elapsed_sec));
     add('TTFT', msText(r.ttft_ms));
     add(tr('速度'), speedText(r.tokens_per_sec));
@@ -2060,7 +2071,7 @@ export function mountConsole(root, transport, {
       ? detailLink('sessions', r.session_id, tr('查看所属会话 ›')) : null);
     detailLine(info, tr('运行 ID'), r.run_id, true, r.run_id
       ? detailLink('live', r.run_id, tr('查看实时流 ›')) : null);
-    add(tr('Codex 线程 ID'), r.codex_thread_id, true);
+    add(tr('原生会话 ID'), r.native_session_id, true);
     add(tr('验证'), tr(checks[r.verification.status]) || r.verification.status);
     box.append(info);
     detailText(box, tr('目标'), r.goal);

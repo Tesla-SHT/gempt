@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { isValidSessionId, resolvePath, withinPath } from './state.mjs';
 import { removeBranchWorkspace, removeShareWorktree } from './worktrees.mjs';
-import { detectAvailableRunners, preferredRunnerForModel } from './runners/registry.mjs';
+import { detectAvailableRunners, nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
@@ -248,6 +248,14 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
       const seqs = remainingUnread.map((m) => m.seq);
       const formatted = formatBoardMessagesForWorker(remainingUnread);
       try {
+        let run;
+        try { run = ctx.readRunImpl(worker.run_id, ctx.sessionsDir, { readonly: true }); }
+        catch { /* The control endpoint will check the latest run identity. */ }
+        if (run && ACTIVE_STATES.has(run.state) && !runtimeCapabilities(run).steer) {
+          deliveries.push({ worker: worker.name, mode: 'deferred', seqs, run_id: worker.run_id,
+            reason: 'This runner does not support mid-turn steer.' });
+          continue;
+        }
         await ctx.steerRunImpl(worker.run_id, formatted, {
           configPath: ctx.configPath,
           sessionsDir: ctx.sessionsDir,
@@ -654,8 +662,9 @@ export async function handleSwarmAction(args = {}, options = {}) {
       }
       if (session) {
         const cli = session.cli || 'codex';
-        const id = cli === 'codex' ? session.codex_thread_id : session.runner_session_id;
+        const id = nativeSessionId(session);
         if (id && session.model) forkSource = { cli, model: session.model, id,
+          native_session_id: id, runtime_capabilities: { fork: runtimeCapabilities(session).fork === true },
           ...(cli === 'codex' ? { dynamic_board_tools: session.codex_dynamic_board_tools === true } : {}) };
       }
       const recent = await readBoardMessages(swarmId, { ...storage, limit: Infinity });
