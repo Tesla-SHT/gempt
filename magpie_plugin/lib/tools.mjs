@@ -1152,7 +1152,7 @@ export function createExecutionTools({
           if (!priorSession.sandbox || !VALID_SANDBOXES.includes(priorSession.sandbox)) {
             throw new Error(`Exec session '${args.session_id}' is missing a valid recorded sandbox.`);
           }
-          if ((!priorSession.cli || priorSession.cli === 'codex') && !priorSession.codex_thread_id) {
+          if ((!priorSession.cli || priorSession.cli === 'codex') && !nativeSessionId(priorSession)) {
             throw new Error(`Exec session '${args.session_id}' is missing codex_thread_id.`);
           }
           if (priorSession.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
@@ -1297,7 +1297,7 @@ export function createExecutionTools({
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: swarmFork.prompt } : null;
-        const requestedSettings = { requested_effort: effort ?? null, requested_sandbox: requestedSandbox };
+        const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli });
         let res;
         try {
@@ -1415,7 +1415,7 @@ export function createExecutionTools({
           usage: res.usage,
           extra: {
             ...(resolvedCli !== 'codex' ? { cli: resolvedCli } : {}),
-            requested_effort: effort,
+            requested_effort: requestedSettings.requested_effort,
             applied_effort: runtimeMeta.applied_effort ?? 'none',
             applied_read_only: runtimeMeta.applied_read_only ?? 'none',
             transport: runtimeMeta.transport,
