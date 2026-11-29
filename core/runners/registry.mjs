@@ -42,7 +42,8 @@ export function runtimeCapabilities(record = {}) {
 
 export function nativeSessionId(record) {
   return record?.native_session_id || record?.runner_session_id
-    || ((!record?.cli || record.cli === 'codex') && (record?.codex_thread_id || record?.thread_id || record?.progress?.thread_id))
+    || (String(record?.cli || 'codex').trim().toLowerCase() === 'codex'
+      && (record?.codex_thread_id || record?.thread_id || record?.progress?.thread_id))
     || null;
 }
 

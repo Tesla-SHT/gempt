@@ -656,8 +656,16 @@ export async function handleSwarmAction(args = {}, options = {}) {
       const source = forkWorker;
       let session = isValidSessionId(source?.session_id)
         ? readJsonSafe(join(ctx.sessionsDir, `${source.session_id}.json`)) : null;
-      if (!session && source?.run_id) {
-        try { session = ctx.readRunImpl(source.run_id, ctx.sessionsDir, { readonly: true }); }
+      if (source?.run_id) {
+        try {
+          const parentRun = ctx.readRunImpl(source.run_id, ctx.sessionsDir, { readonly: true });
+          if (parentRun && (!session || parentRun.session_id === session.session_id)) {
+            // The current transport can lose fork capability while a session is still running.
+            session = { ...session, ...parentRun,
+              native_session_id: nativeSessionId(parentRun), runner_session_id: parentRun.runner_session_id,
+              codex_thread_id: parentRun.codex_thread_id };
+          }
+        }
         catch { /* The parent may still be starting or its run may have been pruned. */ }
       }
       if (session) {

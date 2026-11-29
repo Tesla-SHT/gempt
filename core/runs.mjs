@@ -1,5 +1,4 @@
 import { once } from 'node:events';
-import { nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
@@ -16,14 +15,13 @@ import { atomicJson, resolvePath, validateSessionId, withLock, withLockSync, wit
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { turnEvidence } from './run-journal.mjs';
-import { getRunner } from './runners/registry.mjs';
+import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { resolveImplicitSwarmId, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id;
 const turnOf = (r) => r.turn_id || r.progress?.turn_id;
 const cliOf = (r) => String(r.cli || 'codex').trim().toLowerCase() || 'codex';
 const serverOf = (r) => r.server_url || r.runner_meta?.server_url;
-const nativeSessionOf = (r) => r.native_session_id || r.runner_session_id || (cliOf(r) === 'codex' ? threadOf(r) : null);
 const terminalTurn = (turn) => ['completed', 'failed', 'interrupted'].includes(turn?.status);
 
 export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
@@ -72,17 +70,13 @@ export function runRuntimeSummary(record) {
     ...result, ...record, cli,
     runtime_capabilities: record.runtime_capabilities ?? result.runtime_capabilities,
   };
-  const canSteer = runnerCanControl(runtime, 'steer');
-  const canInterrupt = runnerCanControl(runtime, 'interrupt');
-  let reason = null;
-  if (!canSteer && !canInterrupt) {
-    reason = record.state === 'queued' ? 'waiting_for_turn'
-      : ACTIVE_STATES.has(record.state) ? 'control_unavailable' : 'inactive';
-  }
+  const runner = getRunner(cli);
+  const steerReason = controlReason(runtime, runner, 'steer');
+  const interruptReason = controlReason(runtime, runner, 'interrupt');
   const stringField = (value, max) => typeof value === 'string' ? value.slice(0, max) || null : null;
   return {
-    cli: stringField(cli, 32), can_control: canSteer, can_steer: canSteer, can_interrupt: canInterrupt,
-    control_reason: reason,
+    cli: stringField(cli, 32), can_control: !steerReason, can_steer: !steerReason, can_interrupt: !interruptReason,
+    control_reason: record.state === 'queued' ? 'waiting_for_turn' : (steerReason && interruptReason),
     native_session_id: stringField(nativeSessionId(runtime), 512),
     codex_thread_id: stringField(runtime.codex_thread_id, 512),
     transport: stringField(runtime.transport, 64),
@@ -139,7 +133,7 @@ export function saveCompletedRun(file, record, sessionsDir) {
   const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
   upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
     worker_name: record.swarm_agent, cli, model: result?.model || record.model,
-    native_session_id: nativeSessionOf({ ...record, ...result }),
+    native_session_id: nativeSessionId({ ...record, ...result }),
     fork_mode: result?.fork_mode || record.fork_mode, source_cwd: record.source_cwd || record.cwd,
     worktree_path: record.worktree_path }, { sessionsDir });
   saveRun(file, record);
@@ -322,7 +316,7 @@ async function settleTurn(record, turn, options, evidence) {
     if ((!fresh.remote_turn_unconfirmed && !ACTIVE_STATES.has(fresh.state)) ||
         (expectedTurnId && turn.turnId && expectedTurnId !== turn.turnId) ||
         turnOf(fresh) !== expectedTurnId || cliOf(fresh) !== cliOf(record) ||
-        threadOf(fresh) !== threadOf(record) || nativeSessionOf(fresh) !== nativeSessionOf(record) ||
+        threadOf(fresh) !== threadOf(record) || nativeSessionId(fresh) !== nativeSessionId(record) ||
         fresh.runner_session_id !== record.runner_session_id || serverOf(fresh) !== serverOf(record) ||
         fresh.runner_meta?.session_id !== record.runner_meta?.session_id ||
         (!options.interruptConfirmed && !runnerCanReconcile(fresh))) return null;
@@ -448,7 +442,7 @@ function controlReason(record, runner, action) {
     return 'unsupported';
   }
   if (runner.canControl?.(record, action) === false) return 'missing_identity';
-  if (action === 'steer' && runner.id === 'opencode' && (!serverOf(record) || !nativeSessionOf(record))) {
+  if (action === 'steer' && runner.id === 'opencode' && (!serverOf(record) || !nativeSessionId(record))) {
     return 'missing_identity';
   }
   return null;

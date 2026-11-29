@@ -1,5 +1,5 @@
 import { createExecutionTools } from './tools.mjs';
-import { readRun, saveCompletedRun, saveRun } from '../../core/runs.mjs';
+import { readRun, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -41,7 +41,7 @@ function fatal(error, origin) {
       const failed = { state: 'failed', error: String(error?.message || error) };
       const unknown = outcome ? outcome.remote_turn_unconfirmed
         : (latest.turn_id || latest.progress?.turn_id) && !['interrupted', 'failed', 'completed'].includes(latest.progress?.phase);
-      if (unknown && (!latest.cli || latest.cli === 'codex')) {
+      if (unknown && runnerCanReconcile(latest)) {
         failed.remote_turn_unconfirmed = true;
         failed.unconfirmed_at = outcome?.unconfirmed_at || latest.unconfirmed_at || new Date().toISOString();
       }

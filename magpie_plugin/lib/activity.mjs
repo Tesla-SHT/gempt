@@ -472,6 +472,7 @@ function readActivityRun(dir, id, liveRunChecks) {
         pid: data.pid,
         source: data.source,
         cli: data.cli,
+        transport: data.transport,
         runtime_capabilities: data.runtime_capabilities,
         runner_session_id: data.runner_session_id,
         native_session_id: data.native_session_id,

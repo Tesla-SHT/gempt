@@ -22,7 +22,7 @@ import { assertSafeOutDir } from '../scripts/build-agy-plugin.mjs';
 import { contextPath, readHostContext, updateHostContext } from '../core/host-context.mjs';
 import { handleSwarmAction, handleBoardAction } from '../core/swarm-engine.mjs';
 import { ensureSwarm, getRunLineage, getWorker, postBoardMessage, readBoardMessages, upsertWorker } from '../core/swarm-bus.mjs';
-import { runLiveOperation, workspaceRun } from '../core/live-service.mjs';
+import { runLiveOperation, runSummary, workspaceRun } from '../core/live-service.mjs';
 import { handleTool, TOOLS } from '../core/mcp-server.mjs';
 import { buildWaitCommand, dispatchRun, interruptRun, isRecentUnconfirmedRun, listActiveRoster, readRun,
   reconcileRunState, replyToolCall, runDirectory, runWithinRoot, saveRun, steerRun, waitForRun, waitForRuns } from '../core/runs.mjs';
@@ -1661,6 +1661,22 @@ test('runner usage survives journal recovery for new events and legacy tokenUsag
   }
 });
 
+test('Live projects per-transport controls and keeps local correlation IDs out of native identities', () => {
+  const record = { cli: 'opencode', state: 'running', codex_thread_id: 'local-correlation', turn_id: 'turn',
+    transport: 'stdio', applied_effort: null, applied_read_only: null, runtime_capabilities: { steer: false } };
+  const stdio = runSummary(record);
+  assert.equal(stdio.can_steer, false);
+  assert.equal(stdio.can_control, false);
+  assert.equal(stdio.can_interrupt, true);
+  assert.equal(stdio.native_session_id, null);
+  const server = runSummary({ ...record, transport: 'serve', runner_session_id: 'native-session',
+    runner_meta: { server_url: 'http://127.0.0.1:8080' }, runtime_capabilities: { steer: true, interrupt: false } });
+  assert.equal(server.transport, 'serve');
+  assert.equal(server.native_session_id, 'native-session');
+  assert.equal(server.can_steer, true);
+  assert.equal(server.can_interrupt, false);
+});
+
 test('repeated reads of a dead worker release the session after the unconfirmed hold', async (t) => {
   const f = fixture(t);
   const id = 'b'.repeat(32);
@@ -1862,7 +1878,14 @@ test('worker records uncaught exceptions and unhandled rejections during a live 
     const trigger = join(f.root, kind);
     const env = { ...f.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, FAULT_TRIGGER: trigger, FAULT_KIND: kind };
     const { run_id } = await dispatchRun({ goal: 'Request a cross-check', cwd: f.cwd, background: true }, { ...f, env });
-    assert.equal((await waitForRun(run_id, { ...f, timeoutSec: 5 })).state, 'waiting_gemini');
+    const waiting = await waitForRun(run_id, { ...f, timeoutSec: 5 });
+    assert.equal(waiting.state, 'waiting_gemini');
+    const canReconcile = kind === 'uncaughtException';
+    if (!canReconcile) {
+      saveRun(join(runDirectory(run_id, f.sessionsDir), 'state.json'), {
+        ...waiting, runtime_capabilities: { ...waiting.runtime_capabilities, reconcile: false },
+      });
+    }
     writeFileSync(trigger, '');
     const failed = await until(() => {
       const run = readRun(run_id, f.sessionsDir);
@@ -1870,7 +1893,7 @@ test('worker records uncaught exceptions and unhandled rejections during a live 
     });
     assert.equal(failed.error, 'Worker fault during live turn');
     assert.equal(failed.pending_tool_call, null);
-    assert.equal(failed.remote_turn_unconfirmed, true);
+    assert.equal(Boolean(failed.remote_turn_unconfirmed), canReconcile);
     assert.match(readFileSync(join(runDirectory(run_id, f.sessionsDir), 'worker.stderr.log'), 'utf8'), new RegExp(kind));
   }
 });
