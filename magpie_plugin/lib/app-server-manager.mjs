@@ -323,8 +323,8 @@ export function createAppServerManager({
       const childEnv = { ...env };
       for (const key of Object.keys(childEnv)) if (STRIPPED_ENV.includes(key.toUpperCase())) delete childEnv[key];
       childEnv.NO_PROXY = childEnv.no_proxy = '127.0.0.1,localhost,::1';
-      const [bin, ...prefix] = invocation(cli, env);
-      const args = [...prefix, 'app-server', ...extraArgs, '--listen', wsUrl, '--ws-auth', 'capability-token', '--ws-token-file', tokenFile,
+      const launch = invocation(cli, env);
+      const args = ['app-server', ...extraArgs, '--listen', wsUrl, '--ws-auth', 'capability-token', '--ws-token-file', tokenFile,
         '-c', 'model_providers.gempt_gateway.name="Magpie"',
         '-c', 'model_providers.gempt_gateway.base_url=' + JSON.stringify(proxyBaseUrl || gatewayUrl + '/v1'),
         '-c', 'model_providers.gempt_gateway.wire_api="responses"', '-c', 'model_provider="gempt_gateway"'];
@@ -335,10 +335,12 @@ export function createAppServerManager({
         childEnv.GEMPT_APP_SERVER_GATEWAY_TOKEN = proxyToken || gatewayKey;
         args.push('-c', 'model_providers.gempt_gateway.env_key="GEMPT_APP_SERVER_GATEWAY_TOKEN"');
       }
-      const spawnOpts = { cwd: homedir(), env: childEnv, windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'pipe'] };
+      const spawnOpts = { cwd: homedir(), env: childEnv, windowsHide: true, detached: true,
+        stdio: ['ignore', 'ignore', 'pipe'], ...launch.options };
+      const argv = launch.buildArgs(args);
       const spawned = child = spawnProcess === spawn
-        ? await launchDetached(bin, args, spawnOpts)
-        : spawnProcess(bin, args, spawnOpts);
+        ? await launchDetached(launch.command, argv, spawnOpts)
+        : spawnProcess(launch.command, argv, spawnOpts);
       spawned.unref?.();
       startedAt = Date.now();
       let stderr = '';

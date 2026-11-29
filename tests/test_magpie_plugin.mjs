@@ -13,11 +13,16 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
-import { buildMcpSnippet, findMagpieCli, listDispatchActivity, normalizeTitle, readActiveRuns, readState, setDefaultSandbox, setDefaultTier } from '../magpie_plugin/lib/backend.mjs';
+import { createGzip, gzipSync, constants as zlibConstants } from 'node:zlib';
+import {
+  buildMcpSnippet, findMagpieCli, initSubscriptionConfig, listDispatchActivity, normalizeTitle, readActiveRuns,
+  readOverview, readState, setDefaultSandbox, setDefaultTier, updateSettings,
+} from '../magpie_plugin/lib/backend.mjs';
 import { createAppServerManager, resolveCodexInvocation } from '../magpie_plugin/lib/app-server-manager.mjs';
 import { createThreadCacheKeys } from '../magpie_plugin/lib/codex-proxy.mjs';
 import { buildEscalationSuggestion } from '../magpie_plugin/lib/routing.mjs';
 import { startServer } from '../magpie_plugin/lib/server.mjs';
+import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 import { createExecutionTools, createGemptTools } from '../magpie_plugin/lib/tools.mjs';
 import { TOOLS } from '../core/mcp-server.mjs';
 import { waitForRun } from '../core/runs.mjs';
@@ -59,10 +64,76 @@ test('thread cache keys expire after inactivity and evict least recently used ma
   assert.equal(keys.lookup('legacy-fork', 'm').cacheKey, 'unrecorded-parent');
 });
 
+test('Codex proxy preserves SSE across a quiet gateway with compression advertised', { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gempt-sse-'));
+  const events = ['data: first\n\n', 'event: response.completed\ndata: last\n\n'];
+  const seen = new Map();
+  let svc;
+  const gateway = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.set(req.url, { body: Buffer.concat(chunks).toString(), encoding: req.headers['accept-encoding'] });
+    const firstByteDelayed = req.url.endsWith('?first-byte');
+    if (firstByteDelayed) await sleep(16_000);
+    if (res.destroyed) return;
+    res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+    const gzip = req.headers['accept-encoding']?.includes('gzip') && createGzip({ flush: zlibConstants.Z_SYNC_FLUSH });
+    if (gzip) {
+      res.setHeader('content-encoding', 'gzip');
+      gzip.pipe(res);
+    }
+    const stream = gzip || res;
+    stream.write(events[0]);
+    if (!firstByteDelayed) await sleep(16_000);
+    stream.end(events[1]);
+  });
+  t.after(async () => {
+    await svc?.close();
+    await new Promise((done) => {
+      gateway.close(done);
+      gateway.closeAllConnections();
+    });
+    rmSync(root, { recursive: true, force: true });
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const configPath = join(root, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ magpie: { base_url: 'http://127.0.0.1:' + gateway.address().port, api_key: 'upstream-test' } }));
+  svc = await startServer({ port: 0, configPath, sessionsDir: join(root, 'sessions'), manageAppServer: false });
+  const token = readFileSync(join(root, 'codex-proxy.token'), 'utf8').trim();
+  const body = '{"model":"test","stream":true}';
+  const results = await Promise.all(['?first-byte', '?between-events'].map(async (suffix) => {
+    const started = performance.now();
+    const response = await fetch(`http://127.0.0.1:${svc.port}/v1/codex-proxy/responses${suffix}`, {
+      method: 'POST', body, signal: AbortSignal.timeout(25_000),
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'accept-encoding': 'gzip, zstd',
+        'session-id': 'test', 'thread-id': 'test' },
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    const firstAt = performance.now();
+    assert.equal(first.done, false);
+    const chunks = [first.value];
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) chunks.push(chunk.value);
+    assert.equal(Buffer.concat(chunks).toString(), events.join(''));
+    const idle = suffix === '?first-byte' ? firstAt - started : performance.now() - firstAt;
+    assert.ok(idle > 15_000, `expected >15s without SSE data for ${suffix}, saw ${Math.round(idle)}ms`);
+    return { suffix, headers: response.headers };
+  }));
+  for (const { suffix, headers } of results) {
+    assert.deepEqual(seen.get('/v1/responses' + suffix), { body, encoding: 'identity' });
+    assert.equal(headers.get('content-encoding'), null);
+    assert.equal(headers.get('x-accel-buffering'), 'no');
+    assert.match(headers.get('cache-control'), /\bno-cache\b/);
+  }
+});
+
 test('resident Codex proxy authenticates IPC and bearer separately and streams mapped responses', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'gempt-proxy-'));
   const seen = [];
   let finishStream;
+  let upstreamClosed;
   const gateway = http.createServer(async (req, res) => {
     if (req.url.endsWith('?large')) {
       const hash = createHash('sha256');
@@ -76,6 +147,12 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
       res.writeHead(429, { 'retry-after': '3' });
       return res.end('rate limited');
     }
+    // A gateway that negotiates gzip can finish HTTP framing with an incomplete gzip member.
+    if (req.url.endsWith('?truncated-gzip') && req.headers['accept-encoding']?.includes('gzip')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
+      return res.end(gzipSync('data: first\n\ndata: last\n\n').subarray(0, 14));
+    }
+    if (req.url.endsWith('?cancel')) upstreamClosed = once(res, 'close').then(() => res.writableEnded);
     res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'from-magpie' });
     res.write('data: first\n\n');
     if (req.url.endsWith('?stream')) await new Promise((resolve) => { finishStream = resolve; });
@@ -83,6 +160,7 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
       finishStream = () => res.destroy();
       return;
     }
+    if (req.url.endsWith('?cancel')) return;
     res.end('data: last\n\n');
   });
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
@@ -101,7 +179,10 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
   t.after(async () => {
     finishStream?.();
     await svc.close();
-    await new Promise((resolve) => gateway.close(resolve));
+    await new Promise((resolve) => {
+      gateway.close(resolve);
+      gateway.closeAllConnections();
+    });
     rmSync(root, { recursive: true, force: true });
   });
   assert.ok((await svc.appServer.ensureRunning()).running);
@@ -199,6 +280,14 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
   const precise = '{"prompt_cache_key":"child","tools":[{"maximum":9007199254740993}]}';
   await (await post(precise, { conversation_id: 'unregistered-header' })).text();
   assert.equal(seen.at(-1).body, precise.replace('"child"', '"grandparent"'));
+  const uncompressed = await post(solo, { 'accept-encoding': 'gzip, zstd' }, '?truncated-gzip');
+  assert.equal(await uncompressed.text(), 'data: first\n\ndata: last\n\n');
+  const cancelled = (await post(solo, {}, '?cancel')).body.getReader();
+  assert.equal(Buffer.from((await cancelled.read()).value).toString(), 'data: first\n\n');
+  await cancelled.cancel();
+  const cancelDeadline = AbortSignal.timeout(2000);
+  assert.equal(await Promise.race([upstreamClosed,
+    once(cancelDeadline, 'abort').then(() => assert.fail('cancel did not close the upstream'))]), false);
   const broken = await post(solo, {}, '?broken');
   const brokenReader = broken.body.getReader();
   assert.equal(Buffer.from((await brokenReader.read()).value).toString(), 'data: first\n\n');
@@ -395,9 +484,15 @@ test('shared Console HTTP adapter preserves relative HTTP paths and authenticati
     await transport.saveSettings(settings);
     assert.equal(request[0], `${base}api/settings`);
     assert.deepEqual(JSON.parse(request[1].body), settings);
+    await transport.runAction('tier', { tier: 'opus' });
+    assert.equal(request[0], `${base}api/tier`);
+    assert.deepEqual(JSON.parse(request[1].body), { tier: 'opus' });
     await transport.runAction('interrupt_run', { run_id: 'a'.repeat(32) });
     assert.equal(request[0], `${base}api/runs/${'a'.repeat(32)}/interrupt`);
   }
+  const wrongPage = createHttpTransport('test-key', async () => new Response('<!doctype html>'));
+  await assert.rejects(wrongPage.saveSettings(settings), /设置响应格式无效/);
+  await assert.rejects(wrongPage.runAction('tier', { tier: 'opus' }), /设置响应格式无效/);
 });
 
 test('built HTTP UI uses the full shared Console markup and scoped styles', () => {
@@ -1356,6 +1451,72 @@ test('fresh subscription_only auto-discovers openai/* backup when switching to a
   }
 });
 
+test('Magpie state and settings round-trip concurrency independently of work split and effort', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-concurrency-settings-'));
+  const magpie = await startMockMagpie([{ id: 'codex/gpt-6.2-sol', owned_by: 'codex' }]);
+  t.after(async () => {
+    await magpie.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const configPath = join(dir, 'config.json');
+  const options = { configPath, sessionsDir: join(dir, 'sessions'), magpieConfigDir: dir };
+  const routingPolicy = {
+    work_split: 'gemini',
+    mcp_effort: 'high',
+    auto_effort: true,
+    pairings: { hydrogen: 'codex/gpt-6.2-sol' },
+    excluded_models: ['other/model'],
+  };
+  writeFileSync(configPath, JSON.stringify({ magpie: { base_url: magpie.url }, routing_policy: routingPolicy }));
+
+  const state = await readState(options);
+  const overview = await readOverview(options);
+  assert.equal(state.concurrency, 'auto');
+  assert.equal(overview.concurrency, 'auto');
+  assert.deepEqual(Object.keys(state.concurrency_profiles), ['solo', 'auto', 'parallel']);
+  assert.deepEqual(overview.concurrency_profiles, state.concurrency_profiles);
+
+  const savedPolicy = () => JSON.parse(readFileSync(configPath, 'utf8')).routing_policy;
+  for (const concurrency of ['solo', 'auto', 'parallel']) {
+    assert.equal((await updateSettings({ concurrency }, options)).ok, true);
+    assert.deepEqual(savedPolicy(), { ...routingPolicy, concurrency });
+    assert.equal((await readOverview(options)).concurrency, concurrency);
+  }
+  assert.equal((await readState(options)).concurrency, 'parallel');
+
+  assert.equal((await updateSettings({ routing_policy: { concurrency: 'solo' } }, options)).ok, true);
+  assert.deepEqual(savedPolicy(), { ...routingPolicy, concurrency: 'solo' });
+  const before = readFileSync(configPath, 'utf8');
+  for (const concurrency of ['bogus', ' parallel ', 3, null]) {
+    const flat = await updateSettings({ work_split: 'balanced', concurrency }, options);
+    const nested = await updateSettings({ routing_policy: { concurrency } }, options);
+    assert.equal(flat.status, 400);
+    assert.equal(nested.status, 400);
+    assert.equal(readFileSync(configPath, 'utf8'), before);
+  }
+});
+
+test('Magpie subscription bootstrap defaults and preserves concurrency', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-concurrency-bootstrap-'));
+  const magpie = await startMockMagpie([{ id: 'codex/gpt-6.2-sol', owned_by: 'codex' }]);
+  t.after(async () => {
+    await magpie.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const [name, routing_policy, expected] of [
+    ['default', { work_split: 'balanced' }, 'auto'],
+    ['existing', { work_split: 'gpt', concurrency: 'parallel' }, 'parallel'],
+  ]) {
+    const configPath = join(dir, `${name}.json`);
+    writeFileSync(configPath, JSON.stringify({ magpie: { base_url: magpie.url }, routing_policy }));
+    const result = await initSubscriptionConfig({ configPath });
+    assert.equal(result.ok, true, result.error);
+    const saved = JSON.parse(readFileSync(configPath, 'utf8')).routing_policy;
+    assert.equal(saved.concurrency, expected);
+    assert.equal(saved.work_split, routing_policy.work_split);
+  }
+});
+
 test('settings batch validates atomically and failover preserves changes made during the gateway probe', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'gempt-settings-'));
   const configPath = join(dir, 'config.json');
@@ -1409,6 +1570,72 @@ test('settings batch validates atomically and failover preserves changes made du
   assert.equal(saved.routing_policy.failover_mode, 'api_fallback');
   assert.equal(saved.routing_policy.pairings.hydrogen, 'group/custom-worker');
   assert.equal(saved.routing_policy.work_split, 'balanced');
+});
+
+test('authenticated iframe routing settings persist while Codex app-server fails to start', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-routing-settings-'));
+  const configPath = join(dir, 'config.json');
+  const magpieConfigDir = join(dir, 'magpie');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(configPath, JSON.stringify({
+    magpie: { base_url: 'http://127.0.0.1:1' },
+    codex: { cli_path: process.execPath },
+    routing_policy: { default_tier: 'sonnet', mcp_effort: 'xhigh', pairings: { hydrogen: 'codex/gpt-6.2-astra' } },
+  }));
+  const error = "ENOEXEC: unknown error, posix_spawn '/fixture/codex'";
+  const svc = await startServer({
+    port: 0, configPath, magpieConfigDir, sessionsDir: join(dir, 'sessions'), manageAppServer: true,
+    appServerOptions: {
+      env: { ...process.env, GEMPT_APP_SERVER_STATE: join(dir, 'app-server.json') },
+      spawnProcess() { throw Object.assign(new Error(error), { code: 'ENOEXEC' }); },
+      backoffMs: [],
+    },
+  });
+  try {
+    await svc.appServer.ensureRunning();
+    assert.equal(svc.appServer.getStatus().error, error);
+    const origin = `http://127.0.0.1:${svc.port}`;
+    const page = await rawHttpGet({ port: svc.port, path: '/' });
+    assert.equal(page.status, 200);
+    const key = page.text.match(/<meta name="gempt-key" content="([^"]+)">/)[1];
+    const headers = { Origin: 'null', 'Content-Type': 'application/json', 'x-gempt-key': key };
+    const post = (route, body, requestHeaders = headers) => fetch(origin + '/api/' + route, {
+      method: 'POST', headers: requestHeaders, body: JSON.stringify(body),
+    });
+    for (const [route, body] of [
+      ['settings', { auto_effort: false, mcp_effort: 'high', pairing: { family: 'hydrogen', model: 'default' } }],
+      ['tier', { tier: 'opus' }],
+    ]) {
+      assert.equal((await post(route, body, { ...headers, 'x-gempt-key': 'wrong' })).status, 401);
+      assert.equal((await post(route, body, { ...headers, Origin: 'https://example.invalid' })).status, 403);
+      const response = await post(route, body);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('access-control-allow-origin'), 'null');
+      assert.equal((await response.json()).ok, true);
+    }
+    for (const route of ['live/steer', 'live/interrupt', 'live/reply', 'swarm/post', 'swarm/action', 'swarm/feedback',
+      'app-server/restart', `runs/${'a'.repeat(32)}/interrupt`, 'install-agy']) {
+      const unauthorized = await post(route, {}, { Origin: 'null', 'Content-Type': 'application/json' });
+      assert.equal(unauthorized.status, 401, route);
+      const opaque = await post(route, { settingsKey: key, sidecarWriteAuthorized: true });
+      assert.equal(opaque.status, 403, route);
+      assert.deepEqual(await opaque.json(), { error: 'invalid origin' }, route);
+      assert.equal((await post(route, {}, { ...headers, Origin: 'https://example.invalid' })).status, 403, route);
+    }
+    const { configured, app_server, default_tier, mcp_effort, auto_effort, pairings, tiers } =
+      await (await fetch(origin + '/api/overview', { headers })).json();
+    assert.equal(configured, true);
+    assert.equal(app_server.running, false);
+    assert.equal(app_server.healthy, false);
+    assert.equal(app_server.error, error);
+    assert.equal(default_tier, 'opus');
+    assert.equal(tiers.find(({ active }) => active).id, 'opus');
+    assert.equal(mcp_effort, 'high');
+    assert.equal(auto_effort, false);
+    assert.equal(pairings.hydrogen, 'default');
+  } finally {
+    await svc.close();
+  }
 });
 
 test('history API paginates GemPT dispatches, correlates exec receipts and returns full transcripts', async (t) => {
@@ -1961,6 +2188,9 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
         version: 1,
         magpie: { base_url: magpie.url },
         codex: { default_sandbox: 'workspace-write' },
+        // This fixture provides only a mock Codex server. Auto selection would
+        // send unprefixed models to any opencode installed on the host.
+        execution: { default_cli: 'codex', cli_paths: { codex: process.execPath } },
         routing_policy: { default_tier: 'opus', failover_mode: 'subscription_only', auto_effort: true },
         tiers: {
           sonnet: { consult_model: 'codex/gpt-6.2-sol', exec_model: 'codex/gpt-6.2-sol', reasoning_effort: 'medium' },
@@ -2822,7 +3052,9 @@ test('Windows Codex shim resolution supports non-npm shims and server probe reje
   writeFileSync(customCmd, '@echo off\r\necho fake\r\n');
   writeFileSync(comspec, '');
   const resolved = resolveCodexInvocation(customCmd, { ComSpec: comspec }, 'win32');
-  assert.deepEqual(resolved, [comspec, '/d', '/s', '/c', customCmd]);
+  assert.equal(resolved.command, comspec);
+  assert.equal(resolved.options.windowsVerbatimArguments, true);
+  assert.deepEqual(resolved.buildArgs(['--help']).slice(0, 4), ['/d', '/v:off', '/s', '/c']);
 
   const spoof = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -3171,7 +3403,14 @@ test('app-server manager runs periodic health probes for Linux children and clos
     healthIntervalMs: 0,
   });
   managers.push(delayedFollower);
-  const restarted = await delayedFollower.restart();
+  const restartFromSidecar = (sidecarWriteAuthorized) => dispatchPageApi({
+    method: 'POST', url: new URL('http://localhost/api/app-server/restart'),
+    opaqueOrigin: true, sidecarWriteAuthorized, readBody: () => ({}),
+  }, { sidecarJson: true, appServer: delayedFollower });
+  assert.equal((await restartFromSidecar(false)).status, 403);
+  assert.equal(ownerMgr.getStatus().pid, oldPid);
+  const { status, body: restarted } = await restartFromSidecar(true);
+  assert.equal(status, 200, restarted.error);
   assert.equal(restarted.ok, true, restarted.error);
   assert.equal(restarted.status, 200);
   assert.equal(restarted.app_server.running, true);

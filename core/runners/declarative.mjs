@@ -1,10 +1,14 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
   buildRunnerBaseEnv,
   findExecutable,
+  isUsableCopilotExecutable,
   resolveExecutableInvocation,
   terminateProcessTree,
 } from './detect.mjs';
@@ -21,8 +25,13 @@ export const DECLARATIVE_SPECS = [
     binaryNames: ['pi'],
     envVars: ['PI_CLI_PATH', 'PI_BIN'],
     installHint: 'npm install -g @mariozechner/pi-coding-agent',
-    buildArgs: ({ model }) => ['-p', '--mode', 'json', ...(model ? ['--model', model] : [])],
-    extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { PI_BASE_URL: `${gatewayUrl}/v1`, PI_API_KEY: apiKey } : {},
+    buildArgs: ({ model, sandbox, runnerSessionId, gatewayUrl }) => [
+      '-p', '--mode', 'json',
+      ...(gatewayUrl && model ? ['--provider', 'gempt'] : []),
+      ...(model ? ['--model', model] : []),
+      ...(runnerSessionId ? ['--session', runnerSessionId] : ['--no-session']),
+      ...(sandbox === 'read-only' ? ['--tools', 'read,grep,find,ls'] : []),
+    ],
   },
   {
     id: 'cursor',
@@ -68,6 +77,7 @@ export const DECLARATIVE_SPECS = [
   {
     id: 'copilot',
     label: 'GitHub Copilot CLI',
+    validateCandidate: isUsableCopilotExecutable,
     binaryNames: ['copilot'],
     envVars: ['COPILOT_CLI_PATH', 'COPILOT_BIN'],
     installHint: 'npm install -g @github/copilot',
@@ -85,6 +95,44 @@ export const DECLARATIVE_SPECS = [
   },
 ];
 
+function recordPiMessage(message, index, finished, journal, state) {
+  const id = `pi-msg-${index}`;
+  const previous = state.piMessages[index] || {};
+  const text = Array.isArray(message.content)
+    ? message.content.filter((block) => typeof block?.text === 'string').map((block) => block.text).join('\n')
+    : '';
+  if (text && (text !== previous.text || (finished && !previous.finished))) {
+    if (!finished && text.startsWith(previous.text || '')) {
+      journal.appendDelta(id, text.slice(previous.text?.length || 0));
+    } else {
+      journal.completeMessage(id, text);
+    }
+  }
+  const usage = JSON.stringify(message.usage) ?? previous.usage;
+  if (usage !== previous.usage) journal.recordUsage(message.usage, id);
+  state.piMessages[index] = { text: text || previous.text, usage, finished: finished || previous.finished };
+  if (finished && (message.stopReason === 'error' || message.stopReason === 'aborted')) {
+    state.resultError = message.errorMessage || `Pi request ${message.stopReason}.`;
+  }
+}
+
+function ingestPiEvent(ev, journal, state) {
+  const { type, message } = ev;
+  if (type === 'agent_end') {
+    const messages = Array.isArray(ev.messages) ? ev.messages : [message];
+    messages.filter((entry) => entry?.role === 'assistant').forEach((entry, index) => {
+      recordPiMessage(entry, index, true, journal, state);
+    });
+    return true;
+  }
+  if (type !== 'message_update' && type !== 'message_end' && type !== 'turn_end') return false;
+  if (message?.role === 'assistant') {
+    recordPiMessage(message, state.piTurnIndex, type !== 'message_update', journal, state);
+    if (type === 'turn_end') state.piTurnIndex++;
+  }
+  return true;
+}
+
 function ingestStructuredLine(ev, journal, state) {
   if (!ev || typeof ev !== 'object') return false;
   const sid = ev.session_id || ev.sessionId || ev.sessionID;
@@ -94,6 +142,7 @@ function ingestStructuredLine(ev, journal, state) {
   if (ev.usage || ev.stats || ev.tokens) {
     journal.recordUsage(ev.usage || ev.stats || ev.tokens);
   }
+  if (state.id === 'pi' && ingestPiEvent(ev, journal, state)) return true;
   if (typeof ev.delta === 'string' && ev.delta) {
     journal.appendDelta(`${state.id}-stream`, ev.delta);
     return true;
@@ -153,15 +202,16 @@ export function createDeclarativeRunner(spec) {
 
     detect(cfg = {}, env = process.env, opts = {}) {
       const configured = String(cfg?.execution?.cli_paths?.[spec.id] || '').trim();
-      const resolvedPath = findExecutable({
-        configuredPath: configured,
+      const detection = {
         envVars: spec.envVars,
         binaryNames: spec.binaryNames,
         env,
         ...opts,
-      });
+        validateCandidate: spec.validateCandidate,
+      };
+      const resolvedPath = findExecutable({ ...detection, configuredPath: configured });
       const autoDetectedPath = configured
-        ? findExecutable({ envVars: spec.envVars, binaryNames: spec.binaryNames, env, ...opts })
+        ? findExecutable(detection)
         : resolvedPath;
       return {
         id: spec.id,
@@ -181,6 +231,7 @@ export function createDeclarativeRunner(spec) {
         cliPath,
         env = process.env,
         runFile,
+        runDir,
         sessionId,
         onIdentity,
         prompt,
@@ -209,9 +260,9 @@ export function createDeclarativeRunner(spec) {
         onIdentity,
       });
 
-      const [bin, ...prefix] = resolveExecutableInvocation(cliPath, { env });
-      const args = [...prefix, ...spec.buildArgs({ model, sandbox, runnerSessionId })];
+      const invocation = resolveExecutableInvocation(cliPath, { env });
       const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
+      const args = spec.buildArgs({ model, sandbox, runnerSessionId, gatewayUrl: cleanGateway });
       const token = String(apiKey || '').trim() || 'gempt-local';
       const childEnv = buildRunnerBaseEnv({
         env,
@@ -224,17 +275,39 @@ export function createDeclarativeRunner(spec) {
         extra: spec.extraEnv ? spec.extraEnv({ gatewayUrl: cleanGateway, apiKey: token }) : {},
       });
 
-      const child = spawn(bin, args, {
-        cwd,
-        env: childEnv,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      let temporaryDir;
+      let child;
+      try {
+        if (spec.id === 'pi' && cleanGateway && model) {
+          const baseDir = runDir || (temporaryDir = mkdtempSync(join(tmpdir(), 'gempt-pi-')));
+          const agentDir = resolve(baseDir, 'pi-agent');
+          mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+          const gempt = {
+            baseUrl: `${cleanGateway}/v1`,
+            apiKey: token,
+            api: 'openai-completions',
+            models: [{ id: model, name: model }],
+          };
+          writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { gempt } }), { mode: 0o600 });
+          childEnv.PI_CODING_AGENT_DIR = agentDir;
+        }
+        child = spawn(invocation.command, invocation.buildArgs(args), {
+          cwd,
+          env: childEnv,
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          ...invocation.options,
+        });
+      } catch (error) {
+        if (temporaryDir) rmSync(temporaryDir, { recursive: true, force: true });
+        throw error;
+      }
       journal.setRunnerPid(child.pid);
 
       let timedOut = false;
       let stderr = '';
-      const parseState = { id: spec.id, msgSeq: 0, resultText: '', resultError: '' };
+      const parseState = { id: spec.id, msgSeq: 0, resultText: '', resultError: '', piTurnIndex: 0, piMessages: [] };
       const timer = scheduleTimeout(() => {
         timedOut = true;
         terminateProcessTree(child);
@@ -251,7 +324,7 @@ export function createDeclarativeRunner(spec) {
         if (!trimmed) return;
         try {
           const parsed = JSON.parse(trimmed);
-          if (!ingestStructuredLine(parsed, journal, parseState)) {
+          if (!ingestStructuredLine(parsed, journal, parseState) && spec.id !== 'pi') {
             journal.appendDelta(`${spec.id}-raw`, `${trimmed}\n`);
           }
         } catch {
@@ -260,6 +333,7 @@ export function createDeclarativeRunner(spec) {
       });
 
       child.stdin.on('error', () => {});
+      // Pi consumes piped prompts only after EOF. Keeping prompts on stdin also avoids argv limits.
       child.stdin.end(String(prompt || ''));
 
       const exitResult = await new Promise((resolveExit, rejectExit) => {
@@ -270,6 +344,7 @@ export function createDeclarativeRunner(spec) {
         child.once('close', (code, signal) => resolveExit({ code, signal }));
       }).finally(() => {
         timer?.();
+        if (temporaryDir) rmSync(temporaryDir, { recursive: true, force: true });
       });
       await rlClosed;
 

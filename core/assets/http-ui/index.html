@@ -340,6 +340,13 @@
     </div>
 
     <main id="overview" class="panel-main" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+      <section id="settings-read-only" class="notice-banner" hidden>
+        <div class="notice-content">
+          <p class="notice-text">当前侧栏仅支持查看设置。请在独立控制台修改。</p>
+          <a id="settings-standalone" class="pill-copy-btn" target="_blank" rel="noopener noreferrer">在独立控制台打开</a>
+          <button id="settings-copy-link" type="button" class="pill-copy-btn">复制控制台链接</button>
+        </div>
+      </section>
       <section id="setup-banner" class="notice-banner" hidden aria-live="polite">
         <div class="notice-content">
           <p id="setup-banner-text" class="notice-text"></p>
@@ -436,10 +443,15 @@
               <select id="execution-cli" name="default_cli" aria-describedby="execution-cli-hint"></select>
               <span id="execution-cli-hint" class="control-hint"></span>
             </div>
+            <fieldset id="concurrency-controls" class="control-fieldset" hidden>
+              <legend class="control-legend">GPT 并发度</legend>
+              <div id="concurrency-options" class="seg-control"></div>
+              <span id="concurrency-detail" class="control-hint" aria-live="polite"></span>
+            </fieldset>
             <fieldset id="pairing-controls" class="control-fieldset">
               <legend class="control-legend">Gemini 下属模型</legend>
               <div class="pairing-options" id="pairing-options"></div>
-              <span class="control-hint">从 Magpie 选择下属模型。Swarm 跟随协调者的配对。</span>
+              <span id="pairing-hint" class="control-hint">从 Magpie 选择下属模型。Swarm 跟随协调者的配对。</span>
             </fieldset>
           </section>
           <div class="route-controls">
@@ -484,7 +496,11 @@
               </div>
               <span id="effort-hint" class="control-hint">选「智能」按任务复杂度调整思考强度</span>
             </fieldset>
-
+            <div class="execution-choice">
+              <label for="default-tier" class="control-legend">默认档位</label>
+              <select id="default-tier" name="default_tier" aria-describedby="default-tier-hint" disabled></select>
+              <span id="default-tier-hint" class="control-hint">未指定档位或 Gemini 配对的新任务使用此档位。</span>
+            </div>
           </div>
 
           <details id="advanced-settings" class="advanced-settings">

@@ -11,27 +11,45 @@ description: >-
 
 GemPT v0.11.0 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MCP 提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种可插拔执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）以及按 Hydrogen、Neon、Carbon 家族配对 Magpie 模型。
 
-> 启用本插件时，`rules/AGENTS.md` 会常驻生效；按 Magpie 面板的 5 档工作分工（0% / 15% / 35% / 60% / 80%）决定何时委派。
+> 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 5 档工作分工（0% / 15% / 35% / 60% / 80%）决定何时委派。并发模式 `routing_policy.concurrency` 独立控制活动 GPT 工位数和助手深度。
 
-现成材料用 `gpt_ask`。需要查仓库、运行检查或修改代码时，**默认采用无壳 GemPT Swarm（`gpt_swarm` + `gpt_board`）** 或单任务 `gpt_run` 执行。只读任务用 `access="inspect"`，多路并发写入用 `workspace="share"` 自动隔离 git worktree。Gemini 核对返回的证据并向用户汇报。
+按并发模式和任务范围选工位。Gemini 澄清目标、核对返回的证据，并向用户简报结果。
 
 ---
 
 ## 1. 首次配置
 
-运行 `gempt discover` 检查 Magpie 网关、可用模型和执行 CLI，再用 `gempt init` 保存配置、`gempt status` 验证。在 Magpie 的 **Plugins → GemPT → 概览** 中设置工作分工、模型配对、思考强度与执行权限；连接与高级设置可测试网关并设置超时。
+运行 `gempt discover` 检查 Magpie 网关、可用模型和执行 CLI，再用 `gempt init` 保存配置、`gempt status` 验证。在 Magpie 的 **Plugins → GemPT → 概览** 中设置工作分工、并发模式、模型配对、思考强度与执行权限。连接与高级设置可测试网关并设置超时。
 
 ## 2. 工具选择与思考强度
 
 ### 模式选择
 
-| 模式 | 底层机制 | 固定开销 | 适用场景 |
+审阅或分析 1–5 个已知文件、数学推导、摘要或分类用同步 `gpt_ask(file_paths)`，无需启动工位。
+
+| 并发模式 | 活动工位上限 | `max_depth` | 派单方式 |
 | :--- | :--- | :--- | :--- |
-| **`gpt_ask`** | Magpie HTTP (`/v1/responses` 或 `/v1/chat/completions`) | 低 | 架构评审、算法推导、审阅指定文件、摘要或分类 |
-| **`gpt_run`** | 本机共享 Codex app-server（由 Magpie GemPT 插件托管），经 Magpie 路由 | 较高 | 仓库调查、改代码、跑测试 |
-| **`gpt_ctl`** | 现有任务状态和控制 | 低 | `status`、`steer`、`interrupt`、`reply`。侧边栏打开 [GemPT](sidecar://gempt/gempt_live/) 看流与介入 |
+| `solo` | 1 | 0 | 用 `gpt_run` 或单个 `gpt_swarm` 工位合并勘查、修改和测试。 |
+| `auto`（默认） | 3 | 1 | 局部任务用 0–1 个工位。适合并行或高风险的任务用 2–3 个工位，按 `scout` → `fork` + `workspace="share"` → `verifier` 推进。 |
+| `parallel` | 6 | 1 | 可独立推进的工作主动用一对多 `gpt_swarm` 派出 2–4 个工位，按文件或领域分工。 |
+
+`max_depth` 为 1 时工位可再加一层助手。用户明确要求「请并行开多个工位」时，本轮可超出配置的活动工位上限，`solo` 也可加一层助手。下一轮恢复配置的限制。
+
+用 `gpt_ctl` 的 `status`、`steer`、`interrupt`、`reply` 控制现有任务，或在侧边栏查看执行流。[打开 GemPT](sidecar://gempt/gempt_live/)
 
 派单时按所需能力选 `access`。只读调查使用 `access="inspect"`（禁止配 `workspace="share"`）；多路并发写入同一 Git 仓库时使用 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 检出，工作区未提交改动不会随行）。
+
+### Coordinator 防误操作护栏
+
+- **按范围扩编。** 先选能完成目标的最小工位数，明确每个工位负责的文件或领域。职责名称可帮助识别工位，任务单应写清交付、约束和验收。勿拆成 `cat` / `ls` 等命令中转。
+- **在板内完成复核。** 多 worktree 任务可让只读 `scout` 先勘查，实现工位以 `fork="scout"` + `workspace="share"` 接续，完成后用 `@peer [handoff]` 只唤醒独立 `verifier`。复核发现问题时直接交回原作者，常规交接无需唤醒 Gemini。
+- **交接只写证据。** 给出变更路径、验收命令与结果、剩余风险，用 `#seq` 引用已有上下文。避免长篇复述随工位数成倍放大输出，Gemini 最后向用户汇报结论和必要证据。
+
+### 60% 与 80% 工作分工门控
+
+- **60%** 每回合最多 3 次工作区内容读取或搜索、1 条非元数据命令，源码写入委派给 GPT。
+- **80%** 每回合允许 0 次工作区内容读取或搜索、0 条非元数据命令，仓库任务按范围派单。多工位任务通过 `gpt_board` 自主交接。媒体、技能文件、Antigravity brain 路径、GemPT 操作和元数据探查（如普通 `git status`、`rg --files`）均有豁免。
+- 用户明示 `自己改` / `自己查` / `自己跑` 时，本回合由 Gemini 直接处理。
 
 ### Gemini 配对与思考强度
 
@@ -61,7 +79,7 @@ GemPT v0.11.0 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 普通对话中的 `gpt_run` 和 `gpt_swarm` 共用当前会话的工作台。单工位显示任务卡；增加工位、收到消息或需要回复时自动展开。
 
 - 用 `gpt_swarm(action="title"|"plan"|"add"|"status"|"model"|"kill", cli?, ...)` 规划与拉起多 CLI 工位（不消耗 AGY 原生外壳 token），并行写入用 `workspace="share"` 自动创建 worktree。
-- 用 `gpt_board(action="post"|"read"|"wait"|"roster")` 在共享 SQLite 消息板上协同与自动唤醒。通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=180)` 执行返回的 `gempt-wait --board <swarm_id>`。
+- 用 `gpt_board(action="post"|"read"|"wait"|"roster")` 在共享 SQLite 消息板上协同与自动唤醒。通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 执行返回的 `gempt-wait --board <swarm_id>`。
 - 可通过 `cli` 参数或控制台 `execution.default_cli` 选择 `auto`（按模型亲和匹配已安装 CLI）或任意 11 种受支持 CLI。
 - **角色工位（按需启用）**：
   - `role="monitor"`（如 `gpt_swarm(action="add", name="monitor", role="monitor", brief="watch stalls")`）：零 LLM 进程，由守护循环每 3 分钟及发帖后巡检停摆并在消息板 `@target [stall]` 提醒唤醒。
@@ -80,7 +98,7 @@ GemPT v0.11.0 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ## 4. AI-to-AI Steering & Review Loop（内部纠偏闭环）
 
-1. `gpt_run` 或 `gpt_swarm` 返回 `wait_command` 时，原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=180)` 后台等待唤醒。等待心跳在 stderr，stdout 返回 JSON。等待结果给出 `reply_command` 时，替换 `<answer>` 并执行，再运行等待命令。工具回复可用 `gempt reply-tool RUN_ID CALL_ID "答复"`、`gempt reply-tool RUN_ID CALL_ID --text "答复"`（`--message` 同义），或用 `-` 从 stdin 读取原文。只有一个待回复工具调用时可省略 `CALL_ID`，使用 `gempt reply-tool RUN_ID --text "答复"`。也可用 `gpt_ctl` 的 `action="reply"` 接续原回合。
+1. `gpt_run` 或 `gpt_swarm` 返回 `wait_command` 时，原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 后台等待唤醒。等待心跳在 stderr，stdout 返回 JSON。等待结果给出 `reply_command` 时，替换 `<answer>` 并执行，再运行等待命令。工具回复可用 `gempt reply-tool RUN_ID CALL_ID "答复"`、`gempt reply-tool RUN_ID CALL_ID --text "答复"`（`--message` 同义），或用 `-` 从 stdin 读取原文。只有一个待回复工具调用时可省略 `CALL_ID`，使用 `gempt reply-tool RUN_ID --text "答复"`。也可用 `gpt_ctl` 的 `action="reply"` 接续原回合。
    - 核对实际文件、命令和结果。证据不足时安排有针对性的独立复核。
 2. **发现漏项、逻辑漏洞或测试未过**：
    - 不要把半成品甩给人类；带着具体技术证据和返回的 `session_id` 继续追问/返工。

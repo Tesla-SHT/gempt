@@ -3,6 +3,7 @@ import { buildNarratorSrcdoc, frameDataUrl } from "./narrator-bootstrap.js";
 import { channelsAt, channelRegistry, effectiveChannels } from "../core/swarm-channels.mjs";
 import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "./swarm-visuals.js";
 import { errorText, locale, localizedFormat, tr as hostTranslate } from "../magpie_plugin/ui/i18n.js";
+import { bindFormSubmit } from "../magpie_plugin/ui/form.js";
 import { icon } from "./icons.js";
 import { linkTarget } from "./live-state.js";
 
@@ -226,7 +227,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   let fetching = false;
   let fetchWanted = false;
   let pollTimer = null;
-  let opaqueWriteBlocked = Boolean(transport.opaqueOrigin);
+  let opaqueWriteBlocked = Boolean(transport.controlsReadOnly);
   const fused = () => ["native", "hybrid"].includes(overview?.source);
   const boardReadOnly = () => opaqueWriteBlocked || fused();
 
@@ -660,10 +661,9 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       submit.disabled = Boolean(busyWorkerAction);
       form.append(input, submit);
       form.onclick = event => event.stopPropagation();
-      form.onsubmit = event => {
-        event.preventDefault();
+      bindFormSubmit(form, submit, () => {
         if (input.value.trim()) void runWorkerAction("model", worker.name, { model: input.value.trim() });
-      };
+      });
       const menu = node("details"); menu.append(node("summary", tr("模型")), form); actions.append(menu);
     }
     li.append(main, actions);
@@ -816,8 +816,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     const dismiss = node("button", tr("取消"), "btn-ghost"); dismiss.type = "button";
     dismiss.onclick = () => dialog.close();
     form.append(field, submit, dismiss);
-    form.onsubmit = async event => {
-      event.preventDefault();
+    bindFormSubmit(form, submit, async () => {
       const text = field.value.trim();
       if (!text || selectedSwarmId !== swarmId || submit.disabled) return;
       submit.disabled = true;
@@ -827,7 +826,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         showToast?.(tr("已提交反馈"));
       } catch (error) { handleWriteError(error); }
       finally { submit.disabled = false; }
-    };
+    });
     dialog.append(form);
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
     panel.append(dialog);
@@ -1402,8 +1401,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     }
   }
 
-  async function submitTitle(event) {
-    event.preventDefault();
+  async function submitTitle() {
     const nextTitle = $("swarm-title-input").value.trim();
     if (!selectedSwarmId || !nextTitle || savingTitle || boardReadOnly()) return;
     savingTitle = true;
@@ -1772,7 +1770,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     editingTitle = false;
     renderHeader();
   });
-  $("swarm-title-form")?.addEventListener("submit", (event) => void submitTitle(event));
+  bindFormSubmit($("swarm-title-form"), $("swarm-title-save"), submitTitle);
 
   for (const name of tabs) {
     const btn = $(`swarm-subtab-${name}`);
@@ -1875,7 +1873,8 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     const filters=$("swarm-filters");filters.hidden=!filters.hidden;
     e.currentTarget.setAttribute("aria-expanded",String(!filters.hidden));
   };
-  $("swarm-channel-form").onsubmit = e => {e.preventDefault();void writeChannel("create");};
+  const channelForm = $("swarm-channel-form");
+  bindFormSubmit(channelForm, channelForm.querySelector('button[type="submit"]'), () => writeChannel("create"));
   $("swarm-archive").onclick = () => void writeChannel("archive");
   $("swarm-search").oninput = () => { focusSeq = null; renderBoard(); };
   $("swarm-from").onchange = $("swarm-mentioned").onchange = renderBoard;

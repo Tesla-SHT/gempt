@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { resolveConfigPath } from '../magpie_plugin/lib/backend.mjs';
+import { resolveConfigPath } from './config.mjs';
 import { atomicJson, resolvePath, withLock, withinPath } from './state.mjs';
 
 const TOOL_CWD_TTL_MS = 60_000;

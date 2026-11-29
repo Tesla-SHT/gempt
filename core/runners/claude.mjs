@@ -97,12 +97,11 @@ export const claudeRunner = {
     });
 
     const permissionMode = sandbox === 'read-only' ? 'plan' : 'acceptEdits';
-    const [bin, ...prefix] = resolveExecutableInvocation(cliPath, {
+    const invocation = resolveExecutableInvocation(cliPath, {
       env,
       npmEntryRelative: 'node_modules/@anthropic-ai/claude-code/cli.js',
     });
     const args = [
-      ...prefix,
       '-p',
       '--output-format', 'stream-json',
       '--verbose',
@@ -111,7 +110,9 @@ export const claudeRunner = {
     if (model) args.push('--model', model);
     let fork = ctx.nativeFork;
     if (fork) {
-      const help = spawnSync(bin, [...prefix, '--help'], { cwd, env, encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      const help = spawnSync(invocation.command, invocation.buildArgs(['--help']), {
+        cwd, env, encoding: 'utf8', windowsHide: true, timeout: 5000, ...invocation.options,
+      });
       if (help.status !== 0 || !/--resume\b/.test(help.stdout) || !/--fork-session\b/.test(help.stdout)) fork = null;
     }
     if (fork) {
@@ -147,11 +148,13 @@ export const claudeRunner = {
       },
     });
 
-    const child = spawn(bin, args, {
+    const child = spawn(invocation.command, invocation.buildArgs(args), {
       cwd,
       env: childEnv,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...invocation.options,
     });
     journal.setRunnerPid(child.pid);
 

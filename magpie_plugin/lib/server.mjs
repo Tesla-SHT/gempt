@@ -293,7 +293,7 @@ export async function startServer({
     return got.length === want.length && timingSafeEqual(got, want);
   };
 
-  const server = createServer(async (req, res) => {
+  const server = createServer({ requestTimeout: 0, headersTimeout: 60_000 }, async (req, res) => {
     if (!hostAllowed(req)) {
       return send(req, res, 403, { error: 'invalid host' }, undefined, false);
     }
@@ -403,13 +403,15 @@ export async function startServer({
       return await send(req, res, 200, asset.data, asset.type,
         asset.type.startsWith('text/javascript') ? 'module' : false, asset);
     } catch (err) {
+      if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) {
-        try { res.end(); } catch { /* ignore */ }
+        res.destroy();
         return;
       }
       return send(req, res, err.status || 500, { error: String(err?.message || err) });
     }
   });
+  server.setTimeout(0);
 
   const rawWant = port ?? process.env.GEMPT_MAGPIE_PLUGIN_PORT;
   let target = DEFAULT_PORT;

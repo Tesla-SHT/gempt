@@ -21,12 +21,15 @@ import { interruptRun } from '../../core/runs.mjs';
 import { SWARM_OPERATIONS, runSwarmOperation } from '../../core/swarm-service.mjs';
 import { installAgy } from '../../core/agy-install.mjs';
 
-export async function dispatchPageApi({ method, url, rawPath = url.pathname, readBody, opaqueOrigin }, options) {
+export async function dispatchPageApi({ method, url, rawPath = url.pathname, readBody, opaqueOrigin, sidecarWriteAuthorized }, options) {
   const pathname = url.pathname;
   const { configPath, sessionsDir, magpieConfigDir, antigravityPluginDir,
     execEnabled, mcpToolsEnabled, appServer, probeTimeoutMs, agyBinDir } = options;
   const reply = (status, body, type = 'application/json; charset=utf-8') => ({ status, body, type });
-  if (options.sidecarJson && method === 'POST' && opaqueOrigin !== false) return reply(403, { error: 'invalid origin' });
+  if (options.sidecarJson && method === 'POST' && !sidecarWriteAuthorized) {
+    return reply(403, { error: 'invalid origin' });
+  }
+  const opaqueWriteBlocked = opaqueOrigin && !options.sidecarJson;
   // Validate the raw segment before URL normalization can collapse dot paths.
   const activity = /^\/api\/(requests|sessions)(?:\/(.*))?$/.exec(rawPath);
   if (activity && method === 'GET') {
@@ -45,7 +48,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
   if (live) {
     const read = live === 'runs' || live === 'stream';
     if (method !== (read ? 'GET' : 'POST')) return reply(405, { error: 'method not allowed' });
-    if (!read && opaqueOrigin) return reply(403, { error: 'invalid origin' });
+    if (!read && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     const args = read ? Object.fromEntries([...url.searchParams].map(([key, value]) => {
       const field = Object.hasOwn(LIVE_OPERATIONS[live].properties, key) && LIVE_OPERATIONS[live].properties[key];
       return [key, field?.type === 'integer' && /^\d+$/.test(value) ? Number(value)
@@ -63,7 +66,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
   if (swarmOp) {
     const read = !['post', 'action', 'feedback'].includes(swarmOp);
     if (method !== (read ? 'GET' : 'POST')) return reply(405, { error: 'method not allowed' });
-    if (!read && opaqueOrigin) return reply(403, { error: 'invalid origin' });
+    if (!read && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     const args = read ? Object.fromEntries([...url.searchParams].map(([key, value]) => {
       const field = Object.hasOwn(SWARM_OPERATIONS[swarmOp].properties, key) && SWARM_OPERATIONS[swarmOp].properties[key];
       return [key, field?.type === 'integer' && /^\d+$/.test(value) ? Number(value)
@@ -93,7 +96,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     return reply(200, await installAgy({ target: antigravityPluginDir, binDir: agyBinDir }));
   }
   if (method === 'POST' && pathname === '/api/app-server/restart') {
-    if (opaqueOrigin) return reply(403, { error: 'invalid origin' });
+    if (opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     if (!appServer) return reply(503, { error: 'shared Codex app-server management is disabled' });
     const body = await readBody();
     const result = await appServer.restart({ force: body?.force === true });
@@ -101,7 +104,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
   }
   const interrupt = /^\/api\/runs\/(.*?)\/interrupt$/.exec(rawPath);
   if (method === 'POST' && interrupt) {
-    if (opaqueOrigin) return reply(403, { error: 'invalid origin' });
+    if (opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     const id = interrupt[1];
     if (id.length !== 32 || !/^[a-f0-9]+$/.test(id)) return reply(400, { error: 'invalid run_id' });
     if (appServer) return reply(200, await appServer.interruptRun(id, sessionsDir));

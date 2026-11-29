@@ -17,7 +17,13 @@ export function mountConsole(root, transport, {
   };
   const SUPPORTS_HAS = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('selector(:has(*))');
   const $ = (id) => root.querySelector(`#${id}`);
-  const embedded = transport.isEmbeddedInAgy;
+  const settingsReadOnly = Boolean(transport.settingsReadOnly);
+  const controlsReadOnly = Boolean(transport.controlsReadOnly);
+  if (settingsReadOnly) {
+    $('settings-read-only').hidden = false;
+    $('settings-standalone').href = transport.installPage;
+    $('settings-copy-link').onclick = () => copyText(transport.installPage);
+  }
   const scrollTarget = root;
   let visible = false;
   const pendingSettings = new Set();
@@ -165,7 +171,7 @@ export function mountConsole(root, transport, {
       banner.dataset.tone = 'ready';
       textEl.textContent = tr('默认下属模型：{0}', state.mcp_default_model);
       btn.hidden = false;
-      btn.disabled = false;
+      btn.disabled = settingsReadOnly;
     }
   }
 
@@ -193,7 +199,7 @@ export function mountConsole(root, transport, {
     }
     for (const radio of list.querySelectorAll('input')) {
       radio.checked = radio.value === state.work_split;
-      radio.disabled = !state.configured;
+      radio.disabled = settingDisabled(state, radio.name);
     }
     renderExecutionCli(state);
     renderPairings(state);
@@ -295,15 +301,21 @@ export function mountConsole(root, transport, {
       }
       const defaultModel = state.mcp_default_model;
       const defaultLabel = defaultModel ? tr("默认模型 · {0}", humanizeModel(defaultModel)) : tr('默认模型');
-      const choices = [new Option(defaultLabel, 'default')];
-      for (const id of models) choices.push(new Option(id, id));
+      const choices = [[defaultLabel, 'default'], ...models.map((id) => [id, id])];
       if (current !== 'default' && !models.includes(current)) {
-        choices.push(new Option(current + tr('（未检测到）'), current));
+        choices.push([current + tr('（未检测到）'), current]);
       }
-      select.replaceChildren(...choices);
+      const key = JSON.stringify(choices);
+      if (select.dataset.key !== key) {
+        select.dataset.key = key;
+        select.replaceChildren(...choices.map(([label, value]) => new Option(label, value)));
+      }
       select.value = current;
-      select.disabled = !models.length || pendingSettings.has(select.name);
+      select.disabled = settingsReadOnly || choices.length < 2 || pendingSettings.has(select.name);
     }
+    $('pairing-hint').textContent = models.length
+      ? tr('从 Magpie 选择下属模型。Swarm 跟随协调者的配对。')
+      : tr('Magpie 暂未返回模型列表。已有配对仍可恢复为默认模型。');
   }
 
   function renderExecutionCli(state) {
@@ -327,7 +339,7 @@ export function mountConsole(root, transport, {
       select.replaceChildren(...options);
     }
     select.value = current;
-    select.disabled = !state.configured || pendingSettings.has(select.name);
+    select.disabled = settingDisabled(state, select.name);
     if (hint) {
       if (current === 'auto') {
         if (installedCount === 0) {
@@ -349,14 +361,52 @@ export function mountConsole(root, transport, {
     }
   }
 
+  function renderConcurrency(state) {
+    const profiles = state.concurrency_profiles;
+    $('concurrency-controls').hidden = !profiles;
+    if (!profiles) return;
+
+    const list = $('concurrency-options');
+    if (!list.children.length) {
+      for (const id of Object.keys(profiles)) {
+        const radio = node('input', 'seg-radio sr-only');
+        radio.type = 'radio';
+        radio.name = 'concurrency';
+        radio.id = `concurrency-${id}`;
+        radio.value = id;
+        radio.setAttribute('aria-describedby', 'concurrency-detail');
+        const label = node('label', 'seg-label');
+        label.htmlFor = radio.id;
+        const option = node('span', 'seg-option');
+        option.append(radio, label);
+        list.append(option);
+      }
+    }
+
+    const gemptOff = state.work_split === 'gemini';
+    const disabled = gemptOff || settingDisabled(state, 'concurrency');
+    for (const radio of list.querySelectorAll('input')) {
+      radio.checked = radio.value === state.concurrency;
+      radio.disabled = disabled;
+      radio.nextElementSibling.textContent = tr(profiles[radio.value].label);
+    }
+    const detail = gemptOff ? tr('重新开启 GemPT 后恢复此并发设置。') : tr(profiles[state.concurrency]?.detail || '');
+    const hint = $('concurrency-detail');
+    if (hint.textContent !== detail) hint.textContent = detail;
+  }
+
+  function settingDisabled(state, name) {
+    return settingsReadOnly || !state.configured || pendingSettings.has(name);
+  }
+
   function renderControls(state) {
     renderWorkSplit(state);
+    renderConcurrency(state);
 
-    const configured = Boolean(state.configured);
     currentDefaultSandbox = state.default_sandbox || 'workspace-write';
     for (const radio of root.querySelectorAll('input[name="default_sandbox"]')) {
       radio.checked = radio.value === currentDefaultSandbox;
-      radio.disabled = !configured;
+      radio.disabled = settingDisabled(state, radio.name);
     }
     const sbxHint = $('sandbox-hint');
     sbxHint.textContent = tr(SANDBOX_HINTS[currentDefaultSandbox]) || currentDefaultSandbox;
@@ -365,12 +415,22 @@ export function mountConsole(root, transport, {
     currentEffortChoice = state.auto_effort ? 'auto' : state.mcp_effort || 'medium';
     for (const radio of root.querySelectorAll('input[name="active_effort"]')) {
       radio.checked = radio.value === currentEffortChoice;
-      radio.disabled = !configured;
+      radio.disabled = settingDisabled(state, radio.name);
     }
     const effHint = $('effort-hint');
     if (effHint) {
       effHint.textContent = tr(EFFORT_HINTS[currentEffortChoice]) || formatEffortLabel(currentEffortChoice);
     }
+
+    const tier = $('default-tier');
+    const tierIds = (state.tiers || []).map(({ id }) => id);
+    const key = tierIds.join(',');
+    if (tier.dataset.key !== key) {
+      tier.dataset.key = key;
+      tier.replaceChildren(...tierIds.map((id) => new Option(titleCaseTier(id), id)));
+    }
+    tier.value = state.default_tier;
+    tier.disabled = !tier.options.length || settingDisabled(state, tier.name);
   }
 
   function renderActiveRoute(state) {
@@ -569,9 +629,6 @@ export function mountConsole(root, transport, {
     $('strip-agy-slash').hidden = !state.clients?.antigravity_installed;
 
     renderActivity(state);
-    for (const field of root.querySelectorAll('[name]')) {
-      if (pendingSettings.has(field.name)) field.disabled = true;
-    }
     syncHasFallbackClasses();
     markUiReady();
   }
@@ -588,9 +645,6 @@ export function mountConsole(root, transport, {
     advanced.render(latestState);
     renderReadiness(latestState);
     renderActiveRoute(latestState);
-    for (const field of root.querySelectorAll('[name]')) {
-      if (pendingSettings.has(field.name)) field.disabled = true;
-    }
     syncHasFallbackClasses();
     renderSyncStatus();
   }
@@ -724,7 +778,7 @@ export function mountConsole(root, transport, {
 
   async function activateSubscriptionConfig() {
     const btn = $('init-sub-btn');
-    if (btn.disabled) return;
+    if (settingsReadOnly || btn.disabled) return;
     btn.disabled = true;
     try {
       await transport.runAction('init');
@@ -737,14 +791,14 @@ export function mountConsole(root, transport, {
     }
   }
 
-  async function updateSetting(groupName, payload, previousValue, successText) {
-    if (pendingSettings.has(groupName)) return;
+  async function updateSetting(groupName, payload, previousValue, successText, action) {
+    if (settingsReadOnly || pendingSettings.has(groupName)) return;
     const controls = [...root.querySelectorAll(`[name="${groupName}"]`)];
     pendingSettings.add(groupName);
     for (const control of controls) control.disabled = true;
     syncHasFallbackClasses();
     try {
-      const state = await transport.saveSettings(payload);
+      const state = await (action ? transport.runAction(action, payload) : transport.saveSettings(payload));
       if (state?.magpie && visible && activeTab === 'overview') {
         renderState(state);
         renderLiveOverview(state);
@@ -761,7 +815,7 @@ export function mountConsole(root, transport, {
       showToast(tr("设置失败: {0}", errorText(err.message)), 'error');
     } finally {
       pendingSettings.delete(groupName);
-      for (const control of controls) control.disabled = !latestState?.configured;
+      if (latestState) renderControls(latestState);
       syncHasFallbackClasses();
       await refreshState();
     }
@@ -1554,6 +1608,11 @@ export function mountConsole(root, transport, {
   function interruptButton(run, label) {
     const control = button(label, 'activity-link run-interrupt');
     control.dataset.runAction = 'interrupt';
+    if (controlsReadOnly) {
+      control.disabled = true;
+      control.title = tr('嵌入式只读视图');
+      return control;
+    }
     if (runState(run) === 'queued') {
       control.disabled = true;
       control.title = tr('等待 Codex 启动当前轮');
@@ -1594,6 +1653,15 @@ export function mountConsole(root, transport, {
   let restartConfirmPending = false;
   let restartInFlight = false;
 
+  function appServerUnavailable(server) {
+    return transport.appServerObserveOnly && !server?.pid;
+  }
+
+  function restartDisabled(state) {
+    return controlsReadOnly || restartInFlight || appServerUnavailable(state?.app_server)
+      || (state?.codex_cli_available === false && !state?.app_server?.running);
+  }
+
   function clearRestartConfirm() {
     restartConfirmPending = false;
     if (restartConfirmTimer) {
@@ -1603,7 +1671,7 @@ export function mountConsole(root, transport, {
   }
 
   async function restartAppServerAction() {
-    if (restartInFlight) return;
+    if (restartDisabled(latestState)) return;
     const chip = $('chip-app-server');
     const val = $('chip-app-server-val');
     const force = restartConfirmPending;
@@ -1630,7 +1698,7 @@ export function mountConsole(root, transport, {
       await refreshState({ manual: false });
     } finally {
       restartInFlight = false;
-      if (chip) chip.disabled = embedded && !latestState?.app_server?.pid;
+      if (chip) chip.disabled = restartDisabled(latestState);
     }
   }
 
@@ -1640,8 +1708,9 @@ export function mountConsole(root, transport, {
     const hasAnyRunner = state.has_any_runner ?? runners.some((r) => r.available);
     const codexMissing = state.codex_cli_available === false;
     const isMissingCodexMsg = Boolean(server?.error && /未找到\s*Codex\s*CLI|Codex CLI not found/i.test(server.error));
-    const unavailable = embedded && !server?.pid;
-    $('chip-app-server').disabled = unavailable || restartInFlight || (codexMissing && !server?.running);
+    const unavailable = appServerUnavailable(server);
+    $('chip-app-server').disabled = restartDisabled(state);
+    $('chip-app-server').title = controlsReadOnly ? tr('嵌入式只读视图') : '';
     $('chip-app-server').dataset.tone = (server?.error && !isMissingCodexMsg) ? 'warn' : server?.running ? 'ok' : 'neutral';
     if (!restartInFlight && !restartConfirmPending) {
       $('chip-app-server-val').textContent = codexMissing && !server?.running
@@ -2468,10 +2537,16 @@ export function mountConsole(root, transport, {
   root.addEventListener('change', (ev) => {
     const target = ev.target;
     if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+    if (!latestState) return;
     if (target.name === 'work_split') {
       updateSetting(target.name, { [target.name]: target.value }, latestState[target.name], tr('工作分工已保存，下次派单生效'));
     } else if (target.name === 'default_cli') {
       void updateSetting('default_cli', { default_cli: target.value }, latestState?.execution?.default_cli || 'auto', tr('执行 CLI 已保存，下次派单生效'));
+    } else if (target.name === 'concurrency' && !target.disabled) {
+      void updateSetting('concurrency', { concurrency: target.value }, latestState.concurrency, tr('GPT 并发度已保存，下次派单生效'));
+    } else if (target.name === 'default_tier') {
+      void updateSetting(target.name, { tier: target.value }, latestState.default_tier,
+        tr('默认档位已切为 {0}', titleCaseTier(target.value)), 'tier');
     } else if (target.dataset.family) {
       const family = target.dataset.family;
       updateSetting(target.name, { pairing: { family, model: target.value } }, latestState.pairings[family], tr('配对已保存，下个新任务生效'));

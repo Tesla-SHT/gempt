@@ -65,6 +65,11 @@ export async function proxyCodexRequest(req, res, url, target, keys, prefix = PR
   const path = url.pathname.slice(prefix.length);
   const upstream = new URL(target.url + '/v1' + path + url.search);
   const headers = endToEndHeaders(req.headers);
+  // Ask the gateway for raw bytes so SSE delivery does not depend on a streaming decoder.
+  headers['accept-encoding'] = 'identity';
+  req.setTimeout(0);
+  res.setTimeout(0);
+  req.socket?.setKeepAlive(true, 15_000);
   const nativeAuth = headers['x-gempt-proxy-token'];
   if (!nativeAuth || headers.authorization === 'Bearer ' + nativeAuth) delete headers.authorization;
   delete headers['x-gempt-proxy-token'];
@@ -111,10 +116,14 @@ export async function proxyCodexRequest(req, res, url, target, keys, prefix = PR
       }
     }
   }
-  if (res.destroyed) return;
+  if (res.destroyed || res.writableEnded) return;
   const transport = upstream.protocol === 'https:' ? https : http;
   const request = transport.request(upstream, { method: req.method, headers });
-  res.once('close', () => request.destroy());
+  request.setTimeout(0);
+  request.setSocketKeepAlive(true, 15_000);
+  res.once('close', () => {
+    if (!res.writableEnded) request.destroy();
+  });
   req.once('error', (err) => request.destroy(err));
   const response = new Promise((resolve, reject) => {
     request.once('response', resolve);
@@ -128,7 +137,12 @@ export async function proxyCodexRequest(req, res, url, target, keys, prefix = PR
   let incoming;
   try { incoming = await response; }
   catch (err) { throw Object.assign(err, { status: 502 }); }
-  res.writeHead(incoming.statusCode, endToEndHeaders(incoming.headers));
+  const responseHeaders = endToEndHeaders(incoming.headers);
+  if (/^text\/event-stream\s*(?:;|$)/i.test(responseHeaders['content-type'] || '')) {
+    responseHeaders['x-accel-buffering'] = 'no';
+    responseHeaders['cache-control'] = [responseHeaders['cache-control'], 'no-cache, no-transform'].filter(Boolean).join(', ');
+  }
+  res.writeHead(incoming.statusCode, responseHeaders);
   res.flushHeaders();
   await pipeline(incoming, res);
 }

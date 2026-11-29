@@ -1,5 +1,8 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TurnInterrupted } from '../../magpie_plugin/lib/app-server-run.mjs';
 import {
@@ -13,6 +16,24 @@ import {
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
+
+function copyGeminiChats(previousRunDir, settingsDir) {
+  if (!previousRunDir) return false;
+  const previousSettings = join(previousRunDir, 'gemini-home', '.gemini');
+  const previousTmp = join(previousSettings, 'tmp');
+  if (!existsSync(previousTmp)) return false;
+  const registry = join(previousSettings, 'projects.json');
+  if (existsSync(registry)) copyFileSync(registry, join(settingsDir, 'projects.json'));
+  let restored = false;
+  for (const project of readdirSync(previousTmp, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    const chats = join(previousTmp, project.name, 'chats');
+    if (!existsSync(chats)) continue;
+    cpSync(chats, join(settingsDir, 'tmp', project.name, 'chats'), { recursive: true });
+    restored = true;
+  }
+  return restored;
+}
 
 export const geminiRunner = {
   id: 'gemini',
@@ -59,8 +80,11 @@ export const geminiRunner = {
       cliPath,
       env = process.env,
       runFile,
+      runDir,
+      previousRunDir,
       sessionId,
       onIdentity,
+      onSessionMissing,
       prompt,
       cwd,
       model,
@@ -76,33 +100,10 @@ export const geminiRunner = {
       swarmAgent,
     } = ctx;
 
-    const journal = createRunJournal({
-      runFile,
-      sessionId,
-      cli: this.id,
-      model,
-      sandbox,
-      timeoutSec,
-      threadId: runnerSessionId || threadId,
-      onIdentity,
-    });
-
-    const [bin, ...prefix] = resolveExecutableInvocation(cliPath, {
+    const invocation = resolveExecutableInvocation(cliPath, {
       env,
       npmEntryRelative: 'node_modules/@google/gemini-cli/dist/index.js',
     });
-    const promptText = String(prompt || '');
-    const useInlinePrompt = promptText.length <= 4000;
-    const args = [
-      ...prefix,
-      '-p', useInlinePrompt ? promptText : '',
-      '--output-format', 'stream-json',
-    ];
-    if (model) args.push('--model', model);
-    if (runnerSessionId) {
-      args.push('--resume', String(runnerSessionId));
-    }
-
     const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
     const token = String(apiKey || '').trim() || 'gempt-local';
     const childEnv = buildRunnerBaseEnv({
@@ -120,12 +121,59 @@ export const geminiRunner = {
       } : {},
     });
 
-    const child = spawn(bin, args, {
-      cwd,
-      env: childEnv,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    let temporaryDir;
+    let child;
+    let journal;
+    let stdinPrompt;
+    try {
+      let resume = runnerSessionId;
+      let turnPrompt = prompt;
+      if (cleanGateway && !childEnv.GEMINI_CLI_HOME) {
+        const baseDir = runDir || (temporaryDir = mkdtempSync(join(tmpdir(), 'gempt-gemini-')));
+        const geminiHome = resolve(baseDir, 'gemini-home');
+        const settingsDir = join(geminiHome, '.gemini');
+        mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(settingsDir, 'settings.json'), JSON.stringify({
+          security: { auth: { selectedType: 'gemini-api-key' } },
+        }), { mode: 0o600 });
+        childEnv.GEMINI_CLI_HOME = geminiHome;
+        // Gemini stores native chats inside its CLI home. Older GemPT turns can replay their saved transcript.
+        if (resume && !copyGeminiChats(previousRunDir, settingsDir) && onSessionMissing) {
+          resume = undefined;
+          turnPrompt = onSessionMissing();
+        }
+      }
+
+      journal = createRunJournal({
+        runFile,
+        sessionId,
+        cli: this.id,
+        model,
+        sandbox,
+        timeoutSec,
+        threadId: resume || (!runnerSessionId ? threadId : undefined),
+        onIdentity,
+      });
+      const promptText = String(turnPrompt || '');
+      const useInlinePrompt = promptText.length <= 4000 && !invocation.options.windowsVerbatimArguments;
+      stdinPrompt = useInlinePrompt ? '' : promptText;
+      const args = ['-p', useInlinePrompt ? promptText : '', '--output-format', 'stream-json'];
+      if (model) args.push('--model', model);
+      if (resume) args.push('--resume', String(resume));
+      if (sandbox === 'read-only') args.push('--approval-mode', 'plan', '--skip-trust');
+
+      child = spawn(invocation.command, invocation.buildArgs(args), {
+        cwd,
+        env: childEnv,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...invocation.options,
+      });
+    } catch (error) {
+      if (temporaryDir) rmSync(temporaryDir, { recursive: true, force: true });
+      throw error;
+    }
     journal.setRunnerPid(child.pid);
 
     let timedOut = false;
@@ -202,7 +250,7 @@ export const geminiRunner = {
     });
 
     child.stdin.on('error', () => {});
-    child.stdin.end(useInlinePrompt ? '' : promptText);
+    child.stdin.end(stdinPrompt);
 
     const exitResult = await new Promise((resolveExit, rejectExit) => {
       child.once('error', (err) => {
@@ -212,6 +260,7 @@ export const geminiRunner = {
       child.once('close', (code, signal) => resolveExit({ code, signal }));
     }).finally(() => {
       timer?.();
+      if (temporaryDir) rmSync(temporaryDir, { recursive: true, force: true });
     });
     await rlClosed;
 

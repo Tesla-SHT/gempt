@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
-import { CLI_CHOICES } from '../core/config.mjs';
+import { CLI_CHOICES, GEMPT_VERSION } from '../core/config.mjs';
 import { readHostContext } from '../core/host-context.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
 import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
@@ -31,7 +31,7 @@ const commands = {
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
-  mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
+  version: {}, mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
     'heartbeat-sec': string, 'stale-sec': string },
   init: { 'non-interactive': flag, failover: string, sandbox: string,
     'utility-model': string, 'dry-run': flag },
@@ -82,6 +82,7 @@ const usages = {
 };
 
 function usage(command, action) {
+  if (command === 'version') return 'Usage: gempt version | gempt --version | gempt -v';
   if (command === 'wait') return waitUsage('gempt wait');
   if (command === 'status') return STATUS_USAGE;
   const syntax = Object.hasOwn(usages, command) ? usages[command] : undefined;
@@ -220,6 +221,7 @@ async function main([command, ...args]) {
     console.log(usage());
     return;
   }
+  if (command === '--version' || command === '-v') command = 'version';
   if (command === 'wait') return runWait(args, { command: 'gempt wait' });
   if (!Object.hasOwn(commands, command)) throw new Error(`Unknown command '${command}'.`);
   const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: command === 'board',
@@ -249,6 +251,10 @@ async function main([command, ...args]) {
     board: [1, 2], swarm: [1, 2],
   };
   if (!(sizes[command] || [0]).includes(positionals.length)) throw new Error(`Unexpected arguments for gempt ${command}.`);
+  if (command === 'version') {
+    console.log(GEMPT_VERSION);
+    return;
+  }
   const configPath = resolveConfigPath(values.config);
   const config = readJsonSafe(configPath);
   const [value, second, third] = positionals;

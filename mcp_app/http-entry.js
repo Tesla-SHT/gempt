@@ -33,6 +33,7 @@ function mountSidecar() {
   const params = new URLSearchParams(location.search);
   const conversationId = bridge?.conversationId || params.get("conversationId");
   const token = params.get("token");
+  const settingsKey = document.documentElement.dataset.settingsKey;
   const opaque = self.origin === "null";
   const fetchPage = !opaque && bridge?.fetch ? bridge.fetch.bind(bridge) : fetch;
   let workspaceUris;
@@ -57,6 +58,7 @@ function mountSidecar() {
           "Content-Type": "application/json", ...(!bridge?.fetch && token ? { "X-Sidecar-Token": token } : {}),
         },
         body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId,
+          settingsKey: body === undefined ? undefined : settingsKey,
           workspaceUris: (path.startsWith("./api/live/") || path.startsWith("./api/swarm/")) ? workspaceUris : undefined }),
       });
     } finally {
@@ -64,7 +66,8 @@ function mountSidecar() {
     }
   });
   transport.installPage = document.documentElement.dataset.installPage;
-  transport.opaqueOrigin = opaque;
+  transport.controlsReadOnly = transport.settingsReadOnly = !settingsKey;
+  transport.appServerObserveOnly = true;
   mountLive({ transport, sidecar });
 }
 
@@ -85,7 +88,7 @@ if (document.documentElement.hasAttribute("data-sidecar")) {
   if (apiKey) {
     if (self.origin === 'null') {
       transport.installPage = new URL('.', location.href).href;
-      transport.opaqueOrigin = true;
+      transport.controlsReadOnly = true;
     } else transport.installAgy = () => transport.runAction('install_agy');
   }
   mountLive({ transport });

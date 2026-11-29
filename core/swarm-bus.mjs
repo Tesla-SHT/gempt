@@ -576,12 +576,37 @@ function serializeWorkerPatch(worker) {
   };
 }
 
+const isRegularWorker = ({ role }) => !['coordinator', 'monitor', 'narrator'].includes(role);
+
+function ownerDepth(owner, roster) {
+  const seen = new Set();
+  while (owner && owner !== 'coordinator') {
+    if (seen.has(owner)) return Infinity;
+    seen.add(owner);
+    owner = roster.get(owner)?.added_by;
+  }
+  return seen.size;
+}
+
 export async function addWorkerBriefs(swarmId, specs, options = {}) {
   const id = validateSwarmId(swarmId);
+  const { concurrencyId, maxActiveWorkers, maxDepth } = options;
   return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
     checkWorkerTurn(conn, id, options.workerTurn);
-    const live = conn.all("SELECT name FROM roster WHERE swarm_id = ? AND name != 'coordinator' AND state != 'killed'", id);
+    const roster = conn.all('SELECT name, role, state, added_by FROM roster WHERE swarm_id = ?', id);
+    const live = roster.filter(({ name, state }) => name !== 'coordinator' && state !== 'killed');
     if (live.length + specs.length > 32) throw new Error('At most 32 live workers are supported.');
+    const incoming = specs.map(({ worker }) => worker).filter(isRegularWorker);
+    const rosterByName = new Map(roster.map((worker) => [worker.name, worker]));
+    for (const worker of incoming) {
+      if (ownerDepth(worker.added_by, rosterByName) > maxDepth) {
+        throw new Error(`[GemPT concurrency=${concurrencyId}] Helper depth limit (${maxDepth}) exceeded for @${worker.added_by}. Ask the coordinator to assign the work directly or reuse an existing worker.`);
+      }
+    }
+    const activeCount = live.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
+    if (incoming.length && activeCount + incoming.length > maxActiveWorkers) {
+      throw new Error(`[GemPT concurrency=${concurrencyId}] Active worker limit: ${activeCount} active, ${incoming.length} requested, max ${maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);
+    }
     const registry = registryInDb(conn, id);
     const briefs = specs.map(({ worker, channel }) => {
       const name = validateWorkerName(worker.name);

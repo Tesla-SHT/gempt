@@ -1,9 +1,12 @@
 import { normalizeUsage, cacheHitRatio } from '../core/token-usage.mjs';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getExecutionConfig, RUNNER_IDS } from '../core/config.mjs';
@@ -12,12 +15,12 @@ import { handleTool } from '../core/mcp-server.mjs';
 import { createBoardMcpConfigFile, getBoardMcpSpec } from '../core/runners/journal.mjs';
 import { runLiveOperation } from '../core/live-service.mjs';
 import {
-  buildRunnerBaseEnv, findExecutable, getExecutableSearchDirs, resolveExecutableInvocation,
+  buildRunnerBaseEnv, findExecutable, getExecutableSearchDirs, resolveExecutableInvocation, terminateProcessTree,
 } from '../core/runners/detect.mjs';
 import {
   CLI_CHOICES, detectAvailableRunners, getRunner, listRunners, preferredRunnerForModel, resolveRunnerId,
 } from '../core/runners/registry.mjs';
-import { dispatchRun, interruptRun, readRun, steerRun, waitForRun } from '../core/runs.mjs';
+import { dispatchRun, interruptRun, readRun, runDirectory, steerRun, waitForRun } from '../core/runs.mjs';
 import { handleBoardAction, handleSwarmAction } from '../core/swarm-engine.mjs';
 import { getRunLineage, getSwarmOverview, readBoardMessages } from '../core/swarm-bus.mjs';
 import { waitForBoard } from '../core/wait.mjs';
@@ -167,6 +170,123 @@ test('Windows Gemini detection skips a stale Unix shim and continues searching P
   assert.equal(resolveRunnerId(request).path, windowsShim);
   const cfg = { execution: { cli_paths: { gemini: staleShim } } };
   assert.equal(resolveRunnerId({ ...request, cfg }).path, windowsShim);
+});
+
+test('Copilot detection probes VS Code shims and continues searching after a placeholder', (t) => {
+  const dir = makeTmp(t);
+  const shimDir = join(dir, 'CoPiLoT-ShIm');
+  const binDir = join(dir, 'bin');
+  mkdirSync(shimDir);
+  mkdirSync(binDir);
+  const shim = makeFakeBin(shimDir, 'copilot');
+  let probePath = shim;
+  let probeDir = shimDir;
+  if (process.platform !== 'win32') {
+    probeDir = join(dir, 'links');
+    mkdirSync(probeDir);
+    probePath = join(probeDir, 'copilot');
+    symlinkSync(shim, probePath);
+  }
+  const writeProbe = (status, output = '') => {
+    writeFileSync(shim, process.platform === 'win32' ? [
+      '@echo off', 'if not "%~1"=="--version" exit /b 9', output, `exit /b ${status}`, '',
+    ].join('\r\n') : [
+      '#!/bin/sh', '[ "$1" = "--version" ] || exit 9', output, `exit ${status}`, '',
+    ].join('\n'));
+  };
+  const runner = getRunner('copilot');
+  const env = { PATH: probeDir };
+  const opts = { includeFallbackDirs: false };
+  writeProbe(1);
+  assert.equal(runner.detect({}, env, opts).available, false);
+  writeProbe(0, 'echo GitHub Copilot CLI was not found >&2');
+  assert.equal(runner.detect({}, env, opts).available, false);
+
+  const realCli = makeFakeBin(binDir, 'copilot');
+  const cfg = { execution: { cli_paths: { copilot: probePath } } };
+  const detected = runner.detect(cfg, { PATH: [probeDir, binDir].join(delimiter) }, opts);
+  assert.equal(detected.path, realCli);
+  assert.equal(detected.auto_detected_path, realCli);
+
+  writeProbe(0, 'echo Copilot 1.2.3');
+  assert.equal(runner.detect({}, env, opts).path, probePath);
+});
+
+test('Windows shim resolution identifies the final JS or native CLI instead of the first executable reference', (t) => {
+  const dir = makeTmp(t, 'gempt Program Files ');
+  const options = { platform: 'win32' };
+  const node = join(dir, 'node.exe');
+  const script = join(dir, 'pnpm.cjs');
+  const pnpm = join(dir, 'pnpm.cmd');
+  writeFileSync(node, '');
+  writeFileSync(script, '');
+  writeFileSync(pnpm, [
+    'SET "_prog=%dp0%\\node.exe"',
+    'SET "_prog=node"',
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\pnpm.cjs" %*',
+    '',
+  ].join('\r\n'));
+  const js = resolveExecutableInvocation(pnpm, options);
+  assert.equal(js.command, node);
+  assert.deepEqual(js.buildArgs(['--version']), [script, '--version']);
+
+  const bun = join(dir, 'bun.cmd');
+  const exe = join(dir, 'bun.exe');
+  writeFileSync(exe, '');
+  writeFileSync(bun, '"%dp0%\\bun.exe" %*\r\n');
+  const native = resolveExecutableInvocation(bun, options);
+  assert.equal(native.command, exe);
+  assert.deepEqual(native.buildArgs(['--version']), ['--version']);
+});
+
+test('Windows batch fallback executes spaced npm.cmd and .bat paths with intact arguments', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const dir = makeTmp(t, 'gempt Program Files & ');
+  const script = join(dir, 'npm-cli.cjs');
+  writeFileSync(script, 'console.log(JSON.stringify(process.argv.slice(2)));');
+  const args = ['--version', 'two words', '', 'C:\\folder with spaces\\', 'quoted "word"', 'a" & b | c < d > e (^!) %PATH%'];
+  for (const file of ['npm.cmd', 'other shim.bat']) {
+    const shim = join(dir, file);
+    writeFileSync(shim, [
+      '@echo off',
+      'SET "NODE_EXE=%~dp0\\node.exe"',
+      `IF NOT EXIST "%NODE_EXE%" SET "NODE_EXE=${process.execPath}"`,
+      'SET "NPM_PREFIX_JS=%~dp0\\npm-prefix.js"',
+      'SET "NPM_CLI_JS=%~dp0\\npm-cli.cjs"',
+      '"%NODE_EXE%" "%NPM_CLI_JS%" %*',
+      '',
+    ].join('\r\n'));
+    const invocation = resolveExecutableInvocation(shim);
+    assert.equal(invocation.options.windowsVerbatimArguments, true);
+    const result = spawnSync(invocation.command, invocation.buildArgs(args), {
+      ...invocation.options, encoding: 'utf8', windowsHide: true, timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), args);
+  }
+});
+
+test('POSIX runner termination signals both the detached runner and its child', {
+  skip: process.platform === 'win32', timeout: 5000,
+}, async (t) => {
+  const worker = `process.on('SIGTERM', () => { console.log('child stopped'); process.exit(0); });
+    console.log('ready'); setInterval(() => {}, 1000);`;
+  const runner = spawn(process.execPath, ['-e', `
+    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'inherit' });
+    setInterval(() => {}, 1000);
+  `], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = once(runner, 'close');
+  t.after(() => {
+    if (runner.pid && runner.signalCode === null) terminateProcessTree(runner);
+    else if (runner.pid && !runner.stdout.readableEnded) terminateProcessTree(runner.pid);
+  });
+  const lines = createInterface({ input: runner.stdout })[Symbol.asyncIterator]();
+  assert.equal((await lines.next()).value, 'ready');
+  assert.equal(terminateProcessTree(runner.pid), true);
+  assert.equal((await lines.next()).value, 'child stopped');
+  assert.deepEqual(await closed, [null, 'SIGTERM']);
 });
 
 test('board MCP config and spec omit empty run IDs and forward the supplied run ID', (t) => {
@@ -643,6 +763,107 @@ if (sub === 'serve') {
   });
 });
 
+test('Pi registers the gateway model, closes prompt stdin, and reconciles JSON message snapshots', async (t) => {
+  const dir = makeTmp(t);
+  const runFile = join(dir, 'state.json');
+  writeFileSync(runFile, '{}');
+  const cliPath = makeMockCli(dir, 'mock-pi', `
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+let prompt = '';
+for await (const chunk of process.stdin) prompt += chunk;
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+const providers = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')).providers;
+const emit = (event) => console.log(JSON.stringify(event));
+const assistant = (text, input, output) => ({
+  role: 'assistant', content: [{ type: 'thinking', thinking: 'internal' }, { type: 'text', text }],
+  usage: { input, output },
+});
+const summary = assistant(JSON.stringify({ args: process.argv.slice(2), prompt, agentDir, providers }), 2, 1);
+if (prompt === 'temporary') {
+  emit({ type: 'message_update', message: summary });
+} else {
+  const user = { role: 'user', content: [{ type: 'text', text: 'do not echo' }] };
+  const first = assistant('first', 4, 2);
+  first.content.push({ type: 'text', text: 'second block' });
+  const second = assistant('second', 6, 3);
+  emit({ type: 'message_start', message: user });
+  emit({ type: 'message_end', message: user });
+  emit({ type: 'message_update', message: assistant('fir', 3, 1) });
+  emit({ type: 'message_update', message: first });
+  emit({ type: 'message_end', message: first });
+  emit({ type: 'turn_end', message: first, toolResults: [] });
+  emit({ type: 'turn_end', message: second, toolResults: [] });
+  emit({ type: 'agent_end', messages: [user, first, second, summary] });
+}
+`);
+  const pi = getRunner('pi');
+  const model = 'codex/gpt-6.2-sol';
+  const ctx = { cliPath, cwd: dir, runFile, model, gatewayUrl: 'http://localhost:3456///', apiKey: 'pi-test-token', timeoutSec: 5 };
+  const result = await pi.runTurn({ ...ctx, runDir: dir, sandbox: 'read-only', prompt: 'Inspect\nREADME' });
+  const [first, second, summary] = result.text.split('\n\n');
+  assert.equal(first, 'first\nsecond block');
+  assert.equal(second, 'second');
+  const { args, prompt, agentDir, providers } = JSON.parse(summary);
+  assert.equal(prompt, 'Inspect\nREADME');
+  assert.equal(agentDir, join(dir, 'pi-agent'));
+  assert.deepEqual(args, [
+    '-p', '--mode', 'json', '--provider', 'gempt', '--model', model, '--no-session', '--tools', 'read,grep,find,ls',
+  ]);
+  assert.deepEqual(providers, {
+    gempt: { baseUrl: 'http://localhost:3456/v1', apiKey: 'pi-test-token', api: 'openai-completions', models: [{ id: model, name: model }] },
+  });
+  assert.equal(result.usage.input_tokens, 12);
+  assert.equal(result.usage.output_tokens, 6);
+
+  const temporary = await pi.runTurn({ ...ctx, prompt: 'temporary', runnerSessionId: 'pi-session' });
+  const invocation = JSON.parse(temporary.text);
+  assert.deepEqual(invocation.args, ['-p', '--mode', 'json', '--provider', 'gempt', '--model', model, '--session', 'pi-session']);
+  assert.equal(temporary.usage.input_tokens, 2);
+  assert.equal(temporary.usage.output_tokens, 1);
+  assert.equal(existsSync(dirname(invocation.agentDir)), false);
+});
+
+test('Gemini uses isolated gateway auth, preserves explicit homes, and requests plan mode for read-only turns', async (t) => {
+  const dir = makeTmp(t);
+  const runDir = join(dir, 'run');
+  mkdirSync(runDir);
+  const runFile = join(runDir, 'state.json');
+  writeFileSync(runFile, '{}');
+  const cliPath = makeMockCli(dir, 'mock-gemini-home', `
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const home = process.env.GEMINI_CLI_HOME;
+const settings = JSON.parse(readFileSync(join(home, '.gemini', 'settings.json'), 'utf8'));
+const text = JSON.stringify({ args: process.argv.slice(2), home, settings, gateway: process.env.GOOGLE_GEMINI_BASE_URL });
+console.log(JSON.stringify({ type: 'message', role: 'assistant', content: text }));
+`);
+  const gemini = getRunner('gemini');
+  const env = { ...process.env };
+  delete env.GEMINI_CLI_HOME;
+  const ctx = { cliPath, cwd: dir, runFile, env, prompt: 'Inspect', gatewayUrl: 'http://localhost:3456/', timeoutSec: 5 };
+  const result = await gemini.runTurn({ ...ctx, runDir, sandbox: 'read-only' });
+  const { args, home, settings, gateway } = JSON.parse(result.text);
+  assert.deepEqual(args, ['-p', 'Inspect', '--output-format', 'stream-json', '--approval-mode', 'plan', '--skip-trust']);
+  assert.equal(home, join(runDir, 'gemini-home'));
+  assert.deepEqual(settings, { security: { auth: { selectedType: 'gemini-api-key' } } });
+  assert.equal(gateway, 'http://localhost:3456');
+
+  const explicitHome = join(dir, 'explicit-home');
+  const explicitSettings = join(explicitHome, '.gemini', 'settings.json');
+  mkdirSync(dirname(explicitSettings), { recursive: true });
+  writeFileSync(explicitSettings, '{"custom":true}');
+  const explicit = await gemini.runTurn({ ...ctx, env: { ...env, GEMINI_CLI_HOME: explicitHome }, runnerSessionId: 'gem-sess' });
+  assert.deepEqual(JSON.parse(explicit.text), {
+    args: ['-p', 'Inspect', '--output-format', 'stream-json', '--resume', 'gem-sess'],
+    home: explicitHome, settings: { custom: true }, gateway,
+  });
+  const temporary = await gemini.runTurn(ctx);
+  const temporaryHome = JSON.parse(temporary.text).home;
+  assert.notEqual(temporaryHome, home);
+  assert.equal(existsSync(dirname(temporaryHome)), false);
+});
+
 test('gemini and all 7 declarative adapters wire Magpie + Swarm env and stream into Live journal', async (t) => {
   const dir = makeTmp(t, 'gempt-decl-');
   const cwd = join(dir, 'repo');
@@ -656,6 +877,8 @@ test('gemini and all 7 declarative adapters wire Magpie + Swarm env and stream i
   const cliPaths = {};
   for (const id of targets) {
     cliPaths[id] = makeMockCli(dir, `mock-${id}`, `
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 let stdinText = '';
 for await (const c of process.stdin) stdinText += c;
 const id = ${JSON.stringify(id)};
@@ -670,10 +893,18 @@ const summary = {
 if (id === 'gemini') {
   summary.prompt = process.argv[process.argv.indexOf('-p') + 1] || stdinText;
   summary.resume = process.argv.includes('--resume') && process.argv[process.argv.indexOf('--resume') + 1];
+  const chatsDir = join(process.env.GEMINI_CLI_HOME, '.gemini', 'tmp', 'repo', 'chats');
+  const chatPath = join(chatsDir, 'session-mock.jsonl');
+  if (summary.resume && !existsSync(chatPath)) {
+    console.error('Missing prior chat for --resume');
+    process.exit(1);
+  }
   if (summary.prompt === 'temporary failure') {
     console.log(JSON.stringify({ type: 'result', status: 'error', error: { message: 'transient error' } }));
     process.exit(1);
   }
+  mkdirSync(chatsDir, { recursive: true });
+  writeFileSync(chatPath, '{"sessionId":"gem-sess-1"}');
   console.log(JSON.stringify({ type: 'init', session_id: 'gem-sess-1' }));
   console.log(JSON.stringify({ type: 'message', role: 'assistant', content: 'GEMINI_OK:' + JSON.stringify(summary) }));
   console.log(JSON.stringify({ type: 'result', status: 'success', stats: { models: { gem: {
@@ -694,6 +925,7 @@ if (id === 'gemini') {
     routing_policy: { default_tier: 'sonnet', failover_mode: 'paired' },
   }));
   const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1' };
+  delete env.GEMINI_CLI_HOME;
 
   for (const id of targets) {
     const run = await dispatchRun({
@@ -720,6 +952,7 @@ if (id === 'gemini') {
     assert.equal(payload.openaiBase, `${gatewayUrl}/v1`);
     if (id === 'gemini') {
       assert.equal(payload.geminiBase, gatewayUrl);
+      assert.ok(existsSync(join(runDirectory(run.run_id, sessionsDir), 'gemini-home', '.gemini', 'settings.json')));
       assert.equal(done.result.usage.input_tokens, 10);
       assert.equal(done.result.usage.cache_hit_ratio, .6);
       const wake = async (goal) => {
@@ -734,6 +967,13 @@ if (id === 'gemini') {
       const resumed = JSON.parse(retry.result.text.match(/GEMINI_OK:(\{.*\})/)[1]);
       assert.equal(resumed.prompt, 'fresh board message');
       assert.equal(resumed.resume, 'gem-sess-1');
+      rmSync(join(runDirectory(retry.run_id, sessionsDir), 'gemini-home', '.gemini', 'tmp'), { recursive: true });
+      const fallback = await wake('Restore saved conversation');
+      assert.equal(fallback.state, 'finished', fallback.error);
+      const replayed = JSON.parse(fallback.result.text.match(/GEMINI_OK:(\{.*\})/)[1]);
+      assert.equal(replayed.resume, false);
+      assert.match(replayed.prompt, /Carryover from the prior execution thread/);
+      assert.match(replayed.prompt, /fresh board message/);
     }
     assert.equal(payload.swarmId, `sw-${id}`);
     assert.equal(payload.agent, `w-${id}`);

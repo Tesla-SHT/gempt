@@ -11,7 +11,7 @@ const actionPaths = {
 export function createHttpTransport(apiKey, fetchPage = fetch) {
   let reloadingForAuth = false;
 
-  async function request(path, { signal, body, csv = false } = {}) {
+  async function request(path, { signal, body, csv = false, confirmSettings = false } = {}) {
     const headers = apiKey ? { 'x-gempt-key': apiKey } : {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const response = await fetchPage(`./api/${path}`, {
@@ -34,11 +34,11 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
     if (!response.ok || data?.ok === false) {
       throw Object.assign(new Error(data?.error || `HTTP ${response.status}`), { status: response.status, data });
     }
+    if (confirmSettings && data?.ok !== true) throw new Error('设置响应格式无效');
     return data;
   }
 
   return {
-    isEmbeddedInAgy: false,
     getState: (options) => request('overview', options),
     getSummary: () => request('summary'),
     getMagpieStatus: (force) => request(`magpie-status${force ? '?force=1' : ''}`),
@@ -62,11 +62,11 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
       return request(`swarm/${operation}`, { ...options, body: args });
     },
     saveSettings(settings) {
-      return request('settings', { body: settings });
+      return request('settings', { body: settings, confirmSettings: true });
     },
     runAction(action, args = {}) {
       const path = actionPaths[action];
-      return request(typeof path === 'function' ? path(args) : path, { body: args });
+      return request(typeof path === 'function' ? path(args) : path, { body: args, confirmSettings: action === 'tier' });
     },
     listActivity(kind, query, options) {
       return request(`${kind}?${new URLSearchParams(query)}`, { ...options, csv: query.format === 'csv' });

@@ -17,18 +17,18 @@ import { readAppServerState } from './app-server-client.mjs';
 import { findCodexCli } from './app-server-manager.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { detectAvailableRunners, getRunner, resolveRunnerId } from '../../core/runners/registry.mjs';
-import { listActiveRoster } from '../../core/runs.mjs';
+import { listActiveRoster, runDirectory } from '../../core/runs.mjs';
 import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
+import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
 import { TOOLS, outputTokensSchema, timeoutSchema } from '../../core/tool-schemas.mjs';
 import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getMcpEffort, getPairing, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
 import { pickDelegatePlan } from '../../core/magpie.mjs';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, closeSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readSync, rmSync, statSync, closeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import {
   DEFAULT_MAGPIE_URL,
   DEFAULT_TIERS,
@@ -61,6 +61,8 @@ import {
   DEFAULT_EXEC_TIMEOUT_SEC, effortTimeoutFloor, resolveExecTimeoutSec,
   isAstraModel,
 } from './routing.mjs';
+
+export { normalizeWorkspaceCwd };
 
 const CONSULT_TIERS = ['chore', ...TIER_ORDER];
 const VALID_EFFORTS_SET = new Set(VALID_EFFORTS);
@@ -98,24 +100,6 @@ function callingAgent(callCtx) {
   return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 40) : '';
 }
 
-function realOrResolve(target) {
-  const expanded = resolve(expandUser(String(target || '')));
-  try {
-    return realpathSync(expanded);
-  } catch {
-    return expanded;
-  }
-}
-
-function foldCase(p) {
-  return process.platform === 'win32' ? String(p).toLowerCase() : String(p);
-}
-
-function isSameOrInside(candidate, root) {
-  const rel = relative(foldCase(root), foldCase(candidate));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-}
-
 function isLoopbackUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ''));
@@ -124,50 +108,6 @@ function isLoopbackUrl(rawUrl) {
   } catch {
     return false;
   }
-}
-
-export function normalizeWorkspaceCwd(rawCwd, { configPath, magpieConfigDir, env = process.env } = {}) {
-  if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
-    throw new Error('cwd is required and must be a non-empty directory path.');
-  }
-  const resolved = realOrResolve(rawCwd.trim());
-  let st;
-  try {
-    st = statSync(resolved);
-  } catch {
-    throw new Error(`Working directory does not exist: ${resolved}`);
-  }
-  if (!st.isDirectory()) {
-    throw new Error(`Working directory is not a directory: ${resolved}`);
-  }
-
-  const fsRoot = realOrResolve(parse(resolved).root);
-  const homeRoot = realOrResolve(homedir());
-  if (foldCase(resolved) === foldCase(fsRoot) || foldCase(resolved) === foldCase(homeRoot)) {
-    throw new Error(`Refused blocked workspace root: ${resolved}`);
-  }
-
-  const sensitiveRoots = [
-    realOrResolve(resolveMagpieConfigDir(magpieConfigDir)),
-    realOrResolve(dirname(resolveConfigPath(configPath))),
-    realOrResolve(join(homedir(), '.ssh')),
-    realOrResolve(join(homedir(), '.aws')),
-    realOrResolve(join(homedir(), '.gnupg')),
-  ];
-  for (const sensitive of sensitiveRoots) {
-    if (isSameOrInside(resolved, sensitive) || isSameOrInside(sensitive, resolved)) {
-      throw new Error(`Refused sensitive directory as workspace: ${resolved}`);
-    }
-  }
-
-  const workspaceRootEnv = String(env?.GEMPT_WORKSPACE_ROOT || '').trim();
-  if (workspaceRootEnv) {
-    const allowedRoot = realOrResolve(workspaceRootEnv);
-    if (!isSameOrInside(resolved, allowedRoot)) {
-      throw new Error(`cwd is outside GEMPT_WORKSPACE_ROOT (${allowedRoot}): ${resolved}`);
-    }
-  }
-  return resolved;
 }
 
 function isSecretPath(relPath) {
@@ -1291,6 +1231,8 @@ export function createExecutionTools({
         const resumeId = resolvedCli !== 'codex' && priorSession && Object.hasOwn(priorSession, 'runner_session_id')
           ? priorSession.runner_session_id : priorSession?.codex_thread_id;
         const canResumeRunner = Boolean(sameCli && !sandboxUpgraded && runner.capabilities.resume && resumeId);
+        const previousRunId = resolvedCli === 'gemini' && canResumeRunner
+          ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
         const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
           verification: args.verification, expectedReport: args.expected_report };
         let turnContent;
@@ -1369,6 +1311,8 @@ export function createExecutionTools({
             configPath,
             env,
             runFile: execRunFile,
+            runDir: dirname(execRunFile),
+            previousRunDir: /^[a-f0-9]{32}$/.test(previousRunId) ? runDirectory(previousRunId, resolvedSessionsDir) : undefined,
             sessionId,
             prompt,
             cwd: workdir,

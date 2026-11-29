@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +33,8 @@ const app = new SidecarApp();
 const appServer = createAppServerManager({ observeOnly: true });
 const options = { appServer };
 const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const settingsKey = randomBytes(32).toString('base64url');
+const settingsKeyBytes = Buffer.from(settingsKey);
 
 // Keep the SDK's host bridge, scope its API calls to our mount, and defer
 // project lookup until an Agent API action needs it. GemPT never needs it.
@@ -98,7 +100,7 @@ async function entryPage() {
   const consolePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3498;
   const html = data.toString('utf8')
     .replace('<link rel="stylesheet" href="./styles.css">', `<meta name="referrer" content="no-referrer">\n  <script nonce="${nonce}">${bootstrap}</script>`)
-    .replace('<html ', `<html data-sidecar data-install-page="http://127.0.0.1:${consolePort}/" `)
+    .replace('<html ', `<html data-sidecar data-settings-key="${settingsKey}" data-install-page="http://127.0.0.1:${consolePort}/" `)
     .replace(/<script\s+(?:type="module"|defer)\s+src="\.\/app\.js"><\/script>/, '');
   return new Response(html, { contentType: type, headers: { ...noStore, 'Content-Security-Policy': pagePolicy(nonce) } });
 }
@@ -121,10 +123,16 @@ function workspacePath(uri) {
 
 // Live and history contain local data. Keep the SDK's token check on every
 // request, including those from an opaque iframe using its URL token.
-const trustedOrigin = new AsyncLocalStorage();
+const requestOrigin = new AsyncLocalStorage();
 const apiHeaders = { ...noStore, 'Access-Control-Allow-Origin': 'null' };
-app.api('/api', async ({ path, body, conversationId, workspaceUris }) => {
+app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey: suppliedSettingsKey }) => {
   try {
+    const origin = requestOrigin.getStore();
+    if (!origin?.allowed) {
+      return new Response(JSON.stringify({ error: 'invalid origin' }), {
+        status: 403, contentType: 'application/json', headers: apiHeaders,
+      });
+    }
     if (typeof path !== 'string' || path !== './api/swarm' && !path.startsWith('./api/swarm?') && !path.startsWith('./api/')) {
       return new Response(JSON.stringify({ error: 'invalid API path' }), {
         status: 400, contentType: 'application/json', headers: apiHeaders,
@@ -134,9 +142,13 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris }) => {
     const rawPath = path.slice(1).split('?', 1)[0];
     const activeConversation = typeof conversationId === 'string' && conversationId
       ? conversationId : app.config.conversationId || null;
+    // The SDK has checked its token. A gateway can supply that token itself,
+    // so every write also requires proof that the caller could read our page.
+    const key = typeof suppliedSettingsKey === 'string' && Buffer.from(suppliedSettingsKey);
     const result = await dispatchPageApi({
       method: body === undefined ? 'GET' : 'POST', url, rawPath, readBody: () => body,
-      opaqueOrigin: trustedOrigin.getStore() !== true,
+      opaqueOrigin: !origin.trusted,
+      sidecarWriteAuthorized: key && key.length === settingsKeyBytes.length && timingSafeEqual(key, settingsKeyBytes),
     }, {
       ...options,
       sidecarJson: true,
@@ -160,13 +172,18 @@ const server = await app.run();
 server.prependListener('request', (request) => {
   if (request.method !== 'POST' || request.url.split('?')[0] !== '/api') return;
   const { origin, host } = request.headers;
-  const sameOrigin = origin === 'http://' + host || origin === 'https://' + host;
-  const localHost = ['127.0.0.1', 'localhost', '[::1]'].some((name) => host === name + ':' + request.socket.localPort);
-  const trusted = sameOrigin && (localHost || request.headers['sec-fetch-site'] === 'same-origin');
+  const originUrl = URL.parse(origin);
+  const loopback = originUrl && originUrl.origin === origin && ['http:', 'https:'].includes(originUrl.protocol)
+    && ['127.0.0.1', 'localhost', '[::1]'].includes(originUrl.hostname);
+  const sameOriginFetch = request.headers['sec-fetch-site'] === 'same-origin';
+  const trusted = loopback && originUrl.host === host
+    && (Number(originUrl.port) === request.socket.localPort || sameOriginFetch);
+  // A local gateway may preserve its public Origin while rewriting Host.
+  const allowed = origin === undefined || origin === 'null' || trusted || (loopback && sameOriginFetch);
   const emit = request.emit;
   request.emit = function (event, ...args) {
     if (event !== 'end') return emit.call(this, event, ...args);
-    return trustedOrigin.run(trusted, () => emit.call(this, event, ...args));
+    return requestOrigin.run({ allowed, trusted }, () => emit.call(this, event, ...args));
   };
 });
 const sessionsDir = resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR);

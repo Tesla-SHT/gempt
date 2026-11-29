@@ -35,7 +35,7 @@ export async function launchDetached(bin, args, options) {
     `), { windowsHide: true, timeout: 10000 });
     launch.child.stdin.on('error', () => {});
     launch.child.stdin.end(JSON.stringify({
-      commandLine: [bin, ...args].map(quoteWindowsArg).join(' '),
+      commandLine: [quoteWindowsArg(bin), ...(options.windowsVerbatimArguments ? args : args.map(quoteWindowsArg))].join(' '),
       cwd: options.cwd,
       environment: Object.entries(options.env).filter(([, value]) => value != null).map(([key, value]) => `${key}=${value}`),
     }));

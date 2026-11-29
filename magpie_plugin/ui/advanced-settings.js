@@ -1,4 +1,5 @@
 import { errorText, tr } from './i18n.js';
+import { bindFormSubmit } from './form.js';
 
 function extraArgs(value) {
   return value.split('\n').map((line) => line.trim()).filter(Boolean).flatMap((line) => {
@@ -9,6 +10,12 @@ function extraArgs(value) {
 
 export function mountAdvancedSettings($, { transport, showToast, refresh, refreshGateway, init, onLanguage }) {
   const form = $('advanced-form');
+  const readOnly = transport.settingsReadOnly;
+  if (readOnly) {
+    for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = true;
+    $('language-auto').disabled = true;
+    $('advanced-reset').disabled = true;
+  }
   const dirty = new Set();
   let clearing = false;
   let baseline;
@@ -16,11 +23,11 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
   let busy = false;
   const status = $('gateway-result');
   const updateButtons = () => {
-    $('advanced-save').disabled = busy || !baseline || !dirty.size;
-    $('gateway-test').disabled = busy || !baseline;
-    $('gateway-clear').disabled = busy || clearing || (!baseline?.magpie_api_key_stored && !$('gateway-key').value);
-    $('reset-apply').disabled = busy;
-    $('advanced-init').disabled = busy;
+    $('advanced-save').disabled = readOnly || busy || !baseline || !dirty.size;
+    $('gateway-test').disabled = readOnly || busy || !baseline;
+    $('gateway-clear').disabled = readOnly || busy || clearing || (!baseline?.magpie_api_key_stored && !$('gateway-key').value);
+    $('reset-apply').disabled = readOnly || busy;
+    $('advanced-init').disabled = readOnly || busy;
   };
   const renderKey = () => {
     $('gateway-key').placeholder = clearing ? tr('保存后清除') :
@@ -131,7 +138,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     $('advanced-reset').setAttribute('aria-expanded', 'false');
   }
   async function perform(action, { lockFields = false } = {}) {
-    if (busy) return;
+    if (busy || readOnly) return;
     busy = true;
     const fields = lockFields ? [...form.querySelectorAll('.advanced-field input:enabled:not([readonly]), .advanced-field textarea:enabled, .advanced-field select:enabled')] : [];
     for (const field of fields) field.disabled = true;
@@ -187,8 +194,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       renderProbe();
     });
   };
-  form.onsubmit = (event) => {
-    event.preventDefault();
+  bindFormSubmit(form, $('advanced-save'), () => {
     const settings = editedSettings();
     if (!Object.keys(settings).length) return;
     void perform(async () => {
@@ -198,7 +204,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       await refresh();
       showToast(tr('设置已保存'));
     }, { lockFields: true });
-  };
+  });
   $('language-auto').onclick = () => onLanguage?.('auto');
   $('advanced-init').onclick = () => void perform(init);
   $('advanced-reset').onclick = () => {

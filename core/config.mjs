@@ -18,6 +18,7 @@ export const VALID_FAILOVER_MODES = ['subscription_only', 'api_fallback'];
 export const FEATURES = Object.freeze({ api_fallback: true });
 export const DEFAULT_MAGPIE_URL = 'http://127.0.0.1:3425';
 export const DEFAULT_MCP_EFFORT = 'medium';
+export const DEFAULT_CONCURRENCY = 'auto';
 export const UI_LANGUAGES = ['auto', 'zh', 'en'];
 export const UTILITY_EFFORTS = ['', 'low', 'medium', 'high'];
 export const DEFAULT_CONSULT_TIMEOUT_SEC = null;
@@ -325,6 +326,29 @@ export function editWorkSplit(loaded, profile) {
   return { next: { ...loaded.data, routing_policy: { ...loaded.data.routing_policy, work_split: profile } } };
 }
 
+const isConcurrency = (value) => typeof value === 'string' && Object.hasOwn(WORKLOAD.concurrency_profiles, value);
+
+export function getConcurrency(cfg) {
+  const value = cfg?.routing_policy?.concurrency;
+  return isConcurrency(value) ? value : DEFAULT_CONCURRENCY;
+}
+
+export function getConcurrencyPolicy(cfg) {
+  const id = getConcurrency(cfg);
+  return { id, ...WORKLOAD.concurrency_profiles[id] };
+}
+
+export function editConcurrency({ data }, value) {
+  if (!isConcurrency(value)) {
+    return { ok: false, status: 400, error: `Invalid concurrency. Expected one of: ${Object.keys(WORKLOAD.concurrency_profiles).join(', ')}.` };
+  }
+  return { next: { ...data, routing_policy: { ...data.routing_policy, concurrency: value } } };
+}
+
+export function setConcurrency(value, { configPath } = {}) {
+  return withConfigTransaction(configPath, (loaded) => editConcurrency(loaded, value));
+}
+
 export function setDefaultSandbox(sandbox, { configPath } = {}) {
   return withConfigTransaction(configPath, (loaded) => editDefaultSandbox(loaded, sandbox));
 }
@@ -484,7 +508,7 @@ const settingRules = {
     api_key_env: (value) => cleanText(value) && /^(?:[A-Za-z_][A-Za-z0-9_]*)?$/.test(value),
     clear_api_key: (value) => typeof value === 'boolean',
   },
-  routing_policy: { excluded_models: cleanArray },
+  routing_policy: { concurrency: isConcurrency, excluded_models: cleanArray },
   utility: { model: (value) => cleanText(value) && /^\S{1,256}$/u.test(value.trim()), reasoning_effort: (value) => UTILITY_EFFORTS.includes(value) },
   codex: { cli_path: cleanText, extra_args: cleanArray },
   execution: {

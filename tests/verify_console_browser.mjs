@@ -35,15 +35,19 @@ const model = 'codex/gpt-6.2-sol';
 const requests = [];
 let consoleServer, chrome, ws, sidecarChild, sidecarOrigin;
 let gatewayDelay = 0;
+let gatewayModelsAvailable = true;
 const sidecarWorkspace = join(root, 'Sidecar workspace');
 const sidecarRunId = 'b'.repeat(32);
 const sidecarToken = 'browser-fixture-token';
 const sidecarPrefix = '/sidecar/gempt/gempt_live';
 const magpiePrefix = '/magpie/gempt';
 const sidecarRequests = [];
+const magpieRequests = [];
+let preserveSidecarOrigin = false;
 let authorizeSidecarAtGateway = false;
 let sidecarFailure;
 let blockedSidecarScript = false;
+let omitSidecarSettingsKey = false;
 const controlPackets = [];
 const controlSockets = new Set();
 const codexToken = 'browser-codex-fixture';
@@ -64,7 +68,7 @@ const backend = createServer(async (req, res) => {
     if (!origin || (incoming.pathname !== prefix && !incoming.pathname.startsWith(prefix + '/'))) continue;
     const path = (incoming.pathname.slice(prefix.length) || '/') + incoming.search;
     const headers = { ...req.headers, host: new URL(origin).host };
-    if (headers.origin === incoming.origin) headers.origin = origin;
+    if (headers.origin === incoming.origin && !(prefix === sidecarPrefix && preserveSidecarOrigin)) headers.origin = origin;
     if (prefix === sidecarPrefix && /^\/(gempt-preload\.js|styles\.css|app\.js)$/.test(path.split('?')[0])) {
       if (blockedSidecarScript && path.startsWith('/app.js')) return res.writeHead(404).end('missing script');
       if (!authorizeSidecarAtGateway && incoming.searchParams.get('token') !== sidecarToken) {
@@ -80,7 +84,20 @@ const backend = createServer(async (req, res) => {
     const proxy = request(origin + path, { method: req.method, headers }, (upstream) => {
       if (prefix === sidecarPrefix) {
         sidecarRequests.push({ publicPath: incoming.pathname, path, method: req.method, authenticated: headers['x-sidecar-token'] === sidecarToken,
-          status: upstream.statusCode });
+          status: upstream.statusCode, browserHeaders: req.headers, upstreamHost: headers.host, upstreamOrigin: headers.origin });
+      } else if (req.method === 'POST') {
+        magpieRequests.push({ path, status: upstream.statusCode, browserHeaders: req.headers, upstreamHost: headers.host });
+      }
+      if (prefix === sidecarPrefix && omitSidecarSettingsKey && /^text\/html/.test(upstream.headers['content-type'])) {
+        const chunks = [];
+        upstream.on('data', (chunk) => chunks.push(chunk));
+        upstream.on('end', () => {
+          const headers = { ...upstream.headers };
+          delete headers['content-length'];
+          const html = Buffer.concat(chunks).toString('utf8').replace(/ data-settings-key="[\w-]+"/, '');
+          res.writeHead(upstream.statusCode, headers).end(html);
+        });
+        return;
       }
       res.writeHead(upstream.statusCode, upstream.headers);
       upstream.pipe(res);
@@ -91,7 +108,12 @@ const backend = createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   if (req.url === '/v1/models') {
     if (gatewayDelay) await sleep(gatewayDelay);
-    return res.end(JSON.stringify({ data: [model, 'codex/gpt-6.2-astra', 'gemini/gemini-4-neon-high', 'openai/gpt-5.4'].map(id => ({ id })) }));
+    const models = gatewayModelsAvailable ? [model, 'codex/gpt-6.2-astra', 'gemini/gemini-4-neon-high', 'openai/gpt-5.4'] : [];
+    return res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
+  }
+  if (incoming.pathname === '/magpie-host') {
+    res.setHeader('Content-Type', 'text/html');
+    return res.end(`<!doctype html><link rel="icon" href="data:,"><iframe src="${magpiePrefix}/" sandbox="allow-scripts" style="position:fixed;inset:0;border:0;width:100%;height:100%"></iframe>`);
   }
   if (incoming.pathname === '/native-host' && sidecarOrigin) {
     const bare = incoming.searchParams.has('bare');
@@ -293,7 +315,6 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   chrome = spawn(process.env.CHROME || (process.platform === 'win32' ? join(process.env.ProgramFiles, 'Google', 'Chrome', 'Application', 'chrome.exe') : 'google-chrome'), ['--headless=new', '--no-sandbox', '--disable-gpu',
     '--disable-site-isolation-trials', '--remote-debugging-port=0', '--user-data-dir=' + join(root, 'chrome'), 'about:blank'],
   { stdio: 'ignore', windowsHide: true });
-  const exited = once(chrome, 'exit');
   const port = await until(() => {
     try { return readFileSync(join(root, 'chrome', 'DevToolsActivePort'), 'utf8').split('\n')[0]; } catch { return null; }
   }, 'Chrome DevTools port');
@@ -333,10 +354,10 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   const downloads = join(root, 'downloads');
   await cdp('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
   let contextId;
-  const evaluate = async (body) => {
+  const evaluate = async (body, userGesture = false) => {
     const { result, exceptionDetails } = await cdp('Runtime.evaluate', {
       expression: `(() => { const $ = id => document.getElementById(id); ${body} })()`,
-      contextId, returnByValue: true,
+      contextId, returnByValue: true, userGesture,
     });
     if (exceptionDetails) throw new Error(result?.description || exceptionDetails.text);
     return result.value;
@@ -347,7 +368,7 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     contextId = await until(async () => {
       const { frameTree } = await cdp('Page.getFrameTree');
       const frame = embedded ? frameTree.childFrames?.find(({ frame }) =>
-        frame.url.startsWith(url + sidecarPrefix))?.frame : frameTree.frame;
+        frame.url.startsWith(url + sidecarPrefix) || frame.url.startsWith(url + magpiePrefix))?.frame : frameTree.frame;
       return frame && contexts.get(frame.id);
     }, target);
   }
@@ -375,7 +396,7 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], dimensions);
     writeFileSync(join(output, name + '.png'), png);
   }
-  const click = (id) => evaluate(`$(${JSON.stringify(id)}).click();`);
+  const click = (id) => evaluate(`$(${JSON.stringify(id)}).click();`, true);
 
   const fill = (id, value) => evaluate(`const field = $(${JSON.stringify(id)});
     field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('input', { bubbles: true }));`);
@@ -387,6 +408,83 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     await click('advanced-save');
     await until(() => JSON.parse(readFileSync(configPath)).codex.timeout_sec === seconds, 'advanced timeout save');
     assert.equal(JSON.parse(readFileSync(configPath)).codex.timeout_sec_customized, true);
+  }
+
+  if (process.argv.includes('--routing-settings')) {
+    const pairing = 'document.querySelector(\'[name="pair-hydrogen"]\')';
+    const ready = () => evaluate("return !$('view-console').hidden && !$('default-tier').disabled;");
+    const change = (selector, value) => evaluate(`const select = ${selector};
+      if (select.disabled) throw new Error('Setting is disabled');
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));`);
+    const policy = () => JSON.parse(readFileSync(configPath)).routing_policy;
+    await open(url + '/magpie-host', 820, 900, true);
+    assert.equal(await evaluate("return self.origin;"), 'null');
+    await until(() => evaluate(`return ${pairing}?.querySelector('[value="codex/gpt-6.2-astra"]');`), 'Magpie iframe model list');
+    await change(pairing, 'codex/gpt-6.2-astra');
+    await until(() => policy().pairings?.hydrogen === 'codex/gpt-6.2-astra', 'model pairing saved');
+    await click('eff-xhigh');
+    await until(() => policy().mcp_effort === 'xhigh', 'MCP effort saved');
+    await change("$('default-tier')", 'opus');
+    await until(() => policy().default_tier === 'opus', 'default tier saved');
+    for (const path of ['/api/settings', '/api/tier']) {
+      const entry = magpieRequests.find((req) => req.path === path && req.status === 200);
+      assert.equal(entry.browserHeaders.host, new URL(url).host);
+      assert.equal(entry.upstreamHost, new URL(standaloneUrl).host);
+      assert.equal(entry.browserHeaders.origin, 'null');
+      assert.equal(entry.browserHeaders.referer, undefined);
+      assert.ok(entry.browserHeaders['x-gempt-key']);
+      assert.equal(entry.browserHeaders['sec-fetch-site'], 'cross-site');
+      assert.equal(entry.browserHeaders['sec-fetch-mode'], 'cors');
+      assert.equal(entry.browserHeaders['sec-fetch-dest'], 'empty');
+    }
+
+    gatewayModelsAvailable = false;
+    await click('refresh-btn');
+    await until(() => evaluate(`return ${pairing}.options.length === 2 && !${pairing}.disabled;`), 'saved pairing available without gateway models');
+    await change(pairing, 'default');
+    await until(() => policy().pairings?.hydrogen === 'default', 'saved pairing reset');
+    await until(() => evaluate(`return ${pairing}.disabled && ${pairing}.value === 'default';`), 'pairing with no alternatives disabled');
+
+    await open(url + '/native-host?opaque', 540, 920, true);
+    await click('tab-overview');
+    await until(ready, 'opaque sidebar routing controls');
+    assert.equal(await evaluate('return self.origin;'), 'null');
+    assert.equal(await evaluate("return $('settings-read-only').hidden;"), true);
+    let sidecarWriteStart = sidecarRequests.length;
+    await change("$('default-tier')", 'sonnet');
+    await until(() => policy().default_tier === 'sonnet', 'opaque sidebar tier saved');
+    await click('eff-high');
+    await until(() => policy().mcp_effort === 'high', 'opaque sidebar effort saved');
+    const opaquePosts = sidecarRequests.slice(sidecarWriteStart).filter(({ path, status }) => path.startsWith('/api?') && status === 200);
+    assert.ok(opaquePosts.length >= 2);
+    for (const { browserHeaders, upstreamHost } of opaquePosts) {
+      assert.equal(browserHeaders.host, new URL(url).host);
+      assert.equal(upstreamHost, new URL(sidecarOrigin).host);
+      assert.equal(browserHeaders.origin, 'null');
+      assert.equal(browserHeaders.referer, undefined);
+      assert.equal(browserHeaders['sec-fetch-site'], 'cross-site');
+      assert.equal(browserHeaders['sec-fetch-mode'], 'cors');
+      assert.equal(browserHeaders['sec-fetch-dest'], 'empty');
+    }
+
+    preserveSidecarOrigin = true;
+    await open(url + '/native-host', 540, 920, true);
+    await click('tab-overview');
+    await until(ready, 'proxied sidebar routing controls');
+    sidecarWriteStart = sidecarRequests.length;
+    await change("$('default-tier')", 'opus');
+    await until(() => policy().default_tier === 'opus', 'sidebar tier saved through a gateway that preserves Origin');
+    const bridged = sidecarRequests.slice(sidecarWriteStart).find(({ path, status }) => path === '/api' && status === 200);
+    assert.equal(bridged.authenticated, true);
+    assert.equal(bridged.upstreamOrigin, url);
+    assert.equal(bridged.upstreamHost, new URL(sidecarOrigin).host);
+    assert.equal(bridged.browserHeaders.referer, undefined);
+    assert.equal(bridged.browserHeaders['sec-fetch-site'], 'same-origin');
+    assert.deepEqual(notFound, []);
+    assert.deepEqual(errors, []);
+    console.log('Chrome OK · Routing settings in the Magpie iframe and Sidecar');
+    return;
   }
 
   if (process.argv.includes('--sidecar-origin')) {
@@ -410,12 +508,85 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
       }
       await evaluate(`fetch('./api?token=' + new URLSearchParams(location.search).get('token'), {
         method: 'POST', body: JSON.stringify({ path: './api/settings', body: { codex_timeout_sec: 901 } })
-      }).then(response => window.originTestStatus = response.status);`);
-      assert.equal(await until(() => evaluate('return window.originTestStatus;'), 'Sidecar write status'), opaque ? 403 : 200);
+      }).then(async response => window.originTest = { status: response.status, body: await response.json() });`);
+      assert.deepEqual(await until(() => evaluate('return window.originTest;'), 'keyless Sidecar write'),
+        { status: 403, body: { error: 'invalid origin' } });
     }
+
+    const selectLive = async () => {
+      const card = `document.querySelector('.session-card[data-run-id="${runId}"]')`;
+      await until(() => evaluate(`return Boolean(${card});`), 'Sidecar Live run');
+      await evaluate(`${card}.click();`, true);
+      await until(() => evaluate("return !$('controls').hidden && !$('ask').hidden;"), 'Sidecar run controls');
+    };
+    await selectLive();
+    await fill('steer', 'Opaque Sidecar steer.');
+    assert.equal(await evaluate("return $('send-steer').disabled;"), false);
+    await click('send-steer');
+    await until(() => controlPackets.some(({ method }) => method === 'turn/steer'), 'opaque Sidecar steer');
+    await fill('reply-message', 'Opaque Sidecar reply.');
+    await click('send-reply');
+    const replyPath = join(runPath, 'tool_replies', 'ask_1.json');
+    await until(() => existsSync(replyPath) && JSON.parse(readFileSync(replyPath)).answer === 'Opaque Sidecar reply.', 'opaque Sidecar reply');
+    await click('interrupt');
+    await click('interrupt');
+    await until(() => controlPackets.some(({ method }) => method === 'turn/interrupt'), 'opaque Sidecar interrupt');
+
+    await click('tab-swarm');
+    await until(() => evaluate("return !$('swarm-subtabs').hidden && !$('swarm-edit-title').hidden;"), 'writable opaque Swarm');
+    assert.equal(await evaluate("return $('swarm-opaque-banner').hidden;"), true);
+    await click('swarm-edit-title');
+    await fill('swarm-title-input', 'Opaque Swarm');
+    await click('swarm-title-save');
+    await until(() => evaluate("return $('swarm-title').textContent === 'Opaque Swarm';"), 'opaque Swarm rename');
+    await click('swarm-subtab-board');
+    await fill('swarm-composer-input', 'Opaque Swarm post.');
+    await click('swarm-composer-send');
+    await until(() => evaluate("return $('swarm-board-feed').textContent.includes('Opaque Swarm post.');"), 'opaque Swarm post');
+    await evaluate("$('swarm-channel-actions').open = true; $('swarm-channel-name').value = 'origin-check'; $('swarm-channel-form').querySelector('button[type=submit]').click();");
+    await until(() => evaluate("return $('swarm-channel-filter').value === 'origin-check';"), 'opaque Swarm channel creation');
+    await click('swarm-subtab-members');
+    const workerControl = `document.querySelector('[data-worker-action="interrupt"]')`;
+    await until(() => evaluate(`return ${workerControl} && !${workerControl}.disabled;`), 'opaque Swarm worker control');
+    await evaluate(`${workerControl}.click();`);
+    const interruptCount = controlPackets.filter(({ method }) => method === 'turn/interrupt').length;
+    await evaluate(`document.querySelector('[data-worker-action="interrupt"][data-confirm="true"]').click();`);
+    await until(() => controlPackets.filter(({ method }) => method === 'turn/interrupt').length > interruptCount, 'opaque Swarm worker interrupt');
+
+    await click('tab-overview');
+    await until(() => evaluate("return $('gateway-url').value && !$('chip-app-server').disabled;"), 'opaque Overview controls');
+    const restartCheck = sidecarRequests.length;
+    await click('chip-app-server');
+    await until(() => sidecarRequests.slice(restartCheck).some(({ status }) => status === 409), 'restart reaches observer safety check');
+    await until(() => evaluate("return $('toast-message').textContent.includes('No verified Codex app-server');"), 'observer restart refusal');
+    await evaluate("$('advanced-settings').open = true;");
+    await click('gateway-test');
+    await until(() => evaluate("return $('gateway-result').dataset.state === 'ok';"), 'opaque gateway probe');
+    await fill('utility-model', model);
+    await saveTimeout(1901);
+    await until(() => evaluate("return !$('advanced-init').disabled;"), 'advanced save completes');
+    await click('advanced-init');
+    await until(() => evaluate("return !$('advanced-init').disabled && $('toast-message').textContent.includes('已启用全客户端共享配置');"), 'opaque init');
+    await click('advanced-reset');
+    await click('reset-apply');
+    await until(async () => JSON.parse(readFileSync(configPath)).codex.timeout_sec !== 1901
+      && await evaluate("return $('reset-confirm').hidden;"), 'opaque reset');
+    assert.equal(JSON.parse(readFileSync(configPath)).magpie.base_url, url);
+
+    omitSidecarSettingsKey = true;
+    await open(url + '/native-host?opaque&no-workspace&read-only', 540, 920, true);
+    await selectLive();
+    assert.equal(await evaluate("return $('steer').disabled && $('interrupt').disabled && $('reply-message').disabled && !$('control-status').hidden;"), true);
+    await click('tab-swarm');
+    await until(() => evaluate("return !$('swarm-subtab-board').hidden && !$('swarm-opaque-banner').hidden;"), 'read-only Swarm banner');
+    await click('swarm-subtab-board');
+    await until(() => evaluate("return !$('swarm-view-board').hidden && $('swarm-edit-title').hidden && $('swarm-composer-input').disabled && $('swarm-channel-actions').hidden;"), 'read-only Swarm board');
+    await click('tab-overview');
+    await until(() => evaluate("return $('gateway-url').value && !$('settings-read-only').hidden;"), 'read-only Overview banner');
+    assert.equal(await evaluate("return ['default-tier', 'chip-app-server', 'advanced-init', 'gateway-test', 'advanced-reset'].every(id => $(id).disabled);"), true);
     assert.deepEqual(notFound, []);
-    assert.deepEqual(errors.filter((error) => !error.includes('403')), []);
-    console.log('Chrome OK · Sidecar bootstrap, styles, authenticated reads, same-origin writes and opaque write denial');
+    assert.deepEqual(errors.filter((error) => !/status of (403|409)\b/.test(error)), []);
+    console.log('Chrome OK · Sidecar Live, Swarm and Overview writes from Origin: null, with keyless requests and controls blocked');
     return;
   }
 
@@ -766,19 +937,24 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   await until(() => evaluate(`return $('list-loading').hidden && !$('list-error').hidden
     && $('list-error').textContent.includes('脚本加载失败');`), 'native startup banner for missing script');
   console.log('Chrome OK · native HTTP 401, 404, 500 and a missing script replace skeletons with an error');
-  chrome.kill();
-  await exited;
 }
 
 try {
   await verify();
 } finally {
-  ws?.close();
   if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
-    const exited = once(chrome, 'exit');
-    chrome.kill();
-    await exited.catch(() => {});
+    if (ws?.readyState === WebSocket.OPEN) {
+      const exited = once(chrome, 'exit', { signal: AbortSignal.timeout(3000) });
+      ws.send(JSON.stringify({ id: -1, method: 'Browser.close' }));
+      await exited.catch(() => {});
+    }
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      const exited = once(chrome, 'exit');
+      chrome.kill();
+      await exited.catch(() => {});
+    }
   }
+  ws?.close();
   if (sidecarChild && sidecarChild.exitCode === null && sidecarChild.signalCode === null) {
     const exited = once(sidecarChild, 'exit');
     sidecarChild.kill();

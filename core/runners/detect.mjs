@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
 import { resolveNodeExecutable } from '../node-executable.mjs';
@@ -104,11 +104,14 @@ export function findExecutable({
   home = homedir(),
   systemDirs,
   includeFallbackDirs = true,
+  validateCandidate,
 } = {}) {
   const dirs = includeFallbackDirs
     ? getExecutableSearchDirs(env, { platform, home, systemDirs })
     : String(env.PATH || env.Path || '').split(delimiter).filter(Boolean);
 
+  const isCandidate = (path) => isExecutableFile(path, platform)
+    && (!validateCandidate || validateCandidate(resolve(path), { env, platform }));
   const explicitEntries = [configuredPath, ...envVars.map((key) => env[key])].filter(Boolean);
   for (const entry of explicitEntries) {
     const expanded = expandUserPath(entry, home);
@@ -116,13 +119,13 @@ export function findExecutable({
     const bare = basename(expanded) === expanded;
     const directCandidates = expandPlatformNames(expanded, platform);
     for (const candidate of directCandidates) {
-      if (isExecutableFile(candidate, platform)) return resolve(candidate);
+      if (isCandidate(candidate)) return resolve(candidate);
     }
     if (bare) {
       for (const dir of dirs) {
         for (const name of expandPlatformNames(expanded, platform)) {
           const candidate = join(dir, name);
-          if (isExecutableFile(candidate, platform)) return resolve(candidate);
+          if (isCandidate(candidate)) return resolve(candidate);
         }
       }
     }
@@ -132,11 +135,42 @@ export function findExecutable({
     for (const rawName of binaryNames) {
       for (const name of expandPlatformNames(rawName, platform)) {
         const candidate = join(dir, name);
-        if (isExecutableFile(candidate, platform)) return resolve(candidate);
+        if (isCandidate(candidate)) return resolve(candidate);
       }
     }
   }
   return '';
+}
+
+export function isUsableCopilotExecutable(path, options) {
+  try {
+    if (!/copilot-shim/i.test(path) && !/copilot-shim/i.test(realpathSync(path))) return true;
+    const invocation = resolveExecutableInvocation(path, options);
+    const probe = spawnSync(invocation.command, invocation.buildArgs(['--version']), {
+      timeout: 2000,
+      encoding: 'utf8',
+      windowsHide: true,
+      ...invocation.options,
+    });
+    return probe.status === 0 && !/was not found/i.test(`${probe.stdout}\n${probe.stderr}`);
+  } catch {
+    return false;
+  }
+}
+
+function escapeCmd(value) {
+  return value.replace(/[()\[\]%!^"`<>&|;, *?\t]/g, '^$&');
+}
+
+function cmdShimArgs(shim, args) {
+  const escaped = args.map((arg) => {
+    if (/[\0\r\n]/.test(arg)) throw new Error('Windows batch arguments cannot contain NUL or line breaks.');
+    if (/^[\w./:\\-]+$/.test(arg)) return arg;
+    // Quote for Windows argv, then escape both cmd.exe and the batch file's %* expansion.
+    const quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&')}"`;
+    return escapeCmd(escapeCmd(quoted));
+  });
+  return ['/d', '/v:off', '/s', '/c', `"${[escapeCmd(shim), ...escaped].join(' ')}"`];
 }
 
 export function resolveExecutableInvocation(cli, {
@@ -145,50 +179,59 @@ export function resolveExecutableInvocation(cli, {
   npmEntryRelative = '',
 } = {}) {
   if (!cli) throw new Error('Executable path is required.');
+  const direct = (command, ...prefix) => ({ command, buildArgs: (args) => [...prefix, ...args], options: {} });
   if (/\.(?:mjs|cjs|js)$/i.test(cli)) {
-    return [resolveNodeExecutable({ env }), cli];
+    return direct(resolveNodeExecutable({ env, platform }), cli);
   }
-  if (platform !== 'win32' || !/\.(cmd|ps1|bat)$/i.test(cli)) return [cli];
+  if (platform !== 'win32' || !/\.(cmd|ps1|bat)$/i.test(cli)) return direct(cli);
 
   const directory = dirname(cli);
   const findNode = () => {
     const candidates = [
       join(directory, 'node.exe'),
-      ...String(env.PATH || env.Path || '').split(delimiter).filter(Boolean).map((dir) => join(dir, 'node.exe')),
+      ...String(env.PATH || env.Path || '').split(';').filter(Boolean).map((dir) => join(dir, 'node.exe')),
     ];
-    return candidates.find((c) => isExecutableFile(c, platform)) || resolveNodeExecutable({ env });
+    return candidates.find((c) => isExecutableFile(c, platform)) || resolveNodeExecutable({ env, platform });
   };
 
   if (npmEntryRelative) {
     const npmEntry = join(directory, npmEntryRelative);
-    if (existsSync(npmEntry)) {
-      const node = findNode();
-      if (node) return [node, npmEntry];
-    }
+    if (isExecutableFile(npmEntry, platform)) return direct(findNode(), npmEntry);
   }
 
-  try {
-    const shim = readFileSync(cli, 'utf8');
-    const match = shim.match(/(?:%~dp0|%dp0%|\$basedir)[\\/]+([^\r\n"']+?\.(?:js|mjs|cjs|exe))/i);
-    if (match?.[1]) {
-      const target = resolve(directory, match[1].replaceAll('\\', '/'));
-      if (existsSync(target)) {
-        if (/\.exe$/i.test(target)) return [target];
-        const node = findNode();
-        if (node) return [node, target];
+  if (/\.(cmd|bat)$/i.test(cli)) {
+    let shim = '';
+    try { shim = readFileSync(cli, 'utf8'); } catch { /* Fall through to cmd.exe. */ }
+    // Only unwrap a final invocation with a literal target. Assignments and probes
+    // (for example npm's prefix lookup) do not identify the CLI being launched.
+    const launch = shim.trimEnd().split(/\r?\n/).at(-1).trimStart()
+      .replace(/^endlocal & goto #_undefined_# 2>nul \|\| title %comspec% & /i, '');
+    const native = launch.match(/^@?"(?:%~dp0|%dp0%)[\\/]*([^"%]+\.exe)"\s+%\*$/i);
+    if (native && !/^node\.exe$/i.test(basename(native[1].replaceAll('\\', '/')))) {
+      const target = resolve(directory, native[1].replaceAll('\\', '/'));
+      if (isExecutableFile(target, platform)) return direct(target);
+    }
+    const js = launch.match(/^@?(node(?:\.exe)?|"node(?:\.exe)?"|"(?:%~dp0|%dp0%)[\\/]*node\.exe"|"%_prog%")\s+"(?:%~dp0|%dp0%)[\\/]*([^"%]+\.(?:js|mjs|cjs))"\s+%\*$/i);
+    if (js && (js[1].toLowerCase() !== '"%_prog%"' || /^\s*set\s+"_prog=node(?:\.exe)?"\s*$/im.test(shim))) {
+      const script = resolve(directory, js[2].replaceAll('\\', '/'));
+      const node = /^"%(?:~dp0|dp0%)/i.test(js[1]) ? join(directory, 'node.exe') : findNode();
+      if (isExecutableFile(script, platform) && isExecutableFile(node, platform)) {
+        return direct(node, script);
       }
     }
-  } catch { /* Fall through to shell launcher. */ }
-
-  if (/\.ps1$/i.test(cli)) {
+    const comspec = env.ComSpec || join(env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+    if (isExecutableFile(comspec, platform)) {
+      return {
+        command: comspec,
+        buildArgs: (args) => cmdShimArgs(resolve(cli), args),
+        options: { windowsVerbatimArguments: true },
+      };
+    }
+  } else {
     const ps = join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     if (isExecutableFile(ps, platform)) {
-      return [ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', cli];
+      return direct(ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', cli);
     }
-  }
-  const comspec = env.ComSpec || join(env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
-  if (/\.(cmd|bat)$/i.test(cli) && existsSync(comspec)) {
-    return [comspec, '/d', '/s', '/c', cli];
   }
   throw new Error(`Cannot resolve Windows CLI shim (${cli}).`);
 }
@@ -231,7 +274,8 @@ export function buildRunnerBaseEnv({
 
 export function terminateProcessTree(pidOrChild, platform = process.platform) {
   const pid = typeof pidOrChild === 'number' ? pidOrChild : pidOrChild?.pid;
-  if (!Number.isSafeInteger(pid) || pid < 1 || pid === process.pid) return false;
+  // On POSIX, -1 broadcasts to all signalable processes rather than selecting a group.
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
   if (platform === 'win32') {
     const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
     const res = spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
@@ -240,14 +284,16 @@ export function terminateProcessTree(pidOrChild, platform = process.platform) {
       timeout: 4000,
     });
     if (res.status === 0) return true;
+  } else {
+    try {
+      return process.kill(-pid, 'SIGTERM');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') return false;
+      // Older runner launches may not have a dedicated process group.
+    }
   }
   try {
-    if (typeof pidOrChild === 'object' && typeof pidOrChild?.kill === 'function') {
-      pidOrChild.kill('SIGTERM');
-    } else {
-      process.kill(pid, 'SIGTERM');
-    }
-    return true;
+    return process.kill(pid, 'SIGTERM');
   } catch (err) {
     return err?.code === 'ESRCH';
   }

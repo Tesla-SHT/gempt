@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isValidSessionId, resolvePath, withinPath } from './state.mjs';
 import { removeBranchWorkspace, removeShareWorktree } from './worktrees.mjs';
 import { detectAvailableRunners, preferredRunnerForModel } from './runners/registry.mjs';
@@ -7,7 +7,7 @@ import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getExecutionConfig } from './config.mjs';
+import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
@@ -619,6 +619,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
     }
     const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
     const cfg = readJsonSafe(ctx.configPath) || {};
+    const policy = getConcurrencyPolicy(cfg);
     const defaultCli = getExecutionConfig(cfg).default_cli;
     const cli = String(args.cli || forkWorker?.cli || parent?.cli || defaultCli || 'auto').trim().toLowerCase() || 'auto';
     if (!CLI_CHOICES.includes(cli)) {
@@ -663,6 +664,10 @@ export async function handleSwarmAction(args = {}, options = {}) {
       forkContext = [source?.brief || source?.task_summary, !memory.length && lastReply, ...memory.map((m) => `#${m.seq} ${m.text}`),
         `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
     }
+    const conversation = typeof ctx.hostConversationId === 'string'
+      && ctx.hostConversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+    const bypass = conversation && readJsonSafe(join(dirname(ctx.configPath), 'hook-state', `${conversation}.json`))?.parallel_bypass;
+    const parallelOverride = bypass?.active === true && typeof bypass.at === 'number' && Date.now() / 1000 - bypass.at <= 900;
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
     const briefs = await addWorkerBriefs(swarmId, specs.map((spec, index) => ({
       channel: homeChannelOf(roleOf(spec.name), channels, registry),
@@ -670,7 +675,12 @@ export async function handleSwarmAction(args = {}, options = {}) {
         timeout_sec: timeoutSec,
         fork_mode: args.fork ? 'summary_fallback' : null,
         role: roleOf(spec.name), channels, added_by: owner, brief: spec.fullBrief, task_summary: spec.taskSummary, parked_on: null, error: null },
-    })), storage);
+    })), {
+      ...storage,
+      concurrencyId: policy.id,
+      maxActiveWorkers: parallelOverride ? Infinity : policy.max_active_workers,
+      maxDepth: parallelOverride ? Math.max(1, policy.max_depth) : policy.max_depth,
+    });
     const spawned = [];
     let lastBriefSeq = 0;
     for (const [index, spec] of specs.entries()) {

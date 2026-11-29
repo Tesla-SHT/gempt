@@ -10,8 +10,8 @@ import { readRun, refreshRun } from '../../core/runs.mjs';
 import { resolveNodeExecutable } from '../../core/node-executable.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
-  buildTierView, editAdvancedSettings, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
-  getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, hasApiSnapshot, hasRuntimeConfig,
+  buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
+  getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, hasApiSnapshot, hasRuntimeConfig,
   isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
@@ -365,6 +365,8 @@ export async function readState({ configPath, sessionsDir, magpieConfigDir, anti
     has_any_runner: availableRunners.length > 0,
     consult_timeout_sec: configuredConsultTimeoutSec(rawCfg?.limits),
     work_split: workSplit,
+    concurrency: getConcurrency(rawCfg),
+    concurrency_profiles: WORKLOAD.concurrency_profiles,
     codex_timeout_sec: configuredExecTimeoutSec(rawCfg?.codex),
     work_profiles: WORKLOAD.profiles,
     ...(overview ? {} : { token_ratio: tokenRatio }),
@@ -462,6 +464,7 @@ export async function initSubscriptionConfig({ configPath, probeTimeoutMs = 2000
     execution: getExecutionConfig(existing),
     routing_policy: {
       work_split: existingPolicy.work_split ?? 'balanced',
+      concurrency: getConcurrency(existing),
       pairings: existingPolicy.pairings ?? {},
       default_tier: defaultTier,
       failover_mode: failover ?? 'paired',
@@ -543,6 +546,7 @@ export async function updateSettings(settings, { configPath, probeTimeoutMs = 20
       return editPairing(loaded, value.family, value.model);
     },
     work_split: editWorkSplit,
+    concurrency: editConcurrency,
   };
   const effortKeys = ['auto_effort', 'mcp_effort', 'tier_effort', 'tier'];
   const keys = settings && Object.keys(settings);

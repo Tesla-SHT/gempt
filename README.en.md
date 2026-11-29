@@ -60,7 +60,7 @@ gempt init --non-interactive
 
 Then verify in Antigravity:
 1. Consultation: `gpt_ask(goal="Reply with OK")`
-2. Read-only delegation: `gpt_run(goal="Summarize repository layout", cwd="/path/to/repo", access="inspect")`, then wait using the returned `wait_command`.
+2. Read-only delegation: `gpt_run(goal="Summarize repository layout", cwd="/path/to/repo", access="inspect")`, then execute the returned `wait_command` via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)`.
 
 ## MCP Tools
 
@@ -77,7 +77,10 @@ The **中 / EN** control switches the interface immediately. Use **Overview → 
 ## Control Panel
 
 - **Native Swarm kernel and Workbench.** Assign workers with `gpt_swarm` and exchange messages by channel with `gpt_board`. Single tasks automatically appear in the conversation’s workbench. Manage channels on the Board, inspect the Hive in Graph, or export the Mentions replay as a GIF. Manual AGY `/swarm` workers use the same work split.
-- **MCP orchestration for Antigravity.** In **Plugins → GemPT**, pair Hydrogen, Neon, and Carbon with any model listed by the Magpie gateway (including custom Magpie group IDs you manage yourself; repository runs require Responses and tool support) or select the default Codex subscription model. The panel also controls reasoning effort, execution permissions, and Swarm, and shows actual token share. Work-split profiles are `0%` off, `15%` heavy-task hints, `35%` source-write gate, `60%` source-write plus a five-step read limit, and `80%` direct delegation plus a two-step read limit. Use `/gempt` for orchestration and `/gempt-chore` for utility consultations.
+- **MCP orchestration for Antigravity.** In **Plugins → GemPT**, pair Hydrogen, Neon, and Carbon with any model listed by the Magpie gateway (including custom Magpie group IDs you manage yourself; repository runs require Responses and tool support) or select the default Codex subscription model. The panel also controls reasoning effort, execution permissions, and Swarm, and shows actual token share. Use `/gempt` for orchestration and `/gempt-chore` for utility consultations.
+- **Work split.** `0%` turns off automatic collaboration, `15%` suggests delegating heavy tasks, and `35%` delegates source edits. At `60%`, Gemini gets up to three workspace content reads or searches and one non-metadata command per turn. At `80%`, both allowances are zero and Gemini delegates by task scope. Media, skills, Antigravity brain files, GemPT operations, and metadata probes are exempt. Users can bypass the gates for a turn with `自己改`, `自己查`, or `自己跑`.
+- **Concurrency.** The independent `routing_policy.concurrency` setting controls the active GPT worker cap and helper depth (`max_depth`). `solo` allows 1 active worker and depth 0. `auto` (the default) allows 3 active workers and depth 1. Use 0–1 for localized work and 2–3 for parallelizable or high-risk work. `parallel` allows 6 active workers and depth 1. Proactively assign 2–4 workers when the work can proceed independently. An explicit request such as “use parallel workers” lifts the configured active worker cap for that turn and permits one level of helpers in `solo`.
+- **Delegation by scope.** Use synchronous `gpt_ask(file_paths)` for review of 1–5 known files, and `gpt_run` or one Swarm worker for a localized change. For multi-worker assignments, use one-to-many `gpt_swarm` and assign workers by file or domain. Workers hand off directly via `@peer [handoff]` on `gpt_board`.
 
 ## Security & Permissions
 

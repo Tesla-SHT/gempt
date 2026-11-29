@@ -170,7 +170,6 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
 }
 
 async function runViaServe({ cliPath, ctx, journal, childEnv }) {
-  const [bin, ...prefix] = resolveExecutableInvocation(cliPath, { env: ctx.env });
   const externalUrl = String(ctx.env?.OPENCODE_SERVER_URL || '').trim().replace(/\/+$/, '');
   let baseUrl = externalUrl;
   let serverChild = null;
@@ -178,11 +177,15 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
   if (!baseUrl) {
     const port = await pickFreePort();
     baseUrl = `http://127.0.0.1:${port}`;
-    serverChild = spawn(bin, [...prefix, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
+    const invocation = resolveExecutableInvocation(cliPath, { env: ctx.env });
+    const args = ['serve', '--hostname', '127.0.0.1', '--port', String(port)];
+    serverChild = spawn(invocation.command, invocation.buildArgs(args), {
       cwd: ctx.cwd,
       env: childEnv,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'ignore', 'pipe'],
+      ...invocation.options,
     });
     journal.setRunnerPid(serverChild.pid);
     const ready = await waitForOpenCodeServer(baseUrl, serverChild, Number(ctx.env?.GEMPT_OPENCODE_STARTUP_MS) || 5000);
@@ -359,16 +362,18 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
 }
 
 async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
-  const [bin, ...prefix] = resolveExecutableInvocation(cliPath, { env: ctx.env });
-  const args = [...prefix, 'run', '--format', 'json'];
+  const invocation = resolveExecutableInvocation(cliPath, { env: ctx.env });
+  const args = ['run', '--format', 'json'];
   if (ctx.model) args.push('--model', `magpie/${ctx.model}`);
   if (ctx.runnerSessionId) args.push('--session', String(ctx.runnerSessionId));
 
-  const child = spawn(bin, args, {
+  const child = spawn(invocation.command, invocation.buildArgs(args), {
     cwd: ctx.cwd,
     env: childEnv,
     windowsHide: true,
+    detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
+    ...invocation.options,
   });
   journal.setRunnerPid(child.pid);
 

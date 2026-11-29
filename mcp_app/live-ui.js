@@ -7,6 +7,7 @@ import { mountSwarm } from "./swarm-ui.js";
 
 export function mountLive({ transport, sidecar }) {
   const applyLanguage = bindLanguage(document.body);
+  const controlsReadOnly = Boolean(transport.controlsReadOnly);
   const params = new URLSearchParams(location.search);
   const tabs = ["live", "swarm", "overview", "requests", "sessions"];
   const active = new Set(["queued", "running", "waiting_gemini"]);
@@ -220,7 +221,7 @@ export function mountLive({ transport, sidecar }) {
   }
 
   async function saveLanguage(preference) {
-    if (savingLanguage) return;
+    if (savingLanguage || transport.settingsReadOnly) return;
     const previous = languagePreference;
     savingLanguage = true;
     languageRevision++;
@@ -588,19 +589,20 @@ export function mountLive({ transport, sidecar }) {
 
 
   function renderControls(run = currentRun()) {
-    const usable = run?.can_control && !control;
+    const usable = !controlsReadOnly && run?.can_control && !control;
     $("controls").hidden = !active.has(run?.state);
     const instruction = tr("补充执行指令");
     $("steer").placeholder = instruction + "…";
     $("steer").setAttribute("aria-label", instruction);
     $("steer").disabled = !usable;
     $("send-steer").disabled = !usable || !$("steer").value.trim();
-    $("interrupt").disabled = !run?.can_interrupt || Boolean(control);
+    $("interrupt").disabled = controlsReadOnly || !run?.can_interrupt || Boolean(control);
     $("cancel-interrupt").hidden = !confirming;
     put("interrupt", confirming ? tr("确认中止") : tr("中止"));
     const canConfirmInterrupt = Boolean(run?.remote_turn_unconfirmed && (run?.can_interrupt ?? run?.can_control));
     $("unconfirmed-interrupt").hidden = !canConfirmInterrupt;
-    $("unconfirmed-interrupt").disabled = !canConfirmInterrupt || Boolean(control);
+    $("unconfirmed-interrupt").disabled = controlsReadOnly || !canConfirmInterrupt || Boolean(control);
+    if (controlsReadOnly) setControlStatus(tr("嵌入式只读视图"));
   }
 
   function renderAsk(run) {
@@ -613,7 +615,8 @@ export function mountLive({ transport, sidecar }) {
       $("reply-message").value = "";
       notice("reply-status");
     }
-    $("reply-message").disabled = replyBusy || submittedReply === replyKey;
+    $("reply-message").disabled = controlsReadOnly || replyBusy || submittedReply === replyKey;
+    if (controlsReadOnly) notice("reply-status", tr("嵌入式只读视图"));
     syncReplyButton();
     put("ask-question", ask.question || tr("正在等待回应"));
     $("ask-context").hidden = !ask.context;
@@ -643,7 +646,7 @@ export function mountLive({ transport, sidecar }) {
     const run = currentRun();
     const callId = run?.pending_tool_call?.call_id;
     const message = $("reply-message").value.trim();
-    if (replyBusy || submittedReply === replyKey || run?.state !== "waiting_gemini" || !callId || !message) return;
+    if (controlsReadOnly || replyBusy || submittedReply === replyKey || run?.state !== "waiting_gemini" || !callId || !message) return;
     const key = replyKey;
     replyBusy = true;
     renderAsk(run);
@@ -900,7 +903,7 @@ export function mountLive({ transport, sidecar }) {
   }
 
   async function sendControl(name, args, doneMessage) {
-    if (!selected || control) return;
+    if (controlsReadOnly || !selected || control) return;
     const generation = selection;
     control = name;
     confirming = false;
@@ -1039,7 +1042,7 @@ export function mountLive({ transport, sidecar }) {
   });
 
   function start() {
-    $("language-toggle").disabled = false;
+    $("language-toggle").disabled = Boolean(transport.settingsReadOnly);
     render();
     const revision = languageRevision;
     void transport.getSummary().then(({ magpie, ui }) => {

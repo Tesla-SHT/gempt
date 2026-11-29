@@ -26,6 +26,26 @@
       "detail": "实质任务直接派给 GPT。Gemini 澄清需求、补充视觉观察，并用用户听得懂的话解释结果。"
     }
   },
+  "concurrency_profiles": {
+    "solo": {
+      "label": "单工位省流",
+      "max_active_workers": 1,
+      "max_depth": 0,
+      "detail": "最多 1 个活跃 GPT 工位，省总 token，适合不赶时间。"
+    },
+    "auto": {
+      "label": "按需并发",
+      "max_active_workers": 3,
+      "max_depth": 1,
+      "detail": "小改单工位，多模块或高风险改动开 2–3 工位（优先 fork 复用缓存）。"
+    },
+    "parallel": {
+      "label": "多路提速",
+      "max_active_workers": 6,
+      "max_depth": 1,
+      "detail": "积极开 2–4 工位（上限 6）并行实现与独立验收，提速但总 token 约 2×。"
+    }
+  },
   "pairings": {
     "hydrogen": "default",
     "neon": "default",

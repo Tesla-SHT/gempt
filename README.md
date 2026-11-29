@@ -82,7 +82,7 @@ gempt init --non-interactive
 | `gpt_ask` | `gempt_ask` | 同步咨询。传 `goal`，可选 `cwd`、`file_paths` 与 `session_id`。整理日志或摘要时传 `tier="chore"`。 |
 | `gpt_ctl` | `gempt_ctl` | 状态查询、转向、中止或回复 `ask_gemini`（`action="status"|"steer"|"interrupt"|"reply"`）。在 Antigravity 打开 [GemPT](sidecar://gempt/gempt_live/) 侧栏，可切换至概览（含设置）、请求或会话。 |
 
-`gpt_run` 返回 `run_id`、`session_id` 和 `wait_command`。请优先原样通过 `run_command(WaitMsBeforeAsync=500)` 后台执行返回的 `wait_command` 等待系统唤醒（终端手动等待可用 `gempt-wait <run_id>`、`gempt-wait id1,id2` 或 `gempt-wait --all id1,id2`）。续聊传 `session_id`；失败返工省略 `session_id` 开新线程。
+`gpt_run` 返回 `run_id`、`session_id` 和 `wait_command`。原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 后台执行返回的 `wait_command` 等待系统唤醒（终端手动等待可用 `gempt-wait <run_id>`、`gempt-wait id1,id2` 或 `gempt-wait --all id1,id2`）。续聊传 `session_id`。失败返工省略 `session_id` 开新线程。
 
 新线程按 Antigravity 当前的 Gemini 家族配对，已知家族也可用 `gemini_family` 传入。回执用 `paired:<family>` 标识配对，用 `mcp` 标识未识别家族时走默认模型。旧脚本显式传入 `tier` 时仍按指定档位路由。
 
@@ -91,7 +91,10 @@ gempt init --non-interactive
 ## 控制面板
 
 - **原生 Swarm 内核与工作台。** 用 `gpt_swarm` 分配工位，用 `gpt_board` 按频道通信。普通对话的单任务自动归入当前会话工作台。可在消息板管理频道，在图谱中查看蜂巢或导出提及关系 GIF。手动 AGY `/swarm` 工位沿用相同工作分工。
-- **MCP 编排供 Antigravity 使用。** 在 `Plugins → GemPT` 为 Hydrogen、Neon、Carbon 选择当前 Magpie 网关列出的任意模型（含用户在 Magpie 自建的路由组 ID；仓库任务要求该模型支持 Responses 和工具调用），或选择「默认模型」以使用 Magpie 探测到的默认 Codex 订阅模型。面板同时提供思考强度、Swarm、执行权限和实际 Token 占比。工作分工有 `0%` 关闭、`15%` 重活提示、`35%` 源码写转 GPT、`60%` 加每回合 5 步核实止损，以及 `80%` 入口直派加 2 步核实。用 `/gempt` 编排任务，用 `/gempt-chore` 做摘要、压缩和分类。
+- **MCP 编排供 Antigravity 使用。** 在 `Plugins → GemPT` 为 Hydrogen、Neon、Carbon 选择当前 Magpie 网关列出的任意模型（含用户在 Magpie 自建的路由组 ID；仓库任务要求该模型支持 Responses 和工具调用），或选择「默认模型」以使用 Magpie 探测到的默认 Codex 订阅模型。面板同时提供思考强度、Swarm、执行权限和实际 Token 占比。用 `/gempt` 编排任务，用 `/gempt-chore` 做摘要、压缩和分类。
+- **工作分工。** `0%` 关闭自动协作，`15%` 提示委派重活，`35%` 委派源码写入。`60%` 另将 Gemini 每回合限制为最多 3 次工作区内容读取或搜索、1 条非元数据命令。`80%` 将两项额度均降为 0，直接按任务范围委派。媒体、技能、Antigravity brain 文件、GemPT 操作和元数据探查有豁免。用户可用 `自己改`、`自己查` 或 `自己跑` 绕过本回合门控。
+- **并发模式。** `routing_policy.concurrency` 独立于工作分工，控制活动 GPT 工位上限和助手深度（`max_depth`）。`solo` 最多 1 个活动工位，深度 0。`auto`（默认）最多 3 个活动工位，深度 1，局部任务用 0–1 个，可并行或高风险任务用 2–3 个。`parallel` 最多 6 个活动工位，深度 1，遇到可独立推进的任务主动分派 2–4 个。用户明确要求「请并行开多个工位」时，本轮可超出配置的活动工位上限，`solo` 也可加一层助手。
+- **按范围派单。** 审阅 1–5 个已知文件用同步 `gpt_ask(file_paths)`。单模块改动用 `gpt_run` 或一个 Swarm 工位。需要多工位时，用一对多 `gpt_swarm` 按文件或领域分工，各工位在 `gpt_board` 用 `@peer [handoff]` 自主交接。
 
 ## 命令行
 

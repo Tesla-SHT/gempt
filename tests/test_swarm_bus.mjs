@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DEFAULT_CONCURRENCY, editConcurrency, getConcurrency, getConcurrencyPolicy, setConcurrency, setEffortSettings } from '../core/config.mjs';
 import { resolvePath } from '../core/state.mjs';
 import { openDatabase } from '../core/sqlite.mjs';
 import {
@@ -152,6 +153,124 @@ function makeTmp(t, prefix = 'gempt-swarm-') {
   });
   return dir;
 }
+
+test('concurrency config defaults, validates exact IDs, and preserves routing settings', (t) => {
+  const configPath = join(makeTmp(t), 'config.json');
+  const config = { routing_policy: { work_split: 'gpt', mcp_effort: 'medium', pairings: { neon: 'default' } }, limits: {} };
+  writeFileSync(configPath, JSON.stringify(config));
+  assert.equal(DEFAULT_CONCURRENCY, 'auto');
+  assert.equal(getConcurrency(), 'auto');
+  assert.equal(getConcurrency(config), 'auto');
+  for (const [id, max_active_workers, max_depth] of [['solo', 1, 0], ['auto', 3, 1], ['parallel', 6, 1]]) {
+    const { next } = editConcurrency({ data: config }, id);
+    assert.deepEqual(next, { ...config, routing_policy: { ...config.routing_policy, concurrency: id } });
+    assert.equal(getConcurrency(next), id);
+    const policy = getConcurrencyPolicy(next);
+    assert.equal(policy.id, id);
+    assert.equal(policy.max_active_workers, max_active_workers);
+    assert.equal(policy.max_depth, max_depth);
+  }
+  for (const invalid of ['parallel ', 'SOLO', 'constructor', null, ['auto']]) {
+    assert.equal(getConcurrency({ routing_policy: { concurrency: invalid } }), 'auto');
+    assert.equal(editConcurrency({ data: config }, invalid).status, 400);
+    assert.equal(setConcurrency(invalid, { configPath }).status, 400);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), config);
+  assert.equal(setConcurrency('solo', { configPath }).ok, true);
+  assert.equal(setEffortSettings({ mcpEffort: 'high' }, { configPath }).ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), {
+    ...config,
+    routing_policy: { ...config.routing_policy, concurrency: 'solo', mcp_effort: 'high', auto_effort: false },
+  });
+});
+
+function concurrencyFixture(t, concurrency) {
+  const dir = makeTmp(t);
+  const sessionsDir = join(dir, 'sessions');
+  const configPath = join(dir, 'config.json');
+  const swarmId = 'concurrency-test';
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'gemini', concurrency } }));
+  const opts = { sessionsDir, configPath, dispatchRunImpl: async ({ run_id }) => ({ run_id }) };
+  return {
+    dir,
+    swarmId,
+    opts,
+    add: (name, args = {}, actor = 'coordinator') =>
+      handleSwarmAction({ action: 'add', swarm_id: swarmId, cwd: dir, name, brief: 'Task', ...args }, { ...opts, actor }),
+    setState: (name, state) => updateWorker(swarmId, name, { state }, opts),
+  };
+}
+
+test('solo concurrency counts active regular workers and forbids helpers', async (t) => {
+  const { add, setState } = concurrencyFixture(t, 'solo');
+  await add('scout');
+  await assert.rejects(add('worker'), /\[GemPT concurrency=solo\].*1 active, 1 requested, max 1.*Reuse or wait/);
+  await assert.rejects(add('helper', {}, 'scout'), /\[GemPT concurrency=solo\] Helper depth limit \(0\) exceeded for @scout/);
+  await setState('scout', 'waiting_reply');
+  await assert.rejects(add('worker'), /1 active, 1 requested, max 1/);
+  assert.equal((await add('monitor')).workers[0].role, 'monitor');
+  assert.equal((await add('narrator')).workers[0].role, 'narrator');
+  await setState('scout', 'waiting');
+  assert.equal((await add('worker')).workers[0].name, 'worker');
+  await setState('worker', 'stopped');
+  assert.equal((await add('verifier')).workers[0].name, 'verifier');
+});
+
+test('auto concurrency allows three active workers and one helper level', async (t) => {
+  const { add, swarmId, opts } = concurrencyFixture(t, 'auto');
+  await add('parent');
+  assert.equal((await add('helper', {}, 'parent')).workers[0].added_by, 'parent');
+  await assert.rejects(add('grandchild', {}, 'helper'), /\[GemPT concurrency=auto\] Helper depth limit \(1\) exceeded for @helper/);
+  await upsertWorker(swarmId, { name: 'cycle-a', state: 'waiting', added_by: 'cycle-b' }, opts);
+  await upsertWorker(swarmId, { name: 'cycle-b', state: 'waiting', added_by: 'cycle-a' }, opts);
+  await assert.rejects(add('cyclic-helper', {}, 'cycle-a'), /Helper depth limit \(1\) exceeded/);
+  await add('third');
+  await assert.rejects(add('fourth'), /\[GemPT concurrency=auto\].*3 active, 1 requested, max 3/);
+});
+
+test('parallel concurrency allows six active workers', async (t) => {
+  const { add } = concurrencyFixture(t, 'parallel');
+  assert.equal((await add('worker', { n: 6 })).workers.length, 6);
+  await assert.rejects(add('extra'), /\[GemPT concurrency=parallel\].*6 active, 1 requested, max 6/);
+});
+
+test('concurrent adds reserve active slots and briefs atomically', async (t) => {
+  const { add, swarmId, opts } = concurrencyFixture(t, 'auto');
+  const attempts = await Promise.allSettled([add('left', { n: 2 }), add('right', { n: 2 })]);
+  const succeeded = attempts.filter(({ status }) => status === 'fulfilled');
+  const failed = attempts.filter(({ status }) => status === 'rejected');
+  assert.equal(succeeded.length, 1);
+  assert.equal(failed.length, 1);
+  assert.match(failed[0].reason.message, /\[GemPT concurrency=auto\].*2 active, 2 requested, max 3/);
+  const names = succeeded[0].value.workers.map(({ name }) => name);
+  assert.deepEqual((await listRoster(swarmId, opts)).map(({ name }) => name), names);
+  assert.deepEqual((await readBoardMessages(swarmId, opts)).map(({ meta }) => meta.worker), names);
+});
+
+test('parallel bypass applies to the host conversation until inactive or expired', async (t) => {
+  const { add, dir, setState } = concurrencyFixture(t, 'solo');
+  const conversation = { host_conversation_id: 'workspace/host:turns' };
+  const stateDir = join(dir, 'hook-state');
+  mkdirSync(stateDir);
+  const file = join(stateDir, 'workspace_host_turns.json');
+  const setBypass = (active, at = Date.now() / 1000) =>
+    writeFileSync(file, JSON.stringify({ parallel_bypass: { active, at } }));
+
+  setBypass(true);
+  await assert.rejects(add('other-conversation', { host_conversation_id: 'other-host', n: 2 }), /0 active, 2 requested, max 1/);
+  assert.equal((await add('worker', { ...conversation, n: 2 })).workers.length, 2);
+  assert.equal((await add('helper', conversation, 'worker-1')).workers[0].added_by, 'worker-1');
+  await assert.rejects(add('grandchild', conversation, 'helper'), /Helper depth limit \(1\) exceeded/);
+  await assert.rejects(add('hard-cap', { ...conversation, n: 32 }), /32 live workers/);
+  await setState('worker-2', 'waiting');
+  await setState('helper', 'waiting');
+  setBypass(false);
+  await assert.rejects(add('inactive', conversation), /1 active, 1 requested, max 1/);
+  setBypass(true, Date.now() / 1000 - 901);
+  await assert.rejects(add('expired', conversation), /1 active, 1 requested, max 1/);
+  setBypass(true, String(Date.now() / 1000));
+  await assert.rejects(add('invalid-timestamp', conversation), /1 active, 1 requested, max 1/);
+});
 
 test('sqlite wrapper supports CRUD, WAL pragmas, and nested transactions', async (t) => {
   const dir = makeTmp(t);
@@ -1170,6 +1289,7 @@ test('Sidecar Swarm routes enforce workspace/conversation scope and route human 
   const steered = [];
   const interrupted = [];
   const sidecarOpts = {
+    sidecarJson: true,
     sessionsDir,
     conversationId: 'conv-a',
     workspaceRoots: [wsA],
@@ -1194,13 +1314,20 @@ test('Sidecar Swarm routes enforce workspace/conversation scope and route human 
     (err) => err.status === 403,
   );
 
-  // Authenticated Sidecar POST /api/swarm/post steers active worker immediately.
-  const postReply = await dispatchPageApi({
+  const write = (op, body, sidecarWriteAuthorized = true) => dispatchPageApi({
     method: 'POST',
-    url: new URL('http://localhost/api/swarm/post'),
-    rawPath: '/api/swarm/post',
-    readBody: () => ({ swarm_id: 'sw-a', text: '@worker-a add unit tests too' }),
+    url: new URL('http://localhost/api/swarm/' + op),
+    opaqueOrigin: true, sidecarWriteAuthorized,
+    readBody: () => body,
   }, sidecarOpts);
+  const post = { swarm_id: 'sw-a', text: '@worker-a add unit tests too' };
+  assert.deepEqual(await write('post', post, false), {
+    status: 403, body: { error: 'invalid origin' }, type: 'application/json; charset=utf-8',
+  });
+  await assert.rejects(write('post', { ...post, swarm_id: 'sw-b' }), (err) => err.status === 403);
+
+  // Authenticated Sidecar POST /api/swarm/post steers active worker immediately.
+  const postReply = await write('post', post);
   assert.equal(postReply.status, 200);
   assert.equal(postReply.body.message.from_agent, 'human');
   assert.equal(postReply.body.deliveries[0].mode, 'steer');
@@ -1208,16 +1335,15 @@ test('Sidecar Swarm routes enforce workspace/conversation scope and route human 
   assert.match(steered[0].msg, /add unit tests too/);
 
   // Sidecar POST /api/swarm/action interrupt interrupts active run and updates worker to stopped.
-  const intReply = await dispatchPageApi({
-    method: 'POST',
-    url: new URL('http://localhost/api/swarm/action'),
-    rawPath: '/api/swarm/action',
-    readBody: () => ({ swarm_id: 'sw-a', action: 'interrupt', name: 'worker-a' }),
-  }, sidecarOpts);
+  const intReply = await write('action', { swarm_id: 'sw-a', action: 'interrupt', name: 'worker-a' });
   assert.equal(intReply.status, 200);
   assert.equal(intReply.body.interrupted, true);
   assert.equal(intReply.body.worker.state, 'stopped');
   assert.deepEqual(interrupted, ['e'.repeat(32)]);
+
+  const channel = { swarm_id: 'sw-a', action: 'channel', channel: 'verification' };
+  assert.equal((await write('action', { ...channel, op: 'create' })).status, 200);
+  assert.equal((await write('action', { ...channel, op: 'archive' })).status, 200);
 });
 
 test('Swarm UI helpers group threads, tokenize mentions safely, and built bundle includes Swarm Workbench', () => {
@@ -1589,6 +1715,7 @@ test('worker tool ownership, channel briefs, forks, sharding and group managemen
   const note = await tool('board_post', { text: 'Parser accepts UTF-8. @#unk' });
   assert.equal(note.message.channel, 'parser');
   assert.match(note.warnings[0], /unknown channel/);
+  await updateWorker(id, 'outsider', { state: 'waiting' }, opts);
   const copies = await tool('board_swarm', { action: 'add', added_by: 'outsider', actor: 'coordinator', swarm_id: 'other',
     name: 'test', n: 2, brief: 'Verify', fork: 'owner', channels: ['parser'] });
   assert.deepEqual(copies.workers.map((w) => w.added_by), ['owner', 'owner']);
@@ -1605,7 +1732,8 @@ test('worker tool ownership, channel briefs, forks, sharding and group managemen
   await updateWorker(id, 'test-1', { state: 'waiting' }, opts);
   const switched = await tool('board_swarm', { action: 'model', name: 'test-1', model: 'demo' });
   assert.equal(switched.worker.model, 'demo');
-  await tool('board_swarm', { action: 'add', name: 'child', brief: 'Check' }, 'test-1');
+  // A grandchild from an older roster still stays live when its parent is killed.
+  await upsertWorker(id, { name: 'child', state: 'working', added_by: 'test-1' }, opts);
   assert.equal((await tool('board_swarm', { action: 'kill', name: 'test' })).workers.length, 2);
   assert.equal((await getWorker(id, 'child', opts)).state, 'working');
   const special = await action({ action: 'add', name: 'narrator-2', brief: 'Observe' });
@@ -1621,10 +1749,12 @@ test('worker tool ownership, channel briefs, forks, sharding and group managemen
 });
 
 test('concurrent adds respect the 32-worker cap and failed group reservations roll back', async (t) => {
-  const sessionsDir = makeTmp(t), id = 'cap', opts = { sessionsDir, dispatchRunImpl: async () => ({ run_id: 'stub', session_id: 'stub' }) };
+  const sessionsDir = makeTmp(t), id = 'cap', configPath = join(sessionsDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { concurrency: 'parallel' } }));
+  const opts = { sessionsDir, configPath, dispatchRunImpl: async () => ({ run_id: 'stub', session_id: 'stub' }) };
   const db = await openSwarmDb(sessionsDir);
   try {
-    for (let i = 0; i < 30; i++) await upsertWorker(id, { name: 'w' + i }, { db });
+    for (let i = 0; i < 30; i++) await upsertWorker(id, { name: 'w' + i, state: 'waiting' }, { db });
   } finally { db.close(); }
   const add = (name) => handleSwarmAction({ action: 'add', name, n: 2, brief: 'task', swarm_id: id, cwd: sessionsDir }, opts);
   const outcomes = await Promise.allSettled([add('a'), add('b')]);
@@ -2155,11 +2285,12 @@ test('frame and narrator APIs enforce registration, root, magic and byte limits 
     assert.equal(readNarratorView(sessionsDir, 'visual').json.headline, 'Progress');
     assert.ok(readNarratorView(sessionsDir, 'visual').jsonError);
   }
-  const feedback = (target_id, route = 'feedback') => runSwarmOperation(route, { swarm_id: 'visual', target_id,
-    text: 'Looks good @all', ...(route === 'action' ? { action: 'feedback' } : {}) }, {
-    ...opts, dispatchRunImpl: async ({ run_id }) => ({ run_id, session_id: 'narrator-session' }),
-  });
+  const feedback = async (target_id, route = 'feedback') => (await dispatchPageApi({
+    method: 'POST', url: new URL('/api/swarm/' + route, 'http://local'), opaqueOrigin: true, sidecarWriteAuthorized: true,
+    readBody: () => ({ swarm_id: 'visual', target_id, text: 'Looks good @all', ...(route === 'action' ? { action: 'feedback' } : {}) }),
+  }, { ...opts, sidecarJson: true, dispatchRunImpl: async ({ run_id }) => ({ run_id, session_id: 'narrator-session' }) })).body;
   await assert.rejects(feedback('unlisted'), /Unknown narrator feedback target/);
+  assert.deepEqual((await feedback('card')).message.mentions, ['narrator']);
   const relay = await feedback('card', 'action');
   assert.deepEqual(relay.message.mentions, ['narrator']);
   await publish('narrator', { view: { ...view, reel: { frames: [] }, feedback_ack: { through_seq: relay.message.seq, text: 'Read' } } });

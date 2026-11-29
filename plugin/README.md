@@ -2,7 +2,13 @@
 
 GemPT lets Gemini in Antigravity consult GPT models (`gpt_ask`), delegate repository inspection and coding tasks to Codex (`gpt_run`), and monitor or steer live runs in the **GemPT** side pane (`gpt_ctl`), routed through your local [Magpie](https://github.com/yetone/magpie) gateway.
 
-Use **Plugins → GemPT** in Magpie to pair Hydrogen, Neon, and Carbon with any model listed by your Magpie gateway and set work split, reasoning effort, and execution permissions. Single tasks and workers share the conversation’s Swarm workbench. Manual AGY `/swarm` workers can run `gempt run` under the same work split.
+Use **Plugins → GemPT** in Magpie to pair Hydrogen, Neon, and Carbon with any model listed by your Magpie gateway and set work split, concurrency, reasoning effort, and execution permissions. Single tasks and workers share the conversation’s Swarm workbench. Manual AGY `/swarm` workers can run `gempt run` under the same work split.
+
+At **60%**, Gemini can make up to three workspace content reads or searches and run one non-metadata command per turn. At **80%**, both allowances are zero. Media, skills, Antigravity brain files, GemPT operations, and metadata probes are exempt. Users can bypass the gates for a turn with `自己改`, `自己查`, or `自己跑`.
+
+Work split controls when Gemini delegates and which tools it can use directly. The independent `routing_policy.concurrency` setting controls active GPT worker caps and helper depth (`max_depth`). `solo` allows 1 active worker and depth 0. `auto` (the default) allows 3 active workers and depth 1. Use 0–1 for localized work and 2–3 for parallelizable or high-risk work. `parallel` allows 6 active workers and depth 1. Proactively assign 2–4 workers for work that can proceed independently. An explicit request such as “use parallel workers” lifts the configured active worker cap for that turn and permits one level of helpers in `solo`.
+
+Use synchronous `gpt_ask(file_paths)` for review of 1–5 known files. Give a localized change to `gpt_run` or one Swarm worker. For multi-worker assignments, use direct `@peer [handoff]` posts through `gpt_board` to complete verification and rework. Run the returned `wait_command` via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)`.
 
 ## Prerequisites
 
@@ -18,7 +24,7 @@ Use **Plugins → GemPT** in Magpie to pair Hydrogen, Neon, and Carbon with any 
 
 ## What This Bundle Includes
 
-- **MCP Server (`gempt_gempt`)**: `gpt_run`, `gpt_ask`, and `gpt_ctl`. Open [GemPT](sidecar://gempt/gempt_live/) in Antigravity to switch between Live, Overview (including settings), Requests, and Sessions.
+- **MCP Server (`gempt_gempt`)**: `gpt_run`, `gpt_ask`, `gpt_ctl`, `gpt_swarm`, and `gpt_board`. Open [GemPT](sidecar://gempt/gempt_live/) in Antigravity to switch between Live, Overview (including settings), Requests, and Sessions.
 - **Slash Skills**: `/gempt` for orchestration and `/gempt-chore` for summaries and other utility consultations.
 - **Work-Split Hooks & Rules**: `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`) and `rules/AGENTS.md`.
   > **Note:** `rules/AGENTS.md` remains active for Antigravity conversations whenever this plugin is enabled. Disable the plugin in Customizations to turn it off.
