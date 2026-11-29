@@ -54,6 +54,12 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (!response.ok) throw new Error(`Codex proxy registration failed (HTTP ${response.status}).`);
   }
   record.cli = 'codex';
+  record.transport = 'app-server';
+  record.applied_effort = null;
+  record.applied_read_only = null;
+  record.fork_mode ??= null;
+  record.runtime_capabilities = { steer: true, interrupt: true, reconcile: true, fork: true };
+  record.native_session_id = null;
   record.execution_timeout_sec = timeoutSec || null;
   record.deadline = deadline;
   const state = readAppServerState(configPath, env);
@@ -123,9 +129,10 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     }
   };
   const identity = (id, turnId = progress.turn_id) => {
-    if (id === record.codex_thread_id && turnId === progress.turn_id) return;
-    record.codex_thread_id = progress.thread_id = id;
+    if (id === record.native_session_id && turnId === progress.turn_id) return;
+    record.native_session_id = record.codex_thread_id = progress.thread_id = id;
     record.turn_id = progress.turn_id = turnId;
+    if (turnId) record.applied_effort = effort ?? null;
     save(true);
     onIdentity(id, turnId, record.sandbox);
   };
@@ -310,6 +317,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     const text = [...messages.values()].map((value) => value.trim()).filter(Boolean).join('\n\n');
     if (!text) throw new Error('Codex finished without an assistant message.');
     return { forkMode: record.fork_mode, threadId: progress.thread_id, turnId: progress.turn_id, sandbox: record.sandbox,
+      nativeSessionId: record.native_session_id, transport: record.transport, appliedEffort: record.applied_effort,
+      appliedReadOnly: record.applied_read_only, runtimeCapabilities: record.runtime_capabilities,
       boardToolMode: record.board_tool_mode, boardToolErrors,
       text, elapsedSec: (Date.now() - start) / 1000, commands: [...commands.values()], usage };
   }
@@ -369,6 +378,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     const parentThreadId = nativeFork && record.fork_mode === 'native' ? nativeFork.id : null;
     await registerCache(thread.thread.id, parentThreadId, Boolean(threadId));
     record.sandbox = Object.keys(SANDBOX_TYPES)[actual];
+    record.applied_read_only = record.sandbox === 'read-only' ? 'os_sandbox' : null;
     record.model = model;
     record.board_tool_mode = !isSwarm ? 'none' : (usedFreshStart ? 'dynamic' : (spec ? 'mcp' : 'dynamic'));
     record.board_capable = record.board_tool_mode !== 'none';

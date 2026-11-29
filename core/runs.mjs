@@ -6,7 +6,6 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { connectAppServer, readAppServerState, readServerTurn, terminalTurn, TERMINAL_INTERRUPT_ERR, textInput, UNAVAILABLE } from '../magpie_plugin/lib/app-server-client.mjs';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { getExecutionConfig, getMcpEffort } from './config.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
@@ -17,11 +16,15 @@ import { atomicJson, resolvePath, validateSessionId, withLock, withLockSync, wit
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { turnEvidence } from './run-journal.mjs';
+import { getRunner } from './runners/registry.mjs';
 import { resolveImplicitSwarmId, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id;
 const turnOf = (r) => r.turn_id || r.progress?.turn_id;
-const codexRun = (r) => (r.cli || 'codex') === 'codex';
+const cliOf = (r) => String(r.cli || 'codex').trim().toLowerCase() || 'codex';
+const serverOf = (r) => r.server_url || r.runner_meta?.server_url;
+const nativeSessionOf = (r) => r.native_session_id || r.runner_session_id || (cliOf(r) === 'codex' ? threadOf(r) : null);
+const terminalTurn = (turn) => ['completed', 'failed', 'interrupted'].includes(turn?.status);
 
 export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
 export { EXEC_TIMEOUT_MIN_SEC, EXEC_TIMEOUT_MAX_SEC, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
@@ -33,6 +36,18 @@ const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
 const now = () => Date.now() / 1000;
 const readRetry = new Int32Array(new SharedArrayBuffer(4));
 const runError = (message, status, cause) => Object.assign(new Error(message, { cause }), { status });
+
+export function runnerCanReconcile(record) {
+  const runner = getRunner(cliOf(record));
+  if (!runner?.capabilities.reconcile || record.runtime_capabilities?.reconcile === false) return false;
+  return runner.canReconcile?.(record)
+    ?? Boolean(record.runner_session_id && (runner.id !== 'opencode' || serverOf(record)));
+}
+
+function journalEvidence(record, directory) {
+  const turnId = turnOf(record);
+  return turnId ? turnEvidence(join(directory, 'events.jsonl'), threadOf(record), turnId) : {};
+}
 
 export function isRecentUnconfirmedRun(record, nowMs = Date.now(), modifiedAtMs = null) {
   if (!record?.remote_turn_unconfirmed || ACTIVE_STATES.has(record.state)) return false;
@@ -121,11 +136,10 @@ export function saveRun(file, record) {
 export function saveCompletedRun(file, record, sessionsDir) {
   delete record.pending_tool_calls;
   const result = record.result;
-  const cli = result?.cli || record.cli || (record.codex_thread_id ? 'codex' : undefined);
+  const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
   upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
     worker_name: record.swarm_agent, cli, model: result?.model || record.model,
-    native_session_id: cli === 'codex' ? result?.codex_thread_id || record.codex_thread_id
-      : result?.runner_session_id || record.runner_session_id,
+    native_session_id: nativeSessionOf({ ...record, ...result }),
     fork_mode: result?.fork_mode || record.fork_mode, source_cwd: record.source_cwd || record.cwd,
     worktree_path: record.worktree_path }, { sessionsDir });
   saveRun(file, record);
@@ -165,12 +179,13 @@ function applyTerminal(record, turn, evidence = {}) {
   record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
   if (record.state === 'finished') {
     const text = turn.items?.filter((item) => item.type === 'agentMessage').map((item) => item.text).filter(Boolean).join('\n\n')
-      || evidence.text || record.result?.text || record.progress.last_message || '';
+      || turn.text || evidence.text || record.result?.text || record.progress.last_message || '';
     record.result = { cli: record.cli || 'codex', model: record.model, ...record.result, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
       text, usage: evidence.usage ?? turn.usage ?? record.result?.usage ?? record.progress.token_usage ?? {} };
     delete record.error;
   } else {
-    record.error = turn.error?.message || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
+    record.error = (typeof turn.error === 'string' ? turn.error : turn.error?.message)
+      || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
   }
   delete record.remote_turn_unconfirmed;
   delete record.unconfirmed_at;
@@ -200,13 +215,11 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
     record = withLockSync(join(dirname(path), 'reconcile.lock'), () => {
       const fresh = loadState(path, runId, allowLegacyId);
       const before = fresh.state;
-      const staleCli = !codexRun(fresh) && fresh.remote_turn_unconfirmed;
+      const wasUnconfirmed = fresh.remote_turn_unconfirmed;
       reconcileRunState(fresh, () => statSync(path).mtimeMs, true);
-      if (fresh.state !== before || staleCli) {
-        if (turnOf(fresh)) {
-          const evidence = turnEvidence(join(dirname(path), 'events.jsonl'), threadOf(fresh), turnOf(fresh));
-          if (terminalTurn(evidence.terminal)) applyTerminal(fresh, evidence.terminal, evidence);
-        }
+      if (fresh.state !== before || fresh.remote_turn_unconfirmed !== wasUnconfirmed) {
+        const evidence = journalEvidence(fresh, dirname(path));
+        if (terminalTurn(evidence.terminal)) applyTerminal(fresh, evidence.terminal, evidence);
         if (fresh.state !== 'outcome_unknown') fresh.finished_at ||= new Date().toISOString();
         fresh.waiting_since = null;
         saveCompletedRun(path, fresh, sessionsDir);
@@ -221,9 +234,9 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
 }
 
 export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
-  if (!codexRun(record) && record.remote_turn_unconfirmed) {
+  if (record.remote_turn_unconfirmed && !runnerCanReconcile(record)) {
     record.state = 'failed';
-    record.error = record.cli + ' worker exited without saving its result.';
+    record.error = (record.cli || 'Codex') + ' worker exited without saving its result.';
     record.pending_tool_call = null;
     delete record.pending_tool_calls;
     delete record.remote_turn_unconfirmed;
@@ -244,7 +257,6 @@ export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
   if (managed && !deadPid && expired && deferToWorker && now() <= record.deadline + 10) return record;
   if (!expired && !deadPid) return record;
   const phase = record.progress?.phase;
-  const threadId = threadOf(record);
   const turnId = turnOf(record);
   record.pending_tool_call = null;
   delete record.pending_tool_calls;
@@ -252,28 +264,30 @@ export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
     return applyTerminal(record, { id: turnId, status: phase, error: { message: record.error } });
   }
   if (deadPid && record.state === 'running') record.worker_pid_exited = true;
-  if (!codexRun(record)) {
-    record.state = 'failed';
-    record.error = record.cli + (deadPid ? ' worker exited without saving its result.' : ' worker timed out.');
-  } else if (deadPid && !threadId && !turnId && !phase) {
-    record.state = 'failed';
-    record.error = 'Worker process exited before starting a turn.';
-  } else if (phase === 'connecting' && !threadId && !turnId) {
-    record.state = 'failed';
-    record.error = deadPid ? 'Worker process exited before connecting to Codex app-server (phase: connecting).'
-      : 'Worker timed out connecting to Codex app-server.';
-  } else {
+  const cli = cliOf(record);
+  const label = cli === 'codex' ? 'Codex' : cli;
+  if (runnerCanReconcile(record)) {
     record.state = 'outcome_unknown';
-    if (turnId) {
+    // A bound Codex thread alone cannot distinguish this turn from one on resume.
+    if (turnId || cli !== 'codex') {
       record.remote_turn_unconfirmed = true;
       // A read cannot extend the hold. Cap a copied file's mtime at the expired deadline.
       const deadlineMs = expired ? record.deadline * 1000 : Infinity;
       const fileTime = Math.min(modifiedAt?.() ?? Infinity, deadlineMs);
       record.unconfirmed_at ??= record.progress?.updated_at ?? (Number.isFinite(fileTime)
         ? new Date(fileTime).toISOString() : record.started_at ?? record.created_at);
-      record.error ||= 'Remote Codex turn may still be running (worker stopped reporting).';
+      record.error ||= `Remote ${label} turn may still be running (worker stopped reporting).`;
     }
     return record;
+  }
+  record.state = 'failed';
+  if (cli === 'codex' && phase === 'connecting' && !threadOf(record) && !turnId) {
+    record.error = deadPid ? 'Worker process exited before connecting to Codex app-server (phase: connecting).'
+      : 'Worker timed out connecting to Codex app-server.';
+  } else if (cli === 'codex' && deadPid && !threadOf(record) && !turnId && !phase) {
+    record.error = 'Worker process exited before starting a turn.';
+  } else {
+    record.error = label + (deadPid ? ' worker exited without saving its result.' : ' worker timed out.');
   }
   delete record.remote_turn_unconfirmed;
   delete record.unconfirmed_at;
@@ -302,12 +316,19 @@ async function notifyRecovered(record, options) {
 async function settleTurn(record, turn, options, evidence) {
   const directory = runDirectory(record.run_id, options.sessionsDir);
   const path = join(directory, 'state.json');
+  const expectedTurnId = turnOf(record);
   const updated = withLockSync(join(directory, 'reconcile.lock'), () => {
     const fresh = loadState(path, record.run_id, true);
     if ((!fresh.remote_turn_unconfirmed && !ACTIVE_STATES.has(fresh.state)) ||
-        turnOf(fresh) !== turn.id || threadOf(fresh) !== threadOf(record)) return null;
-    evidence ??= turn.id ? turnEvidence(join(directory, 'events.jsonl'), threadOf(record), turn.id) : {};
-    applyTerminal(fresh, terminalTurn(evidence.terminal) ? { ...turn, ...evidence.terminal } : turn, evidence);
+        (expectedTurnId && turn.turnId && expectedTurnId !== turn.turnId) ||
+        turnOf(fresh) !== expectedTurnId || cliOf(fresh) !== cliOf(record) ||
+        threadOf(fresh) !== threadOf(record) || nativeSessionOf(fresh) !== nativeSessionOf(record) ||
+        fresh.runner_session_id !== record.runner_session_id || serverOf(fresh) !== serverOf(record) ||
+        fresh.runner_meta?.session_id !== record.runner_meta?.session_id ||
+        (!options.interruptConfirmed && !runnerCanReconcile(fresh))) return null;
+    evidence ??= journalEvidence(fresh, directory);
+    const outcome = { ...turn, id: turn.turnId ?? expectedTurnId };
+    applyTerminal(fresh, terminalTurn(evidence.terminal) ? { ...outcome, ...evidence.terminal } : outcome, evidence);
     if (options.interruptConfirmed) fresh.interrupt_confirmed_at = new Date().toISOString();
     saveCompletedRun(path, fresh, options.sessionsDir);
     return fresh;
@@ -320,24 +341,19 @@ const pendingProbes = new Map();
 const retryAfter = new Map();
 
 export async function refreshRun(record, options = {}) {
-  const threadId = threadOf(record), turnId = turnOf(record);
-  if (!record.remote_turn_unconfirmed || !codexRun(record) || !threadId || !turnId) return record;
+  if (!record.remote_turn_unconfirmed || !runnerCanReconcile(record)) return record;
+  const runner = getRunner(cliOf(record));
   const directory = runDirectory(record.run_id, options.sessionsDir);
   if (pendingProbes.has(directory)) return pendingProbes.get(directory);
   if (Date.now() < (retryAfter.get(directory) || 0)) return record;
   const probe = async () => {
-    const evidence = turnEvidence(join(directory, 'events.jsonl'), threadId, turnId);
-    let turn = evidence.terminal;
-    if (!terminalTurn(turn)) {
-      let client;
-      try {
-        const state = readAppServerState(record.config_path || options.configPath, options.env);
-        client = await connectAppServer(state);
-        turn = await readServerTurn(client, threadId, turnId);
-      } catch { /* Older or unavailable servers cannot confirm this turn. */ }
-      finally { client?.close(); }
-    }
-    if (terminalTurn(turn)) return settleTurn(record, turn, options, evidence);
+    const evidence = journalEvidence(record, directory);
+    if (terminalTurn(evidence.terminal)) return settleTurn(record, evidence.terminal, options, evidence);
+    let turn;
+    try {
+      turn = await runner.probeTurn?.(record, { ...options, runDir: directory });
+    } catch { /* An unavailable runner cannot confirm this turn. */ }
+    if (terminalTurn(turn)) return settleTurn(record, turn, options);
     if (retryAfter.size >= 512) retryAfter.delete(retryAfter.keys().next().value);
     retryAfter.set(directory, Date.now() + 2000);
     return readRun(record.run_id, options.sessionsDir, { allowLegacyId: true });
@@ -424,105 +440,57 @@ export async function waitForRun(runId, opts) {
   return (await waitForRuns([runId], opts)).runs[runId];
 }
 
-async function controlRun(runId, method, message, {
-  configPath, sessionsDir, env = process.env, getState, connect = connectAppServer, confirmMs = 500,
-} = {}) {
-  const record = readRun(runId, sessionsDir);
-  const threadId = threadOf(record);
-  const turnId = turnOf(record);
-  const isInterrupt = method === 'turn/interrupt';
-  const isActive = ['running', 'waiting_gemini'].includes(record.state);
-  const isUnconfirmed = Boolean(record.remote_turn_unconfirmed);
-  const cli = String(record.cli || 'codex').trim().toLowerCase() || 'codex';
-  if (cli !== 'codex') {
-    const { getRunner } = await import('./runners/registry.mjs');
-    const runner = getRunner(cli);
-    const runDir = runDirectory(runId, sessionsDir);
-    if (isInterrupt) {
-      if (!isActive && !isUnconfirmed) throw runError(`Run ${runId} has no active ${cli} turn.`, 409);
-      if (runner?.interrupt) {
-        return runner.interrupt(record, { runDir, configPath, sessionsDir, env });
-      }
-      throw runError(`Runner '${cli}' does not support interrupt.`, 409);
-    }
-    if (!isActive) throw runError(`Run ${runId} has no active ${cli} turn.`, 409);
-    if (runner?.steer) {
-      return runner.steer(record, message, { runDir, configPath, sessionsDir, env });
-    }
-    throw runError(`CLI '${cli}' does not support mid-turn steer; message will be delivered on the next turn.`, 409);
+function controlReason(record, runner, action) {
+  const canReachTurn = ['running', 'waiting_gemini'].includes(record.state)
+    || (action === 'interrupt' && record.remote_turn_unconfirmed);
+  if (!canReachTurn) return 'inactive';
+  if (!runner?.[action] || runner.capabilities[action] === false || record.runtime_capabilities?.[action] === false) {
+    return 'unsupported';
   }
-  async function confirmInterrupt(turn, note) {
-    await settleTurn(record, turn, { sessionsDir, configPath, env, interruptConfirmed: true });
-    return { ok: true, run_id: runId, session_id: record.session_id, thread_id: threadId ?? null,
-      turn_id: turnId ?? null, cleared_unconfirmed: true, ...(note ? { note } : {}) };
+  if (runner.canControl?.(record, action) === false) return 'missing_identity';
+  if (action === 'steer' && runner.id === 'opencode' && (!serverOf(record) || !nativeSessionOf(record))) {
+    return 'missing_identity';
   }
-  if (isInterrupt && isUnconfirmed && (!threadId || !turnId)) {
-    return confirmInterrupt({ id: turnId, status: 'failed', error: { message: 'Worker stopped without a remote turn identity.' } });
+  return null;
+}
+
+export function runnerCanControl(record, action) {
+  return controlReason(record, getRunner(cliOf(record)), action) === null;
+}
+
+async function controlRun(runId, action, message, options = {}) {
+  const record = readRun(runId, options.sessionsDir);
+  const cli = cliOf(record);
+  const runner = getRunner(cli);
+  const reason = controlReason(record, runner, action);
+  const isInterrupt = action === 'interrupt';
+  if (reason === 'unsupported') {
+    throw runError(isInterrupt ? `Runner '${cli}' does not support interrupt.`
+      : `CLI '${cli}' does not support mid-turn steer; message will be delivered on the next turn.`, 409);
   }
-  if ((!isActive && !(isInterrupt && isUnconfirmed)) || !threadId || !turnId) {
-    throw runError(`Run ${runId} has no active Codex turn.`, 409);
+  if (reason === 'missing_identity' && runner.id === 'opencode') {
+    throw runError(`OpenCode run ${runId} has no live HTTP session to steer.`, 409);
   }
-  let client;
-  let observedTerminal;
-  let resolveTerminal;
-  const onEvent = isInterrupt ? ({ method: evMethod, params: event }) => {
-    if (evMethod === 'turn/completed' && event?.threadId === threadId && event.turn?.id === turnId) {
-      observedTerminal = event.turn;
-      resolveTerminal?.(observedTerminal);
-    }
-  } : undefined;
-  try {
-    const state = getState ? getState() : readAppServerState(configPath || record.config_path, env);
-    if (state?.status !== 'running') throw new Error(UNAVAILABLE);
-    client = await connect(state, onEvent);
-  } catch (error) {
-    throw runError(error.message, 503, error);
-  }
-  let note;
-  try {
-    const params = method === 'turn/steer'
-      ? { threadId, expectedTurnId: turnId, input: textInput(message) } : { threadId, turnId };
-    try {
-      await client.request(method, params);
-    } catch (error) {
-      if (isInterrupt && !client.disconnected && TERMINAL_INTERRUPT_ERR.test(String(error?.message || ''))) {
-        note = String(error.message);
-      } else if (!observedTerminal) {
-        throw error;
-      }
-    }
-    if (isInterrupt && isUnconfirmed && !observedTerminal && !note && confirmMs > 0 && !client.disconnected) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => { resolveTerminal = undefined; resolve(); }, confirmMs);
-        resolveTerminal = () => { clearTimeout(timer); resolveTerminal = undefined; resolve(); };
-        client.onFailure?.(() => { clearTimeout(timer); resolveTerminal = undefined; resolve(); });
-      });
-    }
-    if (isInterrupt && (note || isUnconfirmed) && !terminalTurn(observedTerminal)) {
-      try {
-        const snapshot = await readServerTurn(client, threadId, turnId);
-        observedTerminal ??= snapshot;
-      } catch { /* Use explicit interrupt evidence. */ }
-    }
-  } finally {
-    client.close();
-  }
-  if (isInterrupt && terminalTurn(observedTerminal) && (isUnconfirmed || note || !pidAlive(record.pid))) {
-    return confirmInterrupt(observedTerminal, note);
-  }
-  if (isInterrupt && note && !observedTerminal) {
-    return confirmInterrupt({ id: turnId, status: 'failed', error: { message: note } }, note);
-  }
-  return { ok: true, run_id: runId, session_id: record.session_id, thread_id: threadId, turn_id: turnId };
+  if (reason) throw runError(`Run ${runId} has no active ${cli === 'codex' ? 'Codex' : cli} turn.`, 409);
+
+  const controlOptions = {
+    ...options,
+    env: options.env ?? process.env,
+    runDir: runDirectory(runId, options.sessionsDir),
+    settleTurn(turn, receipt = {}) {
+      return settleTurn(record, turn, { ...options, ...receipt });
+    },
+  };
+  return isInterrupt ? runner.interrupt(record, controlOptions) : runner.steer(record, message, controlOptions);
 }
 
 export async function steerRun(runId, message, opts) {
   if (typeof message !== 'string' || !message.trim()) throw new Error('Steering message must be non-empty.');
-  return controlRun(runId, 'turn/steer', message, opts);
+  return controlRun(runId, 'steer', message, opts);
 }
 
 export function interruptRun(runId, opts) {
-  return controlRun(runId, 'turn/interrupt', undefined, opts);
+  return controlRun(runId, 'interrupt', undefined, opts);
 }
 
 export function toolReplyPath(directory, callId) {
