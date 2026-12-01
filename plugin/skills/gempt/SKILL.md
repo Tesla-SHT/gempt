@@ -9,7 +9,7 @@ description: >-
 
 # gempt — Gemini × GPT 协作编排手册
 
-GemPT v0.11.0 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MCP 提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种可插拔执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）以及按 Hydrogen、Neon、Carbon 家族配对 Magpie 模型。
+GemPT v0.11.1 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MCP 提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种可插拔执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）以及按 Hydrogen、Neon、Carbon 家族配对 Magpie 模型。
 
 > 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 4 档工作分工（关闭 GemPT / 仅顾问 / 协同分工 / 全权托管）提供双向硬门控：不仅决定何时将工作交给 GPT，也会在关闭与仅顾问模式下硬拦截不允许的派单。并发模式 `routing_policy.concurrency` 仅在「协同分工 / 全权托管」下控制活动 GPT 工位数和助手深度。
 

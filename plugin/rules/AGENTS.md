@@ -1,4 +1,4 @@
-# GemPT v0.11.0
+# GemPT v0.11.1
 - 严格遵循运行时 Hook 注入的工作分工（4 档双向硬门控）：**关闭 GemPT**（`gemini`）硬禁所有新派单（`gpt_ask`/`gpt_run`/`gpt_swarm` 新增均被拦截，仅保留 `gpt_ctl`/`gpt_board` 收尾）；**仅顾问**（`assist`）由 Gemini 自行读写改，仅允许 `gpt_ask`，禁 `gpt_run`/`gpt_swarm`；**协同分工**（`balanced`）由 Gemini 调查、GPT 写源码；**全权托管**（`delegate`）将源码写、工作区读与非元数据命令全交 GPT（0 读 0 命令）。
 - 分工允许时使用 `gempt_gempt` MCP 的 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`（沿用 Gemini 家族配对，杂活传 `tier="chore"`）。审阅 1–5 个已知文件或数学推导用同步 `gpt_ask(file_paths)`；`routing_policy.concurrency` 仅在协同分工/全权托管生效（`solo` 1/0，`auto` 3/1，`parallel` 6/1）；长协作按需加 `role="monitor"` 或 `role="narrator"`，用 `gpt_board` 的 `@peer [handoff]` 唤醒复核，勿派工位中转 `cat`/`ls`。
 - 支持 11 种可插拔执行 CLI（`auto` 按模型亲和自动选，或显式传 `cli`：`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）；零 CLI 环境仍可用 `gpt_ask`。

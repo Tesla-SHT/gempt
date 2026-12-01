@@ -1,6 +1,14 @@
-# GemPT v0.11.0
+# GemPT v0.11.1
 
-[English Quick Start & Docs](./README.en.md) · [Antigravity Plugin README](./plugin/README.md) · [Third-Party Licenses](./THIRD_PARTY_LICENSES.txt)
+> **双脑合流：Antigravity × GPT / 多 CLI 编排与并行蜂群工作台**
+>
+> 前台由 Gemini 陪你聊架构、看画面做验收，后台把重工程实现交给 GPT / Codex 及 11 种可插拔执行 CLI（支持隔离 Git Worktree 并行、原生线程分叉缓存复用、4 档双向硬门控与 Hive 像素蜂巢融合侧栏）。把执行交给蜂群，把判断留给自己。
+
+[English Quick Start & Docs](./README.en.md) · [Antigravity Plugin README](./plugin/README.md) · [Releases](https://github.com/Tesla-SHT/gempt/releases) · [Third-Party Licenses](./THIRD_PARTY_LICENSES.txt)
+
+[![观看 GemPT 宣传片 (01:46 · 1080p30)](./docs/promo_cover.jpg)](https://github.com/Tesla-SHT/gempt/releases/download/v0.11.1/gempt_v0110_lumin_1080p30.mp4)
+
+> 点击上方封面直接播放 / 下载高清宣传片（[gempt_v0110_lumin_1080p30.mp4](https://github.com/Tesla-SHT/gempt/releases/download/v0.11.1/gempt_v0110_lumin_1080p30.mp4) · 1080p30）。
 
 GemPT 让 Gemini 通过你的 [Magpie](https://github.com/yetone/magpie) 咨询所选下属模型、委派仓库任务，并在 **GemPT** 侧栏实时查看和介入运行。Magpie 插件、Antigravity stdio MCP、hooks、安装器和 CLI 共用一套 Node.js ESM 核心；运行时零第三方依赖（仅用 Node.js 内置模块），GemPT 随包提供预构建资源与完整第三方开源许可（[THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt)）。
 
@@ -10,7 +18,7 @@ GemPT 让 Gemini 通过你的 [Magpie](https://github.com/yetone/magpie) 咨询�
 | --- | --- | --- |
 | **Node.js** | `>= 22.13.0` | 运行 MCP server、hooks、CLI 与安装器 |
 | **Magpie** | `>= 0.1.1340` | 本地网关（默认 `http://127.0.0.1:3425`），从 [yetone/magpie](https://github.com/yetone/magpie) / [usemagpie.ai](https://usemagpie.ai) 安装并登录 ChatGPT/Codex 订阅 |
-| **Magpie 侧 GemPT 插件** | `0.11.0` | 提供 `Plugins → GemPT` 面板，并托管共享 Codex `app-server`（Windows 跨 Magpie 热重载独立存活，支持面板一键重启）；**仅单独安装 Codex CLI 无法替代** |
+| **Magpie 侧 GemPT 插件** | `0.11.1` | 提供 `Plugins → GemPT` 面板，并托管共享 Codex `app-server`（Windows 跨 Magpie 热重载独立存活，支持面板一键重启）；**仅单独安装 Codex CLI 无法替代** |
 | **Codex CLI** | `@openai/codex`（已实测 `0.164.0`） | 仅 `gpt_run` 仓库执行需要；通过 `npm install -g @openai/codex` 安装（纯 `gpt_ask` 咨询可不装） |
 | **Git** | 任意现代版本 | 仅并发隔离 `workspace="share"` 需要 |
 
@@ -26,7 +34,7 @@ GemPT 让 Gemini 通过你的 [Magpie](https://github.com/yetone/magpie) 咨询�
 
 ```bash
 # 推荐：从 GitHub tag 安装
-magpie plugin add github:Tesla-SHT/gempt#v0.11.0
+magpie plugin add github:Tesla-SHT/gempt#v0.11.1
 ```
 
 > 注：`gempt` 尚未发布到 npm registry，请勿直接运行裸包名命令 `magpie plugin add gempt`（当前会返回 404）。
@@ -43,10 +51,10 @@ magpie plugin add github:Tesla-SHT/gempt#v0.11.0
 
 ```bash
 # 推荐：通过 GitHub tag 一键安装
-npx --yes github:Tesla-SHT/gempt#v0.11.0 install-agy
+npx --yes github:Tesla-SHT/gempt#v0.11.1 install-agy
 ```
 
-> 注：`gempt` 尚未发布到 npm registry，请使用上述 GitHub tag 渠道或从本地源码安装（裸 npm 命令 `npx --yes gempt@0.11.0 install-agy` 尚未生效）。
+> 注：`gempt` 尚未发布到 npm registry，请使用上述 GitHub tag 渠道或从本地源码安装（裸 npm 命令 `npx --yes gempt@0.11.1 install-agy` 尚未生效）。
 
 从本地源码安装时：
 - **Linux / macOS**：`bash install.sh`（支持 `--target <目录>`）
