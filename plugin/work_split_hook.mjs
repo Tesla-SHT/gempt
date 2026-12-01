@@ -7,7 +7,7 @@ const [
   { WORKLOAD },
   { bindToolCwd, readHostContext, updateHostContext },
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
-  { GEMPT_VERSION, readJsonSafe, resolveConfigPath, resolveSessionsDir },
+  { checkWorkSplitDispatch, GEMPT_VERSION, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
@@ -30,6 +30,25 @@ const exemptParts = [
 const override = /自己(?:改|查|做|跑|执行|测)|不用\s*gpt|别用\s*gpt|别派\s*gpt|不要\s*gpt|别转\s*gpt|gemini\s*(?:自己|直接)?(?:做|改|查|处理)|\b(?:no\s+gpt|skip\s+gempt|bypass\s+gempt|don'?t\s+use\s+gpt)\b/i;
 const parallelOverride = /并行|多工位|多路|并发|开几个\s*worker|多个\s*(?:worker|swarm|工位)|\b(?:parallel\s+workers?|multi[-\s]*workers?|fan[-\s]*out)\b/i;
 const readCommand = /^(?:(?:sudo|command|time)\s+)?(?:Get-Content|Select-String|Get-ChildItem|gc|sls|gci|cat|head|tail|rg|ripgrep|grep|findstr|find|ls|dir|tree|sed|awk|wc|git(?:\.exe)?\s+(?:diff|show|log|grep|status|branch|rev-parse|tag)|type)(?:\.exe)?(?=\s|$)/i;
+
+function gemptCliDispatch(command) {
+  const invocation = command.replace(/^&[ \t]+/, '').trim();
+  const unquoted = invocation.replace(/"[^"`$]*"|'[^']*'/g, '');
+  if (/["';&|<>\r\n`$()]/.test(unquoted)) return null;
+  const words = [...invocation.matchAll(/"[^"]*"|'[^']*'|[^\s"']+/g)]
+    .map(([word]) => word.replace(/^(['"])(.*)\1$/, '$2'));
+  if (!words.length) return null;
+  const executable = words[0].split(/[/\\]/).at(-1);
+  let subcommand = '';
+  if (/^gempt(?:\.(?:cmd|exe|bat))?$/i.test(executable)) {
+    subcommand = (words[1] || '').toLowerCase();
+  } else if (/^node(?:\.exe)?$/i.test(executable) && /(?:^|[/\\])bin[/\\]gempt\.mjs$/i.test(words[1] || '')) {
+    subcommand = (words[2] || '').toLowerCase();
+  }
+  if (subcommand === 'run') return 'gpt_run';
+  if (subcommand === 'ask') return 'gpt_ask';
+  return null;
+}
 
 function gemptCommand(command) {
   const invocation = command.replace(/^&[ \t]+/, '');
@@ -128,11 +147,17 @@ function exploreCommand(segments) {
 const reviewRoute = 'For review or analysis of 1–5 known files, use synchronous gpt_ask(file_paths) (fast, cached).';
 const waitHint = 'Run the returned gempt-wait command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600).';
 const milestones = [120, 200, 280];
+const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
+const assistBanner = 'Handle reads, edits, and commands directly in Gemini. Only synchronous gpt_ask(file_paths) is allowed for expert review, math, or hard questions; gpt_run and gpt_swarm are disabled.';
 const workSplitBanners = {
-  gemini_first: 'Handle routine edits/reads in Gemini. Delegate heavy debugging, long test loops, and expert review.',
-  balanced: 'Coordinate conversation and design in Gemini. Delegate source edits and engineering.',
-  gpt: 'Delegate source edits. Keep Gemini at <=3 workspace reads & <=1 non-meta command/turn.',
-  gpt_first: 'Delegate source edits and workspace exploration. Gemini gets 0 workspace reads & 0 non-meta commands/turn.',
+  balanced: 'Coordinate conversation, investigation, and commands in Gemini. Delegate source edits and engineering.',
+  delegate: 'Delegate source edits, workspace reads, and non-meta commands to GPT. Gemini gets 0 workspace reads & 0 non-meta commands/turn.',
+};
+const modeTags = {
+  gemini: 'OFF',
+  assist: 'Assist',
+  balanced: 'Balanced',
+  delegate: 'Delegate',
 };
 const concurrencyBanners = {
   solo: 'Keep at most 1 active GPT worker. Use gpt_run or a single gpt_swarm worker and skip helper fan-out unless the user explicitly requests parallel workers for this turn.',
@@ -300,13 +325,16 @@ async function handle(payload) {
   if (hookEventName !== 'PreToolUse' || workspacePaths?.length) {
     await updateHostContext(conversationId, workspacePaths, { geminiFamily: family, configPath });
   }
-  const policy = readJsonSafe(configPath)?.routing_policy;
-  const ordinary = Object.hasOwn(WORKLOAD.profiles, policy?.work_split) ? policy.work_split : 'balanced';
+  const cfg = readJsonSafe(configPath);
+  const policy = cfg?.routing_policy;
+  const ordinary = getWorkSplit(cfg);
+  const execEnabled = isWorkSplitExecEnabled(ordinary);
+  const modeTag = modeTags[ordinary] || 'Balanced';
   const configuredConcurrency = policy?.concurrency;
   const concurrency = typeof configuredConcurrency === 'string'
     && Object.hasOwn(WORKLOAD.concurrency_profiles ?? concurrencyBanners, configuredConcurrency) ? configuredConcurrency : 'auto';
   const concurrencyHint = concurrencyBanners[concurrency] ?? concurrencyBanners.auto;
-  const guidance = `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}`;
+  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}` : '';
   let isWorker = workerSignal(payload);
   let existing;
   if (text(conversationId)) {
@@ -316,7 +344,6 @@ async function handle(payload) {
     }
     isWorker ||= Boolean(existing?.is_worker);
   }
-  const pct = WORKLOAD.profiles[ordinary]?.gpt_share ?? WORKLOAD.profiles.balanced.gpt_share;
   const userInput = String(payload.lastUserInput || '');
   const bypass = override.test(userInput);
   const key = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
@@ -328,7 +355,7 @@ async function handle(payload) {
       }
     });
   }
-  if (bypass && key && conversationId && ordinary !== 'gemini') {
+  if (bypass && key && conversationId && execEnabled) {
     const entry = payload.initialNumSteps != null ? `${payload.initialNumSteps}:${key}`
       : existing?.last_entry_key?.endsWith(`:${key}`) ? existing.last_entry_key : `:${key}`;
     if (!existing?.bypass_turns?.[entry]) {
@@ -349,9 +376,15 @@ async function handle(payload) {
     const allow = { decision: 'allow' };
     const { name, args = {} } = toolCall || { name: payload.tool_name, args: payload.tool_input };
     const input = args || {};
-    const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt' ? input.ToolName : name;
+    const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt'
+      ? input.ToolName
+      : typeof name === 'string' && name.startsWith('mcp_gempt_gempt_')
+        ? name.slice('mcp_gempt_gempt_'.length)
+        : name;
     if (gemptTools.has(toolName)) {
       const toolInput = name === 'call_mcp_tool' ? parseToolArguments(input.Arguments) : input;
+      const policyCheck = checkWorkSplitDispatch(ordinary, toolName, toolInput);
+      if (!policyCheck.allowed) return { decision: 'deny', reason: policyCheck.reason };
       const parentId = text(toolInput?.host_conversation_id);
       if (toolName !== 'gpt_ctl' && parentId && parentId !== conversationId) {
         await updateHostContext(conversationId, workspacePaths, { parentId, geminiFamily: family, configPath });
@@ -369,13 +402,20 @@ async function handle(payload) {
       }
       return allow;
     }
+    if (name === 'run_command') {
+      const cliDispatch = gemptCliDispatch(text(input.CommandLine));
+      if (cliDispatch) {
+        const policyCheck = checkWorkSplitDispatch(ordinary, cliDispatch);
+        if (!policyCheck.allowed) return { decision: 'deny', reason: policyCheck.reason };
+      }
+    }
     if (name === 'call_mcp_tool') return allow;
-    if (['gemini', 'gemini_first'].includes(ordinary) || bypass) return allow;
+    if (!execEnabled || bypass) return allow;
     const target = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath'].map((key) => text(input[key])).find(Boolean) || '';
     const cwd = text(payload.cwd) || text(workspacePaths?.[0]) || (extname(target) ? dirname(target) : target) || '.';
     if (['edit_file', 'write_file'].includes(name)) {
       if (!sourceWrite(target, input) || !(await healthy(family))) return allow;
-      return { decision: 'deny', reason: `[GemPT ${pct}% Write Gate] Source edit (${target}) routed to GemPT execution. `
+      return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Source edit (${target}) routed to GemPT execution. `
         + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
     }
     if (ordinary === 'balanced') return allow;
@@ -407,7 +447,7 @@ async function handle(payload) {
       return allow;
     }
     if (!(await healthy(family))) return allow;
-    const limit = ordinary === 'gpt' ? (exploring ? 3 : 1) : 0;
+    const limit = 0;
     const counter = exploring ? 'explore_count' : 'cmd_count';
     const count = await updateState(conversationId, (state) => {
       if (key && state.turn_key && key !== state.turn_key) resetCounts(state, key);
@@ -421,10 +461,10 @@ async function handle(payload) {
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
     const hint = exploring ? 'Use access="inspect" for exploration. (Say "自己查" to bypass.)'
       : 'Say "自己跑" or "自己查" to bypass.';
-    return { decision: 'deny', reason: `[GemPT ${pct}% ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
+    return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
       + `For repo work, use gpt_swarm or gpt_run (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint} ${hint}` };
   }
-  const routingKey = `${ordinary}:${concurrency}`;
+  const routingKey = execEnabled ? `${ordinary}:${concurrency}` : ordinary;
   const rememberRouting = (state) => {
     if (state.routing_key === routingKey) return false;
     state.routing_key = routingKey;
@@ -432,9 +472,13 @@ async function handle(payload) {
     return true;
   };
   if (hookEventName === 'SessionStart') {
-    if (pct <= 0) return {};
     if (!await updateState(conversationId, rememberRouting)) return {};
-    return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (${pct}% GPT, concurrency=${concurrency}${family ? `, family=${family}` : ''}).\n`
+    if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
+    if (ordinary === 'assist') {
+      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads; gpt_ask only${family ? `, family=${family}` : ''}).\n`
+        + assistBanner)] };
+    }
+    return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''}).\n`
       + guidance)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
@@ -458,13 +502,16 @@ async function handle(payload) {
       state.last_entry_at = now();
       state.updated_at = state.last_entry_at;
     }
-    if (state.routing_key !== routingKey && !bypass) {
-      if (ordinary === 'gemini' && state.routing_key) {
+    if (state.routing_key !== routingKey) {
+      if (ordinary === 'gemini') {
         rememberRouting(state);
-        result.push(step('[GemPT 0%] Handle this work in Gemini.'));
-      } else if (Object.hasOwn(workSplitBanners, ordinary) && await healthy(family)) {
+        result.push(step(offBanner));
+      } else if (ordinary === 'assist' && !bypass) {
         rememberRouting(state);
-        result.push(step(`[GemPT ${pct}%] concurrency=${concurrency}. ${guidance}`));
+        result.push(step(`[GemPT Assist] ${assistBanner}`));
+      } else if (execEnabled && !bypass && await healthy(family)) {
+        rememberRouting(state);
+        result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
       }
     }
     return result;

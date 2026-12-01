@@ -11,7 +11,7 @@ import { resolveNodeExecutable } from '../../core/node-executable.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
   buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
-  getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, hasApiSnapshot, hasRuntimeConfig,
+  getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
   isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
@@ -181,12 +181,11 @@ function cachedProbe(path, url, config) {
 
 export function readRoutingSummary({ configPath } = {}) {
   const { path, config, url } = gateway(configPath);
-  const policy = config?.routing_policy;
-  const profile = Object.hasOwn(WORKLOAD.profiles, policy?.work_split) ? policy.work_split : 'balanced';
+  const profile = getWorkSplit(config);
   const result = cachedProbe(path, url, config);
   return {
     ui: { language: getUiLanguage(config) },
-    routing: { profile, gpt_share: WORKLOAD.profiles[profile].gpt_share },
+    routing: { profile, label: WORKLOAD.profiles[profile].label },
     magpie: { reachable: result?.reachable ?? null, url, error: result?.error || '' },
   };
 }
@@ -236,7 +235,7 @@ export async function readPageMagpieStatus(options = {}) {
 
 export function readRatio({ range = '24h', configPath, sessionsDir, magpieConfigDir, env } = {}) {
   const { path, config } = gateway(configPath);
-  return resolveBudgetAsync(config?.routing_policy?.work_split ?? 'balanced', {
+  return resolveBudgetAsync(getWorkSplit(config), {
     range, configPath: path, sessionsDir, magpieConfigDir,
     env: {
       GEMPT_AGY_BRAIN_DIR: env?.GEMPT_AGY_BRAIN_DIR ?? process.env.GEMPT_AGY_BRAIN_DIR,
@@ -334,7 +333,7 @@ export async function readState({ configPath, sessionsDir, magpieConfigDir, anti
     snapshot = await activity();
   }
   const { recentSessions, recentRuns, activityTotals, activeRuns } = snapshot;
-  const workSplit = policy.work_split ?? 'balanced';
+  const workSplit = getWorkSplit(rawCfg);
   const tokenRatio = overview ? null : await readRatio({
     range: ratioRange,
     configPath: resolvedConfigPath,
@@ -463,7 +462,7 @@ export async function initSubscriptionConfig({ configPath, probeTimeoutMs = 2000
     },
     execution: getExecutionConfig(existing),
     routing_policy: {
-      work_split: existingPolicy.work_split ?? 'balanced',
+      work_split: getWorkSplit(existing),
       concurrency: getConcurrency(existing),
       pairings: existingPolicy.pairings ?? {},
       default_tier: defaultTier,

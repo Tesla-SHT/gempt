@@ -761,7 +761,7 @@ test('explicit stdio board and swarm IDs respect the persisted workspace binding
   const root = join(sessionsDir, 'one'), outside = join(sessionsDir, 'two');
   mkdirSync(root);
   mkdirSync(outside);
-  const env = { GEMPT_WORKSPACE_ROOT: root, GEMPT_SESSIONS_DIR: sessionsDir };
+  const env = { GEMPT_WORKSPACE_ROOT: root, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_CONFIG: join(sessionsDir, 'config.json') };
   await ensureSwarm({ swarmId: 'foreign', sessionsDir, cwd: outside, title: 'Original' });
   for (const [name, action] of [['gpt_board', 'read'], ['gpt_board', 'post'], ['gpt_swarm', 'status'], ['gpt_swarm', 'title']]) {
     await assert.rejects(handleTool(name, { swarm_id: 'foreign', action, cwd: root, title: 'New', text: 'New' }, env), { status: 403 });
@@ -775,7 +775,28 @@ test('explicit stdio board and swarm IDs respect the persisted workspace binding
   await assert.rejects(handleTool('gpt_swarm', { swarm_id: 'local', action: 'title', cwd: outside, title: 'Moved' }, env), { status: 403 });
   await ensureSwarm({ swarmId: 'unbound', sessionsDir });
   await assert.rejects(handleTool('gpt_board', { swarm_id: 'unbound' }, env), { status: 403 });
-  await handleTool('gpt_board', { swarm_id: 'foreign' }, { GEMPT_SESSIONS_DIR: sessionsDir });
+  await handleTool('gpt_board', { swarm_id: 'foreign' }, { GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_CONFIG: join(sessionsDir, 'config.json') });
+});
+
+test('MCP handleTool hard-enforces gemini OFF and assist work split policies', async (t) => {
+  const dir = makeTmp(t);
+  const sessionsDir = join(dir, 'sessions');
+  const configPath = join(dir, 'config.json');
+  const env = { GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_CONFIG: configPath };
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'gemini' } }));
+  await assert.rejects(handleTool('gpt_ask', { goal: 'Check this' }, env), /\[GemPT OFF\]/);
+  await assert.rejects(handleTool('gpt_run', { goal: 'Fix it', cwd: dir }, env), /\[GemPT OFF\]/);
+  await assert.rejects(handleTool('gpt_swarm', { action: 'add', name: 'w1', brief: 'Do work', cwd: dir }, env), /\[GemPT OFF\]/);
+  await assert.rejects(handleTool('gpt_swarm', { action: 'title', title: 'New', cwd: dir }, env), /\[GemPT OFF\]/);
+  const ctlStatus = await handleTool('gpt_ctl', { action: 'status' }, env);
+  assert.equal(JSON.parse(ctlStatus.content[0].text).split, 'gemini');
+  await handleTool('gpt_swarm', { action: 'status', cwd: dir }, env);
+  await handleTool('gpt_board', { action: 'read', cwd: dir }, env);
+
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'assist' } }));
+  await assert.rejects(handleTool('gpt_run', { goal: 'Fix it', cwd: dir }, env), /\[GemPT Assist\]/);
+  await assert.rejects(handleTool('gpt_swarm', { action: 'add', name: 'w1', brief: 'Do work', cwd: dir }, env), /\[GemPT Assist\]/);
+  await assert.rejects(handleTool('gpt_ask', { goal: '' }, env), /`goal` is required/);
 });
 
 test('board questions, posts and waits require the current live worker turn', async (t) => {

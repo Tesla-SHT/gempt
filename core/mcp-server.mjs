@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { configuredConsultTimeoutSec, GEMPT_VERSION } from './config.mjs';
+import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
@@ -51,7 +51,7 @@ async function control(args, options) {
     const run = await refreshRun(record, options);
     (ACTIVE_STATES.has(run.state) ? active : recent).push({ id: run.run_id, st: run.state, t: run.title });
   }
-  return textResult({ split: routing.profile, target: routing.gpt_share, active, recent });
+  return textResult({ split: routing.profile, label: routing.label, active, recent });
 }
 
 export async function handleTool(name, args, env = process.env, overrides = {}, callCtx) {
@@ -60,6 +60,9 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
     root: env.GEMPT_WORKSPACE_ROOT?.trim() ? resolvePath(env.GEMPT_WORKSPACE_ROOT.trim()) : null, env,
     magpieConfigDir: env.MAGPIE_CONFIG_DIR, ...overrides,
   };
+  const workSplit = getWorkSplit(readJsonSafe(options.configPath));
+  const policyCheck = checkWorkSplitDispatch(workSplit, name, args);
+  if (!policyCheck.allowed) throw new Error(policyCheck.reason);
   if (name === 'gpt_ctl') return control(args, options);
   if (name === 'gpt_swarm') {
     const data = await handleSwarmAction(args, {

@@ -181,7 +181,7 @@ export function mountConsole(root, transport, {
     const list = $('work-options');
     if (!list.children.length) {
       for (const [id, profile] of Object.entries(profiles)) {
-        const isOff = profile.gpt_share === 0;
+        const isOff = id === 'gemini';
         const label = document.createElement('label');
         label.className = 'work-option';
         label.classList.toggle('is-off', isOff);
@@ -192,7 +192,7 @@ export function mountConsole(root, transport, {
         const title = document.createElement('strong');
         title.textContent = tr(profile.label);
         const weight = document.createElement('small');
-        weight.textContent = isOff ? tr('纯 Gemini · 不派单') : tr('GPT 约 {0}%', profile.gpt_share);
+        weight.textContent = tr(profile.subtitle || '');
         label.append(radio, title, weight);
         list.append(label);
       }
@@ -249,7 +249,6 @@ export function mountConsole(root, transport, {
       badge.textContent = tr(RATIO_STATUS[ratio.status]) || tr(RATIO_STATUS.no_data);
       badge.dataset.tone = ratio.status === 'observing' ? 'ok' : 'neutral';
     }
-    const target = Number(ratio.target_gpt_share || 0);
     const hasData = typeof ratio.actual_gpt_share === 'number' && Number(ratio.combined_total || 0) > 0;
     const gptPct = hasData ? Math.max(0, Math.min(100, ratio.actual_gpt_share)) : 0;
     const gemPct = hasData ? Math.max(0, Math.min(100, 100 - gptPct)) : 0;
@@ -257,14 +256,12 @@ export function mountConsole(root, transport, {
     if (gptBar) gptBar.style.width = `${gptPct}%`;
     if (gemBar) gemBar.style.width = `${gemPct}%`;
     if (tick) {
-      tick.hidden = !(target > 0 && target < 100);
-      tick.style.left = `${target}%`;
-      tick.title = tr("GPT 参考目标 {0}%", target);
+      tick.hidden = true;
     }
     if (track) {
       track.setAttribute('aria-label', hasData
-        ? tr("{0}，GPT 占 {1}%，Gemini 占 {2}%，GPT 参考目标 {3}%", rangeTitle, gptPct.toFixed(1), gemPct.toFixed(1), target)
-        : tr("{0}，暂无可计算的工作量占比，GPT 参考目标 {1}%", rangeTitle, target));
+        ? tr("{0}，GPT 占 {1}%，Gemini 占 {2}%", rangeTitle, gptPct.toFixed(1), gemPct.toFixed(1))
+        : tr("{0}，暂无可计算的工作量占比", rangeTitle));
     }
 
     if (gptText) {
@@ -280,7 +277,7 @@ export function mountConsole(root, transport, {
     }
     if (metaEl) {
       const total = ratio.actual_gpt_total_share;
-      metaEl.textContent = tr("参考目标 {0}%{1}", target, typeof total === 'number' ? tr(" · 含缓存 {0}%", total.toFixed(1)) : '');
+      metaEl.textContent = typeof total === 'number' ? tr("含缓存 {0}%", total.toFixed(1)) : tr('仅观测实际消耗');
       metaEl.title = tr('主占比按工作量 in + 5×out 计算，「含缓存」为 GPT 占总 Token 的比例；仅观测，不自动催单或改档');
     }
   }
@@ -388,13 +385,18 @@ export function mountConsole(root, transport, {
     }
 
     const gemptOff = state.work_split === 'gemini';
-    const disabled = gemptOff || settingDisabled(state, 'concurrency');
+    const assistOnly = state.work_split === 'assist';
+    const disabled = gemptOff || assistOnly || settingDisabled(state, 'concurrency');
     for (const radio of list.querySelectorAll('input')) {
       radio.checked = radio.value === state.concurrency;
       radio.disabled = disabled;
       radio.nextElementSibling.textContent = tr(profiles[radio.value].label);
     }
-    const detail = gemptOff ? tr('重新开启 GemPT 后恢复此并发设置。') : tr(profiles[state.concurrency]?.detail || '');
+    const detail = gemptOff
+      ? tr('重新开启 GemPT 后恢复此并发设置。')
+      : assistOnly
+        ? tr('仅顾问模式只使用同步 gpt_ask，不拉起并发工位。')
+        : tr(profiles[state.concurrency]?.detail || '');
     const hint = $('concurrency-detail');
     if (hint.textContent !== detail) hint.textContent = detail;
   }

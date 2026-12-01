@@ -2,29 +2,29 @@
   "profiles": {
     "gemini": {
       "label": "关闭 GemPT",
-      "gpt_share": 0,
-      "detail": "已关闭 GemPT 自动协作，全部任务直接由 Gemini 完成，不再派单给 GPT。"
+      "subtitle": "纯 Gemini · 禁止派单",
+      "detail": "彻底关闭 GemPT，硬拦截所有新的 GPT 咨询与派单（仅保留旧任务查看与中止），全部任务由 Gemini 完成。"
     },
-    "gemini_first": {
-      "label": "Gemini 为主",
-      "gpt_share": 15,
-      "detail": "Gemini 负责沟通、设计与常规实现，仅在疑难排错、复杂推理与专家复核时派给 GPT。"
+    "assist": {
+      "label": "仅顾问",
+      "subtitle": "Gemini 主导 · 仅 gpt_ask",
+      "detail": "Gemini 自由读写改代码并跑命令；仅放行同步 gpt_ask 咨询与专家复核，禁止拉起 gpt_run / gpt_swarm 工位。"
     },
     "balanced": {
-      "label": "按领域分工",
-      "gpt_share": 35,
-      "detail": "Gemini 负责沟通和设计，GPT 负责工程实施、排错和专家复核。"
+      "label": "协同分工",
+      "subtitle": "Gemini 调查 · GPT 写代码",
+      "detail": "Gemini 负责沟通、调查、设计与验证；源码写入交由 GPT 工位实施，并发按下方设置生效。"
     },
-    "gpt": {
-      "label": "GPT 为主",
-      "gpt_share": 60,
-      "detail": "GPT 接手设计、调查和实现，Gemini 处理日常问答与视觉判断。"
-    },
-    "gpt_first": {
-      "label": "基本全由 GPT 做",
-      "gpt_share": 80,
-      "detail": "实质任务直接派给 GPT。Gemini 澄清需求、补充视觉观察，并用用户听得懂的话解释结果。"
+    "delegate": {
+      "label": "全权托管",
+      "subtitle": "调查与实施全交 GPT",
+      "detail": "源码写入、工作区内容读取与非元数据命令全交 GPT（0 读 0 命令），Gemini 负责需求对齐、视觉检查与结果汇报。"
     }
+  },
+  "profile_aliases": {
+    "gemini_first": "assist",
+    "gpt": "delegate",
+    "gpt_first": "delegate"
   },
   "concurrency_profiles": {
     "solo": {

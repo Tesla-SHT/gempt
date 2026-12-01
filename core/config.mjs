@@ -18,6 +18,7 @@ export const VALID_FAILOVER_MODES = ['subscription_only', 'api_fallback'];
 export const FEATURES = Object.freeze({ api_fallback: true });
 export const DEFAULT_MAGPIE_URL = 'http://127.0.0.1:3425';
 export const DEFAULT_MCP_EFFORT = 'medium';
+export const DEFAULT_WORK_SPLIT = 'balanced';
 export const DEFAULT_CONCURRENCY = 'auto';
 export const UI_LANGUAGES = ['auto', 'zh', 'en'];
 export const UTILITY_EFFORTS = ['', 'low', 'medium', 'high'];
@@ -319,11 +320,61 @@ export function editPairing(loaded, family, model) {
   return { next: { ...loaded.data, routing_policy: { ...policy, pairings: { ...policy?.pairings, [family]: model } } } };
 }
 
+const SWARM_MAINTENANCE_ACTIONS = new Set(['status', 'models', 'kill']);
+
+export function normalizeWorkSplit(value) {
+  if (typeof value !== 'string') return null;
+  if (Object.hasOwn(WORKLOAD.profiles, value)) return value;
+  if (WORKLOAD.profile_aliases && Object.hasOwn(WORKLOAD.profile_aliases, value)) {
+    return WORKLOAD.profile_aliases[value];
+  }
+  return null;
+}
+
+export function getWorkSplit(cfg) {
+  return normalizeWorkSplit(cfg?.routing_policy?.work_split) ?? DEFAULT_WORK_SPLIT;
+}
+
+export function isWorkSplitExecEnabled(mode) {
+  const normalized = normalizeWorkSplit(mode) ?? DEFAULT_WORK_SPLIT;
+  return normalized === 'balanced' || normalized === 'delegate';
+}
+
+export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}) {
+  const normalized = normalizeWorkSplit(mode) ?? DEFAULT_WORK_SPLIT;
+  if (normalized === 'balanced' || normalized === 'delegate') return { allowed: true };
+  const isSwarmDispatch = toolName === 'gpt_swarm'
+    && !SWARM_MAINTENANCE_ACTIONS.has(String(toolArgs?.action || 'status').trim());
+  if (normalized === 'gemini') {
+    if (toolName === 'gpt_ask' || toolName === 'gpt_run' || isSwarmDispatch) {
+      return {
+        allowed: false,
+        reason: `[GemPT OFF] GemPT is turned OFF in settings (${toolName} blocked). `
+          + 'Handle this task directly in Gemini without dispatching to GPT. '
+          + '(Only gpt_ctl, gpt_board, and gpt_swarm status/models/kill remain available for existing tasks.)',
+      };
+    }
+    return { allowed: true };
+  }
+  if (normalized === 'assist') {
+    if (toolName === 'gpt_run' || isSwarmDispatch) {
+      return {
+        allowed: false,
+        reason: `[GemPT Assist] Work split is set to "assist" (${toolName} blocked). `
+          + 'Handle reads, edits, and commands directly in Gemini; only synchronous gpt_ask is allowed for expert advice or review.',
+      };
+    }
+    return { allowed: true };
+  }
+  return { allowed: true };
+}
+
 export function editWorkSplit(loaded, profile) {
-  if (typeof profile !== 'string' || !Object.hasOwn(WORKLOAD.profiles, profile)) {
+  const normalized = normalizeWorkSplit(profile);
+  if (!normalized) {
     return { ok: false, status: 400, error: '请选择有效的工作分工档位。' };
   }
-  return { next: { ...loaded.data, routing_policy: { ...loaded.data.routing_policy, work_split: profile } } };
+  return { next: { ...loaded.data, routing_policy: { ...loaded.data.routing_policy, work_split: normalized } } };
 }
 
 const isConcurrency = (value) => typeof value === 'string' && Object.hasOwn(WORKLOAD.concurrency_profiles, value);

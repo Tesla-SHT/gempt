@@ -7,6 +7,7 @@ import { isMainThread, workerData } from 'node:worker_threads';
 import { createBackgroundWorker, serveBackgroundWorker } from './background-worker.mjs';
 import { extname, join, resolve } from 'node:path';
 import { WORKLOAD } from '../../core/assets.mjs';
+import { getWorkSplit, normalizeWorkSplit } from '../../core/config.mjs';
 import { readJsonSafe, resolveSessionsDir } from '../../core/config.mjs';
 
 export const RATIO_RANGES = Object.freeze(['1h', '6h', 'today', '24h', '7d']);
@@ -455,17 +456,17 @@ export function readTokenRatio({
 
 export function resolveBudget(profile, options = {}) {
   const snapshot = readTokenRatio(options);
-  const target = (WORKLOAD.profiles[profile] || WORKLOAD.profiles.balanced).gpt_share;
-  const status = target === 0 ? 'off' : snapshot.combined_total === 0 ? 'no_data'
+  const normalized = normalizeWorkSplit(profile) ?? 'balanced';
+  const status = normalized === 'gemini' ? 'off' : snapshot.combined_total === 0 ? 'no_data'
     : snapshot.combined_work < MIN_SAMPLE_TOKENS ? 'warming_up' : 'observing';
   return {
     status,
     metric: snapshot.metric,
-    profile,
+    profile: normalized,
     range: snapshot.range,
     scope: snapshot.scope,
     truncated: snapshot.truncated,
-    target_gpt_share: target,
+    target_gpt_share: null,
     actual_gpt_share: snapshot.actual_gpt_share,
     actual_gemini_share: snapshot.actual_gemini_share,
     actual_gpt_fresh_share: snapshot.actual_gpt_fresh_share,

@@ -804,7 +804,7 @@ button.status-chip:focus-visible {
 
 
 .work-controls { display: grid; gap: 15px; border-top: 1px solid var(--gp-border); padding: 14px 0; min-width: 0; }
-.work-options { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.work-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .work-option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 2px 6px; border: 1px solid var(--gp-border); border-radius: 7px; padding: 7px; cursor: pointer; }
 .work-option input { grid-row: span 2; margin: 0; accent-color: var(--gp-fg); }
 .work-option strong { font-size: 12px; font-weight: 600; }
@@ -826,7 +826,7 @@ select:focus-visible, .sync-retry:focus-visible {
   outline: 2px solid var(--gp-focus);
   outline-offset: 1px;
 }
-@container (max-width: 700px) { .work-options { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (max-width: 700px) { .work-options { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 450px) {
   .work-options { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .work-option {

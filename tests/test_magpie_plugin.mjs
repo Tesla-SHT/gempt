@@ -554,21 +554,20 @@ test('UI token-ratio card offers all ranges, shows observation states and has no
     latestRatio: undefined,
     tr: (str, ...args) => args.length ? str.replace(/\{(\d+)\}/g, (_, i) => args[i]) : str,
   });
-  for (const [range, titleText, target, status, badgeText] of [
-    ['1h', '1 小时内实际工作量占比', 0, 'off', '已关闭'],
-    ['6h', '6 小时内实际工作量占比', 15, 'no_data', '暂无数据'],
-    ['today', '今天实际工作量占比', 35, 'warming_up', '样本积累中'],
-    ['24h', '近 24h 实际工作量占比', 60, 'observing', '实时观测'],
-    ['7d', '近 7 天实际工作量占比', 80, 'observing', '实时观测'],
+  for (const [range, titleText, status, badgeText] of [
+    ['1h', '1 小时内实际工作量占比', 'off', '已关闭'],
+    ['6h', '6 小时内实际工作量占比', 'no_data', '暂无数据'],
+    ['today', '今天实际工作量占比', 'warming_up', '样本积累中'],
+    ['24h', '近 24h 实际工作量占比', 'observing', '实时观测'],
+    ['7d', '近 7 天实际工作量占比', 'observing', '实时观测'],
   ]) {
     const total = status === 'observing' ? 66.7 : null;
-    renderTokenRatio({ range, target_gpt_share: target, status, actual_gpt_total_share: total });
+    renderTokenRatio({ range, target_gpt_share: null, status, actual_gpt_total_share: total });
     assert.equal(card.hidden, false);
     assert.equal(title.textContent, titleText);
     assert.equal(badge.textContent, badgeText);
-    assert.equal(tick.hidden, target === 0);
-    assert.equal(tick.style.left, `${target}%`);
-    assert.equal(meta.textContent, `参考目标 ${target}%${total === null ? '' : ' · 含缓存 66.7%'}`);
+    assert.equal(tick.hidden, true);
+    assert.equal(meta.textContent, total === null ? '仅观测实际消耗' : '含缓存 66.7%');
     assert.match(meta.title, /in \+ 5×out/);
   }
 });
@@ -1368,9 +1367,9 @@ test('page server preserves custom tier model IDs through failover and forwards 
     });
     assert.equal(stateRes.status, 200);
     const stateJson = await stateRes.json();
-    assert.equal(stateJson.work_split, 'gemini_first');
+    assert.equal(stateJson.work_split, 'assist');
     assert.equal(stateJson.swarm_split, undefined);
-    assert.deepEqual(Object.values(stateJson.work_profiles).map(({ gpt_share }) => gpt_share), [0, 15, 35, 60, 80]);
+    assert.deepEqual(Object.keys(stateJson.work_profiles), ['gemini', 'assist', 'balanced', 'delegate']);
     assert.equal(stateJson.auto_effort, false);
     assert.equal(stateJson.mcp_effort, 'high');
     assert.equal(stateJson.pairings.hydrogen, 'default');
@@ -1503,9 +1502,9 @@ test('Magpie subscription bootstrap defaults and preserves concurrency', async (
     await magpie.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  for (const [name, routing_policy, expected] of [
-    ['default', { work_split: 'balanced' }, 'auto'],
-    ['existing', { work_split: 'gpt', concurrency: 'parallel' }, 'parallel'],
+  for (const [name, routing_policy, expected, expectedSplit] of [
+    ['default', { work_split: 'balanced' }, 'auto', 'balanced'],
+    ['existing', { work_split: 'gpt', concurrency: 'parallel' }, 'parallel', 'delegate'],
   ]) {
     const configPath = join(dir, `${name}.json`);
     writeFileSync(configPath, JSON.stringify({ magpie: { base_url: magpie.url }, routing_policy }));
@@ -1513,7 +1512,7 @@ test('Magpie subscription bootstrap defaults and preserves concurrency', async (
     assert.equal(result.ok, true, result.error);
     const saved = JSON.parse(readFileSync(configPath, 'utf8')).routing_policy;
     assert.equal(saved.concurrency, expected);
-    assert.equal(saved.work_split, routing_policy.work_split);
+    assert.equal(saved.work_split, expectedSplit);
   }
 });
 
@@ -2694,10 +2693,11 @@ test('token-ratio reports weighted work and cache-inclusive shares independently
     assert.equal(snap.actual_gpt_total_share, 10.0);
 
     const options = { brainDir, magpieConfigDir: magpieDir, sessionsDir: join(dir, 'sessions'), cacheTtlMs: 0 };
-    for (const [profile, target] of Object.entries({ gemini: 0, gemini_first: 15, balanced: 35, gpt: 60, gpt_first: 80 })) {
+    for (const [profile, normalized] of Object.entries({ gemini: 'gemini', gemini_first: 'assist', assist: 'assist', balanced: 'balanced', gpt: 'delegate', gpt_first: 'delegate', delegate: 'delegate' })) {
       const ratio = resolveBudget(profile, options);
-      assert.equal(ratio.target_gpt_share, target);
-      assert.equal(ratio.status, target ? 'observing' : 'off');
+      assert.equal(ratio.profile, normalized);
+      assert.equal(ratio.target_gpt_share, null);
+      assert.equal(ratio.status, normalized === 'gemini' ? 'off' : 'observing');
       assert.equal(ratio.actual_gpt_share, 9.7);
       assert.equal(ratio.actual_gpt_fresh_share, 9.9);
       assert.equal(ratio.actual_gpt_total_share, 10);
@@ -2910,7 +2910,8 @@ test('summary and overview avoid a stalled gateway, and the separate probe coale
   const headers = { 'x-gempt-key': page.match(/name="gempt-key" content="([^"]+)"/)[1] };
   const read = (path) => fetch(base + '/api/' + path, { headers }).then((res) => res.json());
   const summary = await read('summary');
-  assert.equal(summary.routing.gpt_share, 80);
+  assert.equal(summary.routing.profile, 'delegate');
+  assert.equal(summary.routing.label, '全权托管');
   assert.equal(summary.magpie.reachable, null);
   assert.equal('token_ratio' in await read('overview'), false);
   assert.deepEqual(Object.keys(await read('active-runs')).sort(), ['active_runs', 'app_server']);
