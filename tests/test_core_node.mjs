@@ -3938,7 +3938,8 @@ test('Codex swarm fork, fallback and warm wake use the right identities, prefixe
   assert.equal(resumed.codex_thread_id, child.codex_thread_id);
   assert.ok(controls.registrations.some((r) => r.resume && r.threadId === child.codex_thread_id && r.runId === resumed.run_id));
   assert.match(lastPrompt(), /^\[Board #\d+ from @coordinator[\s\S]*board_post/);
-  assert.doesNotMatch(lastPrompt(), /## Goal|Required Report/);
+  assert.match(lastPrompt(), /Never probe for editing tools/);
+  assert.doesNotMatch(lastPrompt(), /## Goal|Required Report|Warm Context Card/);
   controls.rejectFork = true;
   const fallback = await add('charlie', 'alpha');
   assert.deepEqual(controls.registrations.map(({ threadId, parentThreadId, swarmId, model }) =>

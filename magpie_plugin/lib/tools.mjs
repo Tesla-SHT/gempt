@@ -246,6 +246,8 @@ function buildConsultMessages({ goal, context = '', fileBlocks = [], constraints
   return [...messages, { role: 'user', content: sections.join('\n\n') }];
 }
 
+const EDIT_GUIDANCE = 'For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.';
+
 function buildExecPrompt({
   goal,
   context = '',
@@ -259,7 +261,7 @@ function buildExecPrompt({
   const sections = [];
   if (!isResume) sections.push(EXEC_SYSTEM_HEADER);
   sections.push(`## Goal\n${String(goal || '').trim()}`);
-  if (writable) sections.push('For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.');
+  if (writable) sections.push(EDIT_GUIDANCE);
   if (String(context || '').trim()) sections.push(`## Context\n${String(context).trim()}`);
   if (String(constraints || '').trim()) sections.push(`## Hard Constraints\n${String(constraints).trim()}`);
   if (fileBlocks.length) {
@@ -1269,7 +1271,9 @@ export function createExecutionTools({
         function promptForTurn(resume) {
           // Persist each turn's own input. Replaying a prompt that already contains the
           // transcript would duplicate the entire history on every session fallback.
-          turnContent = resume && swarmWake ? goal : buildExecPrompt({ ...promptFields, isResume: resume });
+          turnContent = resume && swarmWake
+            ? [goal, promptFields.writable && EDIT_GUIDANCE].filter(Boolean).join('\n\n')
+            : buildExecPrompt({ ...promptFields, isResume: resume });
           if (resume) return turnContent;
           const card = readWarmContext(warmScope);
           if (!priorTurns.length) return [turnContent, card].filter(Boolean).join('\n\n');
