@@ -3692,6 +3692,92 @@ test('host fresh ratio survives same-inode truncation and regrowth between reads
   assert.equal(fresh(), 11000);
 });
 
+test('host fresh cursor reads only boundaries and appended rows, and rejects rewritten history', async t => {
+  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const sessionsDir = mkdtempSync(join(tmpdir(), 'gempt-host-cursor-'));
+  t.after(() => rmSync(sessionsDir, { recursive: true, force: true }));
+  const transcriptPath = join(sessionsDir, 'transcript.jsonl');
+  const row = value => JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini', input_tokens: value }) + '\n';
+  const rows = Array(40).fill(row(100));
+  const fresh = () => readHostFreshRatio('host', { sessionsDir, transcriptPath }).gemini_fresh_tokens;
+  writeFileSync(transcriptPath, rows.join(''));
+  assert.equal(fresh(), 4000);
+  readHostFreshRatio('other', { sessionsDir, brainDir: '' });
+  const { ino } = fs.statSync(transcriptPath);
+  const original = fs.readSync;
+  let bytes = 0;
+  const reader = t.mock.method(fs, 'readSync', (...args) => {
+    const count = original(...args);
+    if (fs.fstatSync(args[0]).ino === ino) bytes += count;
+    return count;
+  });
+  syncBuiltinESMExports();
+  try {
+    rows.push(row(200));
+    appendFileSync(transcriptPath, rows.at(-1));
+    assert.equal(fresh(), 4200);
+    assert.equal(bytes, 512 + Buffer.byteLength(rows.at(-1)));
+  } finally {
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  }
+  rows[20] = row(300);
+  writeFileSync(transcriptPath, rows.join(''));
+  utimesSync(transcriptPath, 1000, 1000);
+  assert.equal(fresh(), 4400);
+  for (const rewriteHead of [true, false]) {
+    const index = rewriteHead ? 0 : rows.length - 1;
+    rows[index] = row(900);
+    rows.push(row(200));
+    writeFileSync(transcriptPath, rows.join(''));
+    assert.equal(fresh(), rows.reduce((sum, line) => sum + JSON.parse(line).input_tokens, 0));
+  }
+  appendFileSync(transcriptPath, row(123).trimEnd());
+  const withPartial = fresh();
+  appendFileSync(transcriptPath, '\n');
+  assert.equal(fresh(), withPartial);
+});
+
+test('terminal run and consult receipts are reused and refreshed after rewrites', async t => {
+  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const sessionsDir = mkdtempSync(join(tmpdir(), 'gempt-host-receipts-'));
+  t.after(() => rmSync(sessionsDir, { recursive: true, force: true }));
+  const run = join(sessionsDir, 'runs', 'first', 'state.json');
+  const consult = join(sessionsDir, 'consult-first.json');
+  mkdirSync(dirname(run), { recursive: true });
+  const record = input_tokens => ({ host_conversation_id: 'host', model: 'gpt', usage: { input_tokens } });
+  const runData = count => JSON.stringify({ state: 'finished', ...record(count) });
+  const consultData = count => JSON.stringify({ mode: 'consult', turn_details: { 1: record(count) } });
+  const fresh = () => readHostFreshRatio('host', { sessionsDir, brainDir: '' }).gpt_fresh_tokens;
+  writeFileSync(run, runData(100));
+  writeFileSync(consult, consultData(200));
+  utimesSync(run, 1000, 1000);
+  assert.equal(fresh(), 300);
+  readHostFreshRatio('other', { sessionsDir, brainDir: '' });
+  const reader = t.mock.method(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    assert.equal(fresh(), 300);
+    assert.ok(reader.mock.calls.every(call => ![run, consult].includes(call.arguments[0])));
+  } finally {
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  }
+  writeFileSync(run + '.new', runData(400));
+  utimesSync(run + '.new', 1000, 1000);
+  renameSync(run + '.new', run);
+  assert.equal(fresh(), 600);
+  writeFileSync(consult, consultData(900));
+  utimesSync(consult, 1000, 1000);
+  assert.equal(fresh(), 1300);
+  rmSync(run);
+  assert.equal(fresh(), 900);
+});
+
 test('token-ratio host feedback uses only the host transcript and linked run and consult receipts', async (t) => {
   const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
   const root = mkdtempSync(join(tmpdir(), 'gempt-host-fresh-'));

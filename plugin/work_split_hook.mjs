@@ -330,20 +330,24 @@ async function healthy(family, cfg) {
     try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
   }
   const runs = join(resolveSessionsDir(), 'runs');
-  let files;
+  const files = [];
   try {
-    files = readdirSync(runs, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-      .map((entry) => {
-        const path = join(runs, entry.name, 'state.json');
-        return { path, mtime: statSync(path, { throwIfNoEntry: false })?.mtimeMs };
-      }).filter(({ mtime }) => mtime !== undefined).sort((left, right) => right.mtime - left.mtime);
+    for (const entry of readdirSync(runs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(runs, entry.name, 'state.json');
+      const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+      if (mtime === undefined || (files.length === 10 && mtime <= files[9].mtime)) continue;
+      const index = files.findIndex(item => item.mtime < mtime);
+      files.splice(index < 0 ? files.length : index, 0, { path, mtime });
+      if (files.length > 10) files.pop();
+    }
   } catch {
     return true;
   }
   const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
   const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
   let failures = 0;
-  for (const { path, mtime } of files.slice(0, 10)) {
+  for (const { path, mtime } of files) {
     const record = readJsonSafe(path);
     if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
     const finished = typeof record.finished_at === 'number' ? record.finished_at : mtime / 1000;

@@ -1,9 +1,10 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
-import { isValidSessionId } from './state.mjs';
+import { atomicJson, isValidSessionId } from './state.mjs';
 import { normalizeUsage } from './token-usage.mjs';
 
 export function classifyRatioModel(model, provider = '') {
@@ -45,12 +46,7 @@ function addReceipt(tokens, model, provider, raw) {
   tokens[family] += Math.max(0, (usage.input_tokens ?? 0) - (usage.cached_input_tokens ?? 0)) + (usage.output_tokens ?? 0);
 }
 
-function addTranscript(tokens, path, host) {
-  if (typeof path !== 'string' || !path) return;
-  const logParent = dirname(dirname(path));
-  if (basename(logParent) === '.system_generated' && basename(dirname(logParent)) !== host) return;
-  let data;
-  try { data = readFileSync(path, 'utf8'); } catch { return; }
+function addLines(tokens, data) {
   for (const line of data.split('\n')) {
     if (!line.includes('PLANNER_RESPONSE')) continue;
     let row;
@@ -59,6 +55,75 @@ function addTranscript(tokens, path, host) {
       input_tokens: row.input_tokens, output_tokens: row.output_tokens, cache_read_tokens: row.cache_read_tokens,
     });
   }
+}
+
+const boundaryBytes = 256;
+
+function hash(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function readRange(fd, start, length) {
+  const data = Buffer.allocUnsafe(length);
+  let count = 0;
+  while (count < length) {
+    const got = readSync(fd, data, count, length - count, start + count);
+    if (!got) break;
+    count += got;
+  }
+  return data.subarray(0, count);
+}
+
+function cachedBoundary(fd, previous, path, stat) {
+  if (previous?.path !== path || stat.dev !== previous.dev || stat.ino !== previous.ino ||
+    !Number.isFinite(previous.gpt) || !Number.isFinite(previous.gemini) ||
+    !Number.isSafeInteger(previous.size) || !Number.isSafeInteger(previous.offset) ||
+    previous.offset < 0 || previous.offset > previous.size ||
+    stat.size < previous.size || (stat.size === previous.size &&
+      (stat.ctimeMs !== previous.ctimeMs || stat.mtimeMs !== previous.mtimeMs))) return null;
+  const length = Math.min(boundaryBytes, previous.offset);
+  const head = readRange(fd, 0, length);
+  const tail = previous.offset === length ? head : readRange(fd, previous.offset - length, length);
+  if (head.length !== length || tail.length !== length ||
+    hash(head) !== previous.head_hash || hash(tail) !== previous.tail_hash) return null;
+  return { head, tail };
+}
+
+function addTranscript(tokens, path, host, previous) {
+  if (!path || typeof path !== 'string') return;
+  const parent = dirname(dirname(path));
+  if (basename(parent) === '.system_generated' && basename(dirname(parent)) !== host) return;
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const stat = fstatSync(fd);
+    const { dev, ino, size, ctimeMs, mtimeMs } = stat;
+    const boundary = cachedBoundary(fd, previous, path, stat);
+    const sum = { gpt: boundary ? previous.gpt : 0, gemini: boundary ? previous.gemini : 0 };
+    const start = boundary ? previous.offset : 0;
+    if (boundary && size === start) {
+      tokens.gpt += sum.gpt;
+      tokens.gemini += sum.gemini;
+      return previous;
+    }
+    const data = readRange(fd, start, size - start);
+    const end = data.lastIndexOf(10) + 1;
+    const prefix = data.subarray(0, end);
+    addLines(sum, prefix.toString('utf8'));
+    let head_hash = previous?.head_hash;
+    if (!boundary || start < boundaryBytes) {
+      const first = prefix.subarray(0, boundaryBytes - start);
+      head_hash = hash(boundary ? Buffer.concat([boundary.head, first]) : first);
+    }
+    let last = prefix.subarray(-boundaryBytes);
+    if (boundary && end < boundaryBytes) last = Buffer.concat([boundary.tail, last]).subarray(-boundaryBytes);
+    const tail_hash = hash(last);
+    const cursor = { path, dev, ino, size, ctimeMs, mtimeMs, offset: start + end, head_hash, tail_hash, ...sum };
+    addLines(sum, data.toString('utf8', end));
+    tokens.gpt += sum.gpt;
+    tokens.gemini += sum.gemini;
+    return cursor;
+  } catch { return; } finally { if (fd !== undefined) closeSync(fd); }
 }
 
 function addConsult(tokens, session, host) {
@@ -75,27 +140,68 @@ function addConsult(tokens, session, host) {
   }
 }
 
+let lastHost;
+
+function saveCache(path, data) {
+  try { atomicJson(path, data); } catch { /* A read-only session can still use the in-memory cache. */ }
+}
+
 function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
   ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath }) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
-    addTranscript(tokens, transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')), conversationId);
     const sessions = resolveSessionsDir(sessionsDir);
+    const key = hash(conversationId);
+    const cachePath = join(sessions, '.fresh-cursors', key);
+    const prior = lastHost?.cachePath === cachePath ? lastHost : {
+      transcript: readJsonSafe(cachePath + '.transcript.json'), files: readJsonSafe(cachePath + '.receipts.json'),
+    };
+    const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
+    const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
+    if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
+    const files = Object.create(null);
+    let changed = false;
+    const collect = (path, id, visit) => {
+      let stat;
+      try { stat = statSync(path); } catch { return; }
+      let item = prior.files?.[id];
+      if (!item || item.ino !== stat.ino || item.dev !== stat.dev || item.size !== stat.size ||
+        item.mtimeMs !== stat.mtimeMs || item.ctimeMs !== stat.ctimeMs || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
+        const row = readJsonSafe(path);
+        if (!row) return;
+        const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+        item = { dev, ino, size, mtimeMs, ctimeMs, gpt: 0, gemini: 0 };
+        if (visit(item, row)) {
+          files[id] = item;
+          changed = true;
+        }
+      } else files[id] = item;
+      tokens.gpt += item.gpt;
+      tokens.gemini += item.gemini;
+    };
     const runs = join(sessions, 'runs');
+    const runPrefix = runs + sep;
+    const stateSuffix = sep + 'state.json';
     for (const entry of entries(runs)) {
       if (!entry.isDirectory()) continue;
-      const run = readJsonSafe(join(runs, entry.name, 'state.json'));
-      if (run?.host_conversation_id !== conversationId) continue;
-      const result = run.result;
-      const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
-      addReceipt(tokens, result?.served_model || result?.model || run.model, run.cli, usage);
+      collect(runPrefix + entry.name + stateSuffix, `run/${entry.name}`, (sum, run) => {
+        if (run.host_conversation_id === conversationId) {
+          const result = run.result;
+          const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
+          addReceipt(sum, result?.served_model || result?.model || run.model, run.cli, usage);
+        }
+        return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(run.state);
+      });
     }
     for (const entry of entries(sessions)) {
       if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('exec-')) continue;
-      const session = readJsonSafe(join(sessions, entry.name));
-      if (!session || (session.mode ?? (entry.name.startsWith('consult-') && 'consult')) !== 'consult') continue;
-      addConsult(tokens, session, conversationId);
+      collect(join(sessions, entry.name), `session/${entry.name}`, (sum, session) => {
+        if ((session.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult') addConsult(sum, session, conversationId);
+        return true;
+      });
     }
+    if (changed || Object.keys(files).length !== Object.keys(prior.files ?? {}).length) saveCache(cachePath + '.receipts.json', files);
+    lastHost = { cachePath, transcript, files };
   }
   return tokens;
 }
