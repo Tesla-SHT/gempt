@@ -119,7 +119,7 @@ export async function validatePluginBundle(staged, nodeBin, env = process.env, {
     'hooks.json', 'mcp_config.json', 'rules/AGENTS.md',
     'skills/gempt/SKILL.md', 'runtime/bin/gempt.mjs', 'runtime/core/assets/workload.json',
     `runtime/core/${LAUNCHER_PATH}`,
-    'sidecars/gempt_live/sidecar.json', 'sidecars/gempt_live/main.mjs',
+    'sidecars/gempt_live/sidecar.json', 'sidecars/gempt_live/main.mjs', 'sidecars/gempt_live/policy-conversation.mjs',
     ...['index.html', 'styles.css', 'app.js'].map((file) => `runtime/core/assets/http-ui/${file}`)]) {
     if (!statSync(join(staged, file), { throwIfNoEntry: false })?.isFile() || !statSync(join(staged, file)).size) {
       throw new Error(`Missing or empty Antigravity plugin asset: ${file}`);

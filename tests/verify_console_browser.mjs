@@ -305,7 +305,8 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     sidecarChild = spawn(process.execPath, [entry], { windowsHide: true, cwd: dirname(entry), env: { ...env,
       GEMPT_MAGPIE_PLUGIN_PORT: String(consoleServer.port),
       GEMPT_AGY_PLUGIN_DIR: join(root, 'client plugins', 'gempt'), GEMPT_BIN_DIR: join(root, 'commands with spaces'),
-      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:0', ANTIGRAVITY_CSRF_TOKEN: 'fixture', ANTIGRAVITY_CONVERSATION_ID: host,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:0', ANTIGRAVITY_CSRF_TOKEN: 'fixture',
+      ANTIGRAVITY_PROJECT_ID: 'browser-project', ANTIGRAVITY_CONVERSATION_ID: process.argv.includes('--scope-profiles') ? '' : host,
       ANTIGRAVITY_AGENTAPI_EXE: agentApi,
       ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken }, stdio: ['ignore', 'pipe', 'inherit'] });
     const [line] = await once(createInterface({ input: sidecarChild.stdout }), 'line', { signal: AbortSignal.timeout(5000) });
@@ -432,6 +433,17 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
         await new Promise(resolve => { window.releaseGlobal = resolve; });
         return buffered;
       };` });
+    await open(standaloneUrl + '&conversationId=' + host, 1440, 900, false);
+    await click('tab-overview');
+    await ui("!$('policy-scope').disabled && $('policy-scope').value === 'conversation'");
+    await setTier('opus');
+    await until(() => state().conversation_bindings?.[host]?.overrides?.routing_policy?.default_tier === 'opus', 'HTTP scoped tier');
+    await change('policy-scope', 'global');
+    await ui("!$('default-tier').disabled && $('default-tier').value === 'sonnet'");
+    await change('policy-scope', 'conversation');
+    await ui("!$('policy-reset').disabled && !$('policy-reset').hidden");
+    await click('policy-reset');
+    await until(() => !state().conversation_bindings?.[host], 'HTTP scoped reset');
     for (const width of [390, 1440]) {
       await open(url + '/native-host?opaque', width, 900, true);
       await click('tab-overview');

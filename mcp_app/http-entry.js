@@ -85,7 +85,7 @@ if (document.documentElement.hasAttribute("data-sidecar")) {
   }
 } else {
   const apiKey = document.querySelector('meta[name="gempt-key"]')?.content;
-  const transport = createHttpTransport(apiKey);
+  const transport = createHttpTransport(apiKey, fetch, () => new URLSearchParams(location.search).get('conversationId'));
   if (apiKey) {
     if (self.origin === 'null') {
       transport.installPage = new URL('.', location.href).href;

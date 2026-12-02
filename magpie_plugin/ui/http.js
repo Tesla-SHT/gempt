@@ -8,7 +8,7 @@ const actionPaths = {
   interrupt_run: ({ run_id }) => `runs/${encodeURIComponent(run_id)}/interrupt`,
 };
 
-export function createHttpTransport(apiKey, fetchPage = fetch) {
+export function createHttpTransport(apiKey, fetchPage = fetch, conversation = () => null) {
   let reloadingForAuth = false;
 
   async function request(path, { signal, body, csv = false, confirmSettings = false } = {}) {
@@ -38,12 +38,26 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
     return data;
   }
 
+  function readPolicy(path, { scope, ...options } = {}, params = {}) {
+    const query = new URLSearchParams(params);
+    if (scope) query.set('scope', scope);
+    const id = conversation();
+    if (id) query.set('conversationId', id);
+    return request(path + (query.size ? '?' + query : ''), options);
+  }
+
+  function writePolicy(path, body) {
+    const id = conversation();
+    return request(path, { body: id ? { ...body, conversationId: id } : body, confirmSettings: true });
+  }
+
   return {
-    getState: ({ scope, ...options } = {}) => request('overview' + (scope ? '?' + new URLSearchParams({ scope }) : ''), options),
-    getSummary: ({ scope, ...options } = {}) => request('summary' + (scope ? '?' + new URLSearchParams({ scope }) : ''), options),
+    conversation,
+    getState: options => readPolicy('overview', options),
+    getSummary: options => readPolicy('summary', options),
     getMagpieStatus: (force) => request(`magpie-status${force ? '?force=1' : ''}`),
     getRunState: (options) => request('active-runs', options),
-    getRatio: (range, { scope, ...options } = {}) => request(`token-ratio?${new URLSearchParams(scope ? { range, scope } : { range })}`, options),
+    getRatio: (range, options) => readPolicy('token-ratio', options, { range }),
     live(operation, args, options) {
       if (operation === 'runs' || operation === 'stream') {
         return request(`live/${operation}?${new URLSearchParams(args)}`, options);
@@ -61,13 +75,12 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
       }
       return request(`swarm/${operation}`, { ...options, body: args });
     },
-    changeProfile: body => request('profiles', { body, confirmSettings: true }),
-    saveSettings(settings) {
-      return request('settings', { body: settings, confirmSettings: true });
-    },
+    changeProfile: body => writePolicy('profiles', body),
+    saveSettings: settings => writePolicy('settings', settings),
     runAction(action, args = {}) {
       const path = actionPaths[action];
-      return request(typeof path === 'function' ? path(args) : path, { body: args, confirmSettings: action === 'tier' });
+      if (action === 'tier') return writePolicy(path, args);
+      return request(typeof path === 'function' ? path(args) : path, { body: args });
     },
     listActivity(kind, query, options) {
       return request(`${kind}?${new URLSearchParams(query)}`, { ...options, csv: query.format === 'csv' });

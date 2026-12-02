@@ -86,6 +86,8 @@
   });
 
   const query = new URLSearchParams();
+  const conversationId = new URLSearchParams(location.search).get('conversationId');
+  if (conversationId) query.set('conversationId', conversationId);
   query.set('theme', theme);
   query.set('lang', lang);
   query.set('_', String(Date.now()));

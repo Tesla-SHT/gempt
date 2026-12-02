@@ -467,6 +467,19 @@ test('npm pack dry run includes the MIT license and Live bundle and excludes loc
   assert.ok(!existsSync(join(REPO_ROOT, 'mcp_app', 'node_modules')));
 });
 
+test('Magpie launcher retains an explicit conversation across proxy and loopback redirects', async () => {
+  const script = readFileSync(join(REPO_ROOT, 'magpie_plugin/page/boot.js'), 'utf8');
+  for (const service of [undefined, 'https://magpie.invalid/service/gempt/?prefix=1']) {
+    let target;
+    await runInNewContext(script, { window: { magpie: { service } }, URLSearchParams,
+      document: { documentElement: {}, getElementById: () => null }, setTimeout: () => 0,
+      location: { search: '?conversationId=a%2Fb&token=private', hostname: 'localhost', replace: url => { target = new URL(url); } } });
+    assert.equal(target.searchParams.get('conversationId'), 'a/b');
+    assert.equal(target.searchParams.has('token'), false);
+    if (service) assert.equal(target.searchParams.get('prefix'), '1');
+  }
+});
+
 test('shared Console HTTP adapter preserves relative HTTP paths and authentication', async () => {
   const { createHttpTransport } = await import('../magpie_plugin/ui/http.js');
   const html = readFileSync(join(REPO_ROOT, 'magpie_plugin', 'ui', 'index.html'), 'utf-8');

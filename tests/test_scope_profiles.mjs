@@ -13,6 +13,8 @@ import { changeProfile, hasRuntimeConfig, policySnapshot, resolveEffectiveConfig
 import { updateHostContext } from '../core/host-context.mjs';
 import { dispatchRun, waitForRun } from '../core/runs.mjs';
 import { createScopeSelection } from '../magpie_plugin/ui/form.js';
+import { createHttpTransport } from '../magpie_plugin/ui/http.js';
+import { resolvePolicyConversation } from '../plugin/sidecars/gempt_live/policy-conversation.mjs';
 import { handleTool } from '../core/mcp-server.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { initSubscriptionConfig, readRoutingSummary, resetSettings, updateSettings } from '../magpie_plugin/lib/backend.mjs';
@@ -149,6 +151,45 @@ test('preset lifecycle, reset and gateway initialization preserve unrelated bind
   assert.equal(action('apply', options).status, 400);
   assert.equal(action('reset', options).ok, true);
   assert.deepEqual(policySnapshot(resolveEffectiveConfig(f.read(), a)), policySnapshot(f.read()));
+});
+
+test('project sidecars bind policy only to explicit conversations verified by the host', () => {
+  const app = { config: { projectId: 'project' }, getConversationMetadata(id) {
+    if (id === a) return { response: { conversationMetadata: { metadata: { projectId: 'project' } } } };
+    if (id === b) return { response: { conversation_metadata: { metadata: { project_id: 'project' } } } };
+    if (id === 'other') return { response: { conversationMetadata: { metadata: { projectId: 'elsewhere' } } } };
+    if (id === 'missing') return {};
+    throw new Error('lookup failed');
+  } };
+  assert.equal(resolvePolicyConversation(app, null), null);
+  for (const id of [a, b]) assert.equal(resolvePolicyConversation(app, id), id);
+  for (const id of ['other', 'missing', 'unavailable', 1]) {
+    assert.throws(() => resolvePolicyConversation(app, id), { status: 409 });
+  }
+  assert.throws(() => resolvePolicyConversation({ ...app, config: {} }, a), { status: 409 });
+  app.config.conversationId = a;
+  assert.equal(resolvePolicyConversation(app), a);
+  assert.throws(() => resolvePolicyConversation(app, b), { status: 409 });
+});
+
+test('the HTTP console binds policy reads and writes to the explicit page conversation', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url } });
+  const transport = createHttpTransport(null, async (path, { method = 'GET', body }) => {
+    const result = await dispatchPageApi({ method, url: new URL(path, 'http://localhost'), readBody: () => JSON.parse(body) }, f);
+    return Response.json(result.body, { status: result.status });
+  }, () => a);
+  await transport.saveSettings({ work_split: 'assist', scope: 'conversation' });
+  await transport.runAction('tier', { tier: 'fable', scope: 'conversation' });
+  await transport.changeProfile({ action: 'save', label: 'Scoped', scope: 'conversation' });
+  for (const state of [await transport.getState(), await transport.getSummary(), await transport.getRatio('24h')]) {
+    assert.equal(state.settings_scope ?? state.scope, 'conversation');
+    assert.equal(state.effective_policy.routing_policy.work_split, 'assist');
+    assert.equal(state.effective_policy.routing_policy.default_tier, 'fable');
+  }
+  const global = await transport.getSummary({ scope: 'global' });
+  assert.equal(global.can_scope_conversation, true);
+  assert.equal(global.effective_policy.routing_policy.work_split, 'balanced');
 });
 
 test('page endpoints and the sidecar API expose scoped summaries without leaking global credentials', async t => {

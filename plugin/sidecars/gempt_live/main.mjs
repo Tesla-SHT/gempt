@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolvePolicyConversation } from './policy-conversation.mjs';
 
 const bundledRuntime = new URL('../../runtime/', import.meta.url);
 const runtime = existsSync(bundledRuntime) ? bundledRuntime : new URL('../../../', import.meta.url);
@@ -141,13 +142,7 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey:
     const url = new URL(path, 'http://localhost/');
     const rawPath = path.slice(1).split('?', 1)[0];
     const policyRoute = /^\/api\/(overview|summary|token-ratio|state|settings|tier|profiles)$/.test(url.pathname);
-    const trustedConversation = app.config.conversationId || null;
-    if (policyRoute && conversationId && trustedConversation !== conversationId) {
-      return new Response(JSON.stringify({ error: 'Conversation binding changed.' }), {
-        status: 409, contentType: 'application/json', headers: apiHeaders,
-      });
-    }
-    const activeConversation = policyRoute ? trustedConversation : typeof conversationId === 'string' && conversationId
+    const activeConversation = policyRoute ? resolvePolicyConversation(app, conversationId) : typeof conversationId === 'string' && conversationId
       ? conversationId : app.config.conversationId || null;
     // The SDK has checked its token. A gateway can supply that token itself,
     // so every write also requires proof that the caller could read our page.
@@ -197,6 +192,7 @@ const sessionsDir = resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR);
 const stopMonitor = startSwarmMonitor({ sessionsDir, dispatchAlert: (id) => routeBoardDeliveries(id, { sessionsDir }) });
 const watchedFiles = [
   fileURLToPath(import.meta.url),
+  fileURLToPath(new URL('policy-conversation.mjs', import.meta.url)),
   fileURLToPath(new URL('sidecar.json', import.meta.url)),
   fileURLToPath(new URL('magpie_plugin/lib/page-api.mjs', runtime)),
   fileURLToPath(new URL('core/assets/http-ui/app.js', runtime)),
