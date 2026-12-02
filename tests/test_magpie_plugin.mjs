@@ -3677,6 +3677,21 @@ test('token-ratio status uses exact uncached shares, inclusive bands and a 20k f
   }
 });
 
+test('host fresh ratio survives same-inode truncation and regrowth between reads', async t => {
+  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'gempt-regrow-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcriptPath = join(root, 'transcript.jsonl');
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(sessionsDir);
+  const row = input_tokens => JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini', input_tokens }) + '\n';
+  const fresh = () => readHostFreshRatio('one', { transcriptPath, sessionsDir }).gemini_fresh_tokens;
+  writeFileSync(transcriptPath, row(1000));
+  assert.equal(fresh(), 1000);
+  writeFileSync(transcriptPath, row(9000) + row(2000));
+  assert.equal(fresh(), 11000);
+});
+
 test('token-ratio host feedback uses only the host transcript and linked run and consult receipts', async (t) => {
   const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
   const root = mkdtempSync(join(tmpdir(), 'gempt-host-fresh-'));
