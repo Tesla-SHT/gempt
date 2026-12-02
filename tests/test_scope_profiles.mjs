@@ -153,23 +153,49 @@ test('preset lifecycle, reset and gateway initialization preserve unrelated bind
   assert.deepEqual(policySnapshot(resolveEffectiveConfig(f.read(), a)), policySnapshot(f.read()));
 });
 
-test('project sidecars bind policy only to explicit conversations verified by the host', () => {
-  const app = { config: { projectId: 'project' }, getConversationMetadata(id) {
-    if (id === a) return { response: { conversationMetadata: { metadata: { projectId: 'project' } } } };
-    if (id === b) return { response: { conversation_metadata: { metadata: { project_id: 'project' } } } };
-    if (id === 'other') return { response: { conversationMetadata: { metadata: { projectId: 'elsewhere' } } } };
-    if (id === 'missing') return {};
-    throw new Error('lookup failed');
+test('shared sidecars cache verified host conversations independently of the synthetic project', t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const calls = [];
+  const app = { config: { projectId: 'sidecar-gempt-live' }, getConversationMetadata(id) {
+    calls.push(id);
+    if (id === b) return { response: { conversation_metadata: { metadata: { project_id: 'workspace-b' } } } };
+    return { response: { conversationMetadata: { metadata: { projectId: 'workspace-a' } } } };
   } };
-  assert.equal(resolvePolicyConversation(app, null), null);
-  for (const id of [a, b]) assert.equal(resolvePolicyConversation(app, id), id);
-  for (const id of ['other', 'missing', 'unavailable', 1]) {
+  assert.equal(resolvePolicyConversation(app), null);
+  for (const id of [a, b, a, b]) assert.equal(resolvePolicyConversation(app, id), id);
+  assert.deepEqual(calls, [a, b]);
+  now += 5 * 60_000;
+  assert.equal(resolvePolicyConversation(app, a), a);
+  assert.deepEqual(calls, [a, b, a]);
+  for (let index = 0; index < 128; index++) resolvePolicyConversation(app, 'other-' + index);
+  resolvePolicyConversation(app, a);
+  assert.equal(calls.filter(id => id === a).length, 3);
+  const callsBeforePin = calls.length;
+  app.config.conversationId = b;
+  assert.equal(resolvePolicyConversation(app), b);
+  assert.equal(resolvePolicyConversation(app, b), b);
+  assert.throws(() => resolvePolicyConversation(app, a), { status: 409 });
+  assert.equal(calls.length, callsBeforePin);
+});
+
+test('malformed IDs, failed host lookups and missing metadata cannot bind a shared sidecar', () => {
+  let calls = 0;
+  const app = { config: {}, getConversationMetadata(id) {
+    calls++;
+    if (id === 'unknown') throw new Error('not found');
+    if (id === 'missing') return { response: { conversationMetadata: {} } };
+    const metadata = { empty: {}, array: [], string: 'bad', error: { projectId: 'workspace' } }[id];
+    return { error: id === 'error' ? 'lookup failed' : undefined, response: { conversationMetadata: { metadata } } };
+  } };
+  for (const id of [null, '', '   ', '-option', ' --option', 'line\nbreak', 1]) {
     assert.throws(() => resolvePolicyConversation(app, id), { status: 409 });
   }
-  assert.throws(() => resolvePolicyConversation({ ...app, config: {} }, a), { status: 409 });
-  app.config.conversationId = a;
-  assert.equal(resolvePolicyConversation(app), a);
-  assert.throws(() => resolvePolicyConversation(app, b), { status: 409 });
+  assert.equal(calls, 0);
+  for (const id of ['unknown', 'unknown', 'missing', 'empty', 'array', 'string', 'error']) {
+    assert.throws(() => resolvePolicyConversation(app, id), { status: 409 });
+  }
+  assert.equal(calls, 7);
 });
 
 test('the HTTP console binds policy reads and writes to the explicit page conversation', async t => {

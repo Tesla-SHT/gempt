@@ -306,7 +306,7 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
       GEMPT_MAGPIE_PLUGIN_PORT: String(consoleServer.port),
       GEMPT_AGY_PLUGIN_DIR: join(root, 'client plugins', 'gempt'), GEMPT_BIN_DIR: join(root, 'commands with spaces'),
       ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:0', ANTIGRAVITY_CSRF_TOKEN: 'fixture',
-      ANTIGRAVITY_PROJECT_ID: 'browser-project', ANTIGRAVITY_CONVERSATION_ID: process.argv.includes('--scope-profiles') ? '' : host,
+      ANTIGRAVITY_PROJECT_ID: 'sidecar-gempt-live', ANTIGRAVITY_CONVERSATION_ID: process.argv.includes('--scope-profiles') ? '' : host,
       ANTIGRAVITY_AGENTAPI_EXE: agentApi,
       ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken }, stdio: ['ignore', 'pipe', 'inherit'] });
     const [line] = await once(createInterface({ input: sidecarChild.stdout }), 'line', { signal: AbortSignal.timeout(5000) });
@@ -444,6 +444,8 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     await ui("!$('policy-reset').disabled && !$('policy-reset').hidden");
     await click('policy-reset');
     await until(() => !state().conversation_bindings?.[host], 'HTTP scoped reset');
+    await open(url + sidecarPrefix + '/?token=' + sidecarToken + '#overview', 1440, 900, false);
+    await ui("!$('default-tier').disabled && $('policy-scope').disabled && $('policy-scope').value === 'global'");
     for (const width of [390, 1440]) {
       await open(url + '/native-host?opaque', width, 900, true);
       await click('tab-overview');

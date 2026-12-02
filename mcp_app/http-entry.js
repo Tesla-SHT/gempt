@@ -57,7 +57,7 @@ function mountSidecar() {
         headers: opaque ? { "Content-Type": "text/plain" } : {
           "Content-Type": "application/json", ...(!bridge?.fetch && token ? { "X-Sidecar-Token": token } : {}),
         },
-        body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId: conversation(),
+        body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId: conversation() ?? undefined,
           settingsKey: body === undefined ? undefined : settingsKey,
           workspaceUris: (path.startsWith("./api/live/") || path.startsWith("./api/swarm/")) ? workspaceUris : undefined }),
       });
