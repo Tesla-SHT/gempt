@@ -419,12 +419,21 @@ export function buildBoardWaitCommand(swarmId, { since = 0, mentionsOnly = true,
   return formatWaitInvocation(parts.join(' '), env);
 }
 
+export function nextPollDelay(previousMs, changed) {
+  return changed || !previousMs ? 150 : Math.min(previousMs * 2, 600);
+}
+
 export async function waitForRuns(runIds, {
-  waitAll = false, timeoutSec, sessionsDir, env, configPath, pollInterval = 0.25, shouldReturn,
+  waitAll = false, timeoutSec, sessionsDir, env, configPath, pollInterval, pollIntervalMs, shouldReturn,
+  heartbeatSec, staleSec,
 } = {}) {
   const ids = normalizeRunIds(runIds);
   if (timeoutSec != null && !Number.isFinite(timeoutSec) && timeoutSec !== Infinity) throw new Error('Invalid wait timeout.');
   const deadline = timeoutSec == null ? Infinity : performance.now() + timeoutSec * 1000;
+  const fixedMs = pollIntervalMs ?? (pollInterval === undefined ? undefined : pollInterval * 1000);
+  const monitorMs = Math.min(heartbeatSec || Infinity, staleSec || Infinity) * 1000;
+  let delayMs = fixedMs;
+  let previousActivity;
   while (true) {
     const runs = Object.fromEntries(await Promise.all(ids.map(async (id) =>
       [id, await refreshRun(readRun(id, sessionsDir), { sessionsDir, env, configPath })])));
@@ -433,7 +442,15 @@ export async function waitForRuns(runIds, {
     const remaining = deadline - performance.now();
     const snapshot = { ready, active, runs };
     if (shouldReturn?.(snapshot) || (waitAll ? !active.length : ready.length) || remaining <= 0) return snapshot;
-    await sleep(Math.min(pollInterval * 1000, remaining));
+    if (fixedMs === undefined) {
+      const activity = JSON.stringify(ids.map(id => {
+        const journal = statSync(join(runDirectory(id, sessionsDir), 'events.jsonl'), { throwIfNoEntry: false });
+        return [runs[id].state, runs[id].progress?.phase, journal?.ino, journal?.size];
+      }));
+      delayMs = nextPollDelay(delayMs, activity !== previousActivity);
+      previousActivity = activity;
+    }
+    await sleep(Math.min(delayMs, monitorMs, deadline - performance.now()));
   }
 }
 

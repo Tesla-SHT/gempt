@@ -12,7 +12,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
+import timers, { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
@@ -2192,6 +2192,72 @@ test('expired queued claims release occupancy, but old active sessions still pro
   assert.equal(readFileSync(file, 'utf8'), queued);
   assert.equal(listActiveRoster({ ...f, sessionId }).length, 0);
   assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [worktree], kept: [] });
+});
+
+function recordPollDelays(t, onSleep) {
+  const delays = [];
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const timer = t.mock.method(timers, 'setTimeout', async delay => {
+    delays.push(delay);
+    assert.ok(delays.length <= 20, 'wait did not finish');
+    now += delay;
+    await onSleep?.(delays.length);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    timer.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return delays;
+}
+
+for (const [mode, options, fixed] of [
+  ['adaptive', {}, undefined], ['fixed milliseconds', { pollIntervalMs: 7 }, 7], ['fixed seconds', { pollInterval: .011 }, 11],
+]) {
+  test(`run wait polling (${mode}) handles idle polls, state, phase and journal activity`, async t => {
+    const f = fixture(t);
+    const id = 'a'.repeat(32);
+    state(f, id, { state: 'queued', pid: process.pid });
+    const delays = recordPollDelays(t, count => {
+      if (count === 4) state(f, id, { state: 'running', pid: process.pid });
+      if (count === 6) state(f, id, { state: 'running', pid: process.pid, progress: { phase: 'testing' } });
+      if (count === 8) appendFileSync(join(runDirectory(id, f.sessionsDir), 'events.jsonl'), '{}\n');
+      if (count === 10) state(f, id, { state: 'finished' });
+    });
+    const result = await waitForRuns(id, { ...f, ...options });
+    assert.deepEqual(result.ready, [id]);
+    assert.deepEqual(delays, fixed ? Array(10).fill(fixed) : [150, 300, 600, 600, 150, 300, 150, 300, 150, 300]);
+  });
+}
+
+for (const pollIntervalMs of [undefined, 7]) {
+  test(`board wait polling (${pollIntervalMs ?? 'adaptive'}) handles idle polls, head and roster changes`, async t => {
+    const f = fixture(t);
+    const swarmId = 'board-backoff';
+    await upsertWorker(swarmId, { name: 'alpha', state: 'working' }, f);
+    const delays = recordPollDelays(t, async count => {
+      if (count === 4) await postBoardMessage(swarmId, { from: 'alpha', text: 'Still working' }, f);
+      if (count === 6) await upsertWorker(swarmId, { name: 'beta', state: 'working' }, f);
+      if (count === 8) await postBoardMessage(swarmId, { from: 'alpha', text: '@coordinator ready' }, f);
+    });
+    const result = await waitForBoard(swarmId, { ...f, pollIntervalMs });
+    assert.equal(result.messages.at(-1).text, '@coordinator ready');
+    assert.deepEqual(delays, pollIntervalMs ? Array(8).fill(pollIntervalMs) : [150, 300, 600, 600, 150, 300, 150, 300]);
+  });
+}
+
+test('board and run polling bound sleep by the heartbeat and remaining timeout', async t => {
+  const f = fixture(t);
+  const swarmId = 'bounded-wait';
+  const id = 'b'.repeat(32);
+  await ensureSwarm({ swarmId, cwd: f.cwd, sessionsDir: f.sessionsDir });
+  state(f, id, { state: 'running', pid: process.pid });
+  const delays = recordPollDelays(t);
+  await waitForBoard(swarmId, { ...f, heartbeatSec: .2, timeoutMs: 480 });
+  assert.deepEqual(delays.splice(0), [150, 200, 130]);
+  await waitForRuns(id, { ...f, heartbeatSec: .2, timeoutSec: .48 });
+  assert.deepEqual(delays, [150, 200, 130]);
 });
 
 test('wait batch returns the first ready run or waits for all and keeps waiting_gemini ready', async (t) => {

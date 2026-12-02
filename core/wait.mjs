@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { buildReplyCommand, changedFiles, compactRunReceipt, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
+import { buildReplyCommand, changedFiles, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
 import { visitJournal } from './run-journal.mjs';
@@ -158,16 +158,19 @@ function isAttentionWorker(worker) {
 }
 
 export async function waitForBoard(swarmId, {
-  since = 0, allMessages = false, channel, sessionsDir, pollIntervalMs = 200, timeoutMs = Infinity,
+  since = 0, allMessages = false, channel, sessionsDir, pollIntervalMs, timeoutMs = Infinity,
   heartbeatSec = HEARTBEAT_SEC, staleSec = STALE_SEC,
 } = {}) {
   const after = Math.max(0, Math.trunc(Number(since) || 0));
   const deadline = Number.isFinite(timeoutMs) ? performance.now() + timeoutMs : Infinity;
   const monitor = waitMonitor(heartbeatSec, staleSec, sessionsDir);
+  const monitorMs = Math.min(heartbeatSec || Infinity, staleSec || Infinity) * 1000;
   const db = await openSwarmDb(sessionsDir);
   try {
     const initialRoster = await listRoster(swarmId, { includeKilled: false, db });
     const initialSig = rosterSignature(initialRoster);
+    let previousRoster = initialRoster;
+    let delayMs = pollIntervalMs;
     let previousHead = -1, previousSig, history = [], channels = [];
     const lastPostByWorker = new Map();
     const questionsBySeq = new Map();
@@ -230,7 +233,8 @@ export async function waitForBoard(swarmId, {
       const attention = roster.some(isAttentionWorker);
       const anyWorking = roster.some((w) => w.state === 'working');
       const sig = rosterSignature(roster);
-      if (boardChanged || sig !== previousSig) {
+      const changed = boardChanged || sig !== previousSig;
+      if (changed) {
         system_attention = detectSystemAttention(null, roster, history, channels);
         previousSig = sig;
       }
@@ -255,7 +259,13 @@ export async function waitForBoard(swarmId, {
           ...(stalls.size ? { ...stalls.values().next().value } : {}),
         };
       }
-      await sleep(Math.max(10, Math.min(pollIntervalMs, (heartbeatSec || Infinity) * 1000, remaining)));
+      if (pollIntervalMs === undefined) {
+        const rosterUpdated = roster.some((worker, index) => worker.updated_at !== previousRoster[index]?.updated_at
+          || worker.board_capable !== previousRoster[index]?.board_capable);
+        delayMs = nextPollDelay(delayMs, changed || rosterUpdated);
+        previousRoster = roster;
+      }
+      await sleep(Math.min(delayMs, monitorMs, remaining));
     }
   } finally {
     db.close();
@@ -328,7 +338,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     const monitor = wait ? waitMonitor(heartbeatSec, staleSec, sessionsDir) : null;
     let stalls = new Map();
     const result = await waitForRuns(ids, { waitAll, sessionsDir, timeoutSec: wait ? undefined : 0,
-      pollInterval: Math.max(0.01, Math.min(0.25, heartbeatSec || Infinity, staleSec || Infinity)),
+      heartbeatSec, staleSec,
       shouldReturn: monitor && (({ runs }) => {
         const entries = Object.entries(runs);
         stalls = monitor.inspect(entries.map(([id, record]) => ({ label: id, record })));
