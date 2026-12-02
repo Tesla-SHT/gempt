@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
-import { WORKLOAD } from './assets.mjs';
+import { turnFreshControl, turnQuotas } from './host-fresh.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
@@ -805,7 +805,13 @@ export async function dispatchRun(args, {
           const state = readJsonSafe(statePath) || {};
           const turn = state.turn_key || 'initial';
           const runIds = state.assist_dispatch?.turn === turn ? state.assist_dispatch.run_ids || [] : [];
-          if (runIds.length >= WORKLOAD.profiles.assist.quotas.inspect_runs) {
+          const control = turnFreshControl(hostId, state, { sessionsDir: sessions, profile: workSplit });
+          const limit = turnQuotas(control, state.fresh_bypass_turn === turn).inspect_runs;
+          if (limit === 0) {
+            atomicJson(statePath, state);
+            throw runError('[GemPT Assist] GPT fresh share exceeds 20%. Use a focused gpt_ask or inspect locally this turn.', 409);
+          }
+          if (runIds.length >= limit) {
             throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
           }
           atomicJson(statePath, { ...state, assist_dispatch: { turn, run_ids: [...runIds, id] } });

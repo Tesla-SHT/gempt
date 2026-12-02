@@ -10,12 +10,14 @@ const [
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
+  { turnFreshControl, turnQuotas },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
   import(`${runtime}core/host-context.mjs`),
   import(`${runtime}core/state.mjs`),
   import(`${runtime}core/config.mjs`),
   import(`${runtime}core/workspace-cwd.mjs`),
+  import(`${runtime}core/host-fresh.mjs`),
 ]);
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
@@ -47,18 +49,18 @@ function gemptCliDispatch(command) {
     args = words.slice(2);
   } else return null;
   const [subcommand, action, subaction] = args;
-  if (subcommand === 'run') {
+  if (subcommand === 'run' || subcommand === 'ask') {
     const input = {};
     for (let index = 1; index < args.length; index++) {
       const flag = /^--([^=]+)(?:=(.*))?$/.exec(args[index]);
       if (!flag || ['json', 'help'].includes(flag[1])) continue;
       const value = flag[2] ?? args[++index];
       if (flag[1] === 'host') input.host_conversation_id = value;
+      if (flag[1] === 'tier') input.tier = value;
       if (flag[1] === 'access' || flag[1] === 'workspace') input[flag[1]] = value;
     }
-    return ['gpt_run', input];
+    return [subcommand === 'ask' ? 'gpt_ask' : 'gpt_run', input];
   }
-  if (subcommand === 'ask') return ['gpt_ask', {}];
   if (subcommand === 'swarm') return ['gpt_swarm', { action }];
   if (subcommand === 'board' && action === 'swarm') return ['gpt_swarm', { action: subaction }];
   return null;
@@ -298,6 +300,7 @@ function updateTurn(state, payload, event, promptHash) {
     state.explore_count = 0;
     state.cmd_count = 0;
     state.inspect_run_count = 0;
+    state.non_chore_ask_count = 0;
     delete state.fresh_note_shown;
   }
   if (promptHash) state.prompt_hash = promptHash;
@@ -438,7 +441,7 @@ export async function handle(payload) {
   }
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
   const ordinary = getWorkSplit(cfg);
-  const quotas = WORKLOAD.profiles[ordinary].quotas;
+  let quotas = WORKLOAD.profiles[ordinary].quotas;
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
   const concurrency = getConcurrency(cfg);
@@ -458,11 +461,17 @@ export async function handle(payload) {
   const userInput = String(payload.lastUserInput || '');
   const bypass = override.test(userInput);
   const promptHash = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
+  const freshOptions = { profile: ordinary, transcriptPath: payload.transcriptPath };
   if (['PreInvocation', 'PreToolUse'].includes(hookEventName)) {
     const active = parallelOverride.test(userInput);
     await updateState(conversationId, (state) => {
       if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
       const key = updateTurn(state, payload, hookEventName, promptHash);
+      if (conversationId && !isWorker) {
+        const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
+        if (bypass) state.fresh_bypass_turn = key;
+        quotas = turnQuotas(control, state.fresh_bypass_turn === key);
+      }
       if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
         state.parallel_bypass = { active, turn_key: promptHash, at: now() };
       }
@@ -486,15 +495,20 @@ export async function handle(payload) {
       if (!policy.allowed) return { decision: 'deny', reason: policy.reason };
     }
     const inspectRuns = dispatches.filter(([dispatch, params]) => dispatch === 'gpt_run' && params.access === 'inspect').length;
-    if (inspectRuns && quotas.inspect_runs !== null) {
+    const asks = quotas.non_chore_asks == null ? 0 : dispatches.filter(([dispatch, params]) => dispatch === 'gpt_ask' && params.tier !== 'chore').length;
+    if ((inspectRuns && quotas.inspect_runs !== null) || asks) {
       if (!conversationId) return { decision: 'deny', reason: '[GemPT Assist] Provide host_conversation_id for the per-turn inspect allowance.' };
-      const allowed = await updateState(conversationId, (state) => {
-        const count = (state.inspect_run_count || 0) + inspectRuns;
-        if (count > quotas.inspect_runs) return false;
-        state.inspect_run_count = count;
-        return true;
+      const denied = await updateState(conversationId, (state) => {
+        const inspections = (state.inspect_run_count || 0) + inspectRuns;
+        const consults = (state.non_chore_ask_count || 0) + asks;
+        if (inspectRuns && inspections > quotas.inspect_runs) return 'inspect';
+        if (asks && consults > quotas.non_chore_asks) return 'ask';
+        state.inspect_run_count = inspections;
+        state.non_chore_ask_count = consults;
+        return 'allowed';
       }, { requirePersistence: true });
-      if (!allowed) return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Inspect allowance used. For 1–5 known files use synchronous gpt_ask(file_paths) for compact findings and line references.` };
+      if (denied === 'ask') return { decision: 'deny', reason: '[GemPT Assist] GPT fresh share exceeds 25%. Use one focused consult this turn. Continue locally or use tier="chore" for cleanup.' };
+      if (denied !== 'allowed') return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Inspect allowance used. For 1–5 known files use synchronous gpt_ask(file_paths) for compact findings and line references.` };
     }
     if (gemptTools.has(toolName)) {
       const parentId = text(toolInput?.host_conversation_id);
@@ -592,7 +606,11 @@ export async function handle(payload) {
     return true;
   };
   if (hookEventName === 'SessionStart') {
-    if (!await updateState(conversationId, rememberRouting)) return {};
+    if (!await updateState(conversationId, state => {
+      if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
+      if (conversationId && !isWorker) turnFreshControl(conversationId, state, freshOptions);
+      return rememberRouting(state);
+    })) return {};
     if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
     if (ordinary === 'assist') {
       return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''}).\n`
@@ -627,12 +645,11 @@ export async function handle(payload) {
       }
     }
     if (hookEventName === 'PreInvocation' && conversationId && !isWorker && ordinary !== 'gemini' && !state.fresh_note_shown) {
-      const { readHostFreshRatio } = await import(`${runtime}core/host-fresh.mjs`);
-      const ratio = readHostFreshRatio(conversationId, { sessionsDir: resolveSessionsDir(), brainDir: process.env.GEMPT_AGY_BRAIN_DIR,
-        transcriptPath: payload.transcriptPath, configPath, profile: ordinary });
-      if (ratio.combined_fresh >= 20_000 && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
+      const ratio = state.fresh_control;
+      if (ratio && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
         state.fresh_note_shown = true;
-        result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.actual_gpt_share}% (${ratio.status}, target ${ratio.target_gpt_share}%). Never dispatch solely to pad metrics.`));
+        const advice = ordinary === 'assist' && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
+        result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).${advice} Never dispatch solely to pad metrics.`));
       }
     }
     return result;

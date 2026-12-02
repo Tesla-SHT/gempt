@@ -75,12 +75,11 @@ function addConsult(tokens, session, host) {
   }
 }
 
-export function readHostFreshRatio(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
-  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, configPath, profile } = {}) {
+function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
+  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath }) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
-    const boundPath = !transcriptPath && configPath && readJsonSafe(hookStatePath(configPath, conversationId))?.transcript_path;
-    addTranscript(tokens, transcriptPath || boundPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')), conversationId);
+    addTranscript(tokens, transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')), conversationId);
     const sessions = resolveSessionsDir(sessionsDir);
     const runs = join(sessions, 'runs');
     for (const entry of entries(runs)) {
@@ -98,6 +97,54 @@ export function readHostFreshRatio(conversationId, { sessionsDir, brainDir = pro
       addConsult(tokens, session, conversationId);
     }
   }
-  const shares = freshShares(tokens.gpt, tokens.gemini);
+  return tokens;
+}
+
+function epochRatio(tokens, profile, epoch) {
+  const since = family => epoch && epoch.profile === profile && tokens[family] >= epoch[family] ? tokens[family] - epoch[family] : tokens[family];
+  const shares = freshShares(since('gpt'), since('gemini'));
   return { scope: 'host_conversation', ...shares, ...freshTarget(profile, shares) };
+}
+
+export function readHostFreshRatio(conversationId, options = {}) {
+  const state = options.configPath && isValidSessionId(conversationId) && readJsonSafe(hookStatePath(options.configPath, conversationId));
+  const tokens = hostFreshTokens(conversationId, { ...options, transcriptPath: options.transcriptPath || state?.transcript_path });
+  return epochRatio(tokens, normalizeWorkSplit(options.profile), state?.fresh_epoch);
+}
+
+export function turnFreshControl(host, state, options, refreshWarmup = false) {
+  const { profile } = options;
+  const turn = state.turn_key || 'initial';
+  const cached = state.fresh_control;
+  if (cached?.turn === turn && cached.profile === profile
+      && !(refreshWarmup && ['warming_up', 'no_data'].includes(cached.status))) return cached;
+  const tokens = hostFreshTokens(host, { ...options, transcriptPath: options.transcriptPath || state.transcript_path });
+  const prior = state.fresh_epoch?.profile ?? normalizeWorkSplit(typeof state.routing_key === 'string' && state.routing_key.split(':')[0]);
+  if (prior && prior !== profile) {
+    state.fresh_epoch = { profile, ...tokens };
+    delete state.fresh_note_shown;
+  } else if (!state.fresh_epoch) {
+    state.fresh_epoch = { profile, gpt: 0, gemini: 0 };
+  } else {
+    for (const family of ['gpt', 'gemini']) {
+      if (tokens[family] < state.fresh_epoch[family]) state.fresh_epoch[family] = 0;
+    }
+  }
+  const ratio = epochRatio(tokens, profile, state.fresh_epoch);
+  const { status, actual_gpt_share: share, combined_fresh: total, gpt_fresh_tokens: gpt } = ratio;
+  const deep = profile === 'balanced' ? gpt * 100 < total * 35 : gpt * 100 > total * 25;
+  return state.fresh_control = { turn, profile, status, share, deep };
+}
+
+export function turnQuotas(control, bypass) {
+  const base = WORKLOAD.profiles[control.profile].quotas;
+  if (bypass) return base;
+  if (control.profile === 'balanced') {
+    if (control.status === 'under_target') return { ...base, workspace_reads: control.deep ? 0 : 1, non_metadata_commands: 0 };
+    if (control.status === 'over_target') return { ...base, workspace_reads: 4, non_metadata_commands: 2 };
+  }
+  if (control.profile === 'assist' && control.status === 'over_target') {
+    return { ...base, inspect_runs: 0, non_chore_asks: control.deep ? 1 : null };
+  }
+  return base;
 }
