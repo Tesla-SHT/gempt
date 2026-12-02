@@ -46,6 +46,18 @@ const execFileAsync = promisify(execFile);
 const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
 const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
+test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
+  const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
+  assert.equal(createHash('sha256').update(contract).digest('hex'), '37b6bce18c0151009905e186393bcd368726d3ae028e9cdae61a908172818baf');
+  const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500)', "workspace='share'", 'gempt-wait --full <run_id>'],
+    gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
+  for (const { name, description } of TOOLS) {
+    for (const hint of hints[name] ?? []) assert.ok(description.includes(hint), `${name} missing ${hint}`);
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
+  assert.ok(bytes <= 7740, `MCP schema prefix is ${bytes} bytes (limit 7740)`);
+});
+
 test('gempt version aliases print GEMPT_VERSION', async () => {
   await Promise.all(['--version', '-v', 'version'].map(async (arg) => {
     const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, arg], { timeout: 5000 });
