@@ -1436,7 +1436,7 @@ export function createExecutionTools({
           },
         });
 
-        saveWarmContext(warmScope, { text: res.text, commands: res.commands,
+        saveWarmContext(warmScope, { text: res.text, lastMessage: record.progress?.last_message, commands: res.commands,
           journalFile: join(dirname(execRunFile), 'events.jsonl'), threadId: res.threadId, turnId: res.turnId,
           paths: [...blocks.map(block => block.path), ...(record.progress?.touched_files || [])] });
 

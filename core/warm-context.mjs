@@ -82,13 +82,15 @@ function observations(commands, paths) {
   return { files, tests: tests.slice(-3) };
 }
 
-export function saveWarmContext(scope, { text = '', commands = [], paths = [], ...journal }) {
+export function saveWarmContext(scope, { text = '', lastMessage, commands = [], paths = [], ...journal }) {
   try {
     const target = location(scope);
     if (!target) return;
     const { files, tests } = observations(commands, [...paths, ...journalPaths(journal, target.cwd)]);
     const card = { head: target.head, files: [], tests, finding: '' };
-    for (const char of String(text).trim().slice(0, 500)) {
+    const report = lastMessage && text.endsWith(lastMessage) ? lastMessage : text.trim().slice(-1200);
+    const diagnosis = report.search(/^[^\n]*\b(?:root cause|diagnosis|finding)\b\s*\**:/im);
+    for (const char of report.slice(Math.max(0, diagnosis)).trim().slice(0, 500)) {
       if (bytes(card.finding + char) > 440) break;
       card.finding += char;
     }
@@ -121,6 +123,6 @@ export function readWarmContext(scope) {
     return ['## Warm Context Card', `HEAD ${card.head}. Prior observations for this workspace:`,
       ...(card.files.length ? [`Inspected or touched (repo-relative): ${card.files.map(([name]) => name).join(', ')}`] : []),
       ...card.tests.map(({ command, exit }) => `Test (exit ${exit}): ${command}`), card.finding,
-      'Use the prior finding for a targeted edit. Reopen files only for missing details and verify the current result.'].join('\n');
+      'The listed files still match their prior fingerprints. When the finding supplies the needed location and expression, edit directly without repeating the inspection. Verify the result.'].join('\n');
   } catch { return ''; }
 }

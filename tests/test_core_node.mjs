@@ -1716,7 +1716,8 @@ test('warm context persists repo-relative evidence and scopes it by host, cwd, H
   const file = join(cwd, 'readme.txt');
   const fixedTime = 1700000000;
   utimesSync(file, fixedTime, fixedTime);
-  const evidence = { text: 'The tracked value is incorrect.', commands: [
+  const lastMessage = 'Changed files: none.\nRoot cause: The tracked value is incorrect.';
+  const evidence = { text: `${'Inspecting the workspace. '.repeat(80)}\n\n${lastMessage}`, lastMessage, commands: [
     { command: "/bin/bash -lc 'nl -ba readme.txt'", exit_code: 0 },
     { command: 'node --test', exit_code: 1 }, { command: 'npm test', exit_code: null },
   ] };
@@ -1725,6 +1726,7 @@ test('warm context persists repo-relative evidence and scopes it by host, cwd, H
   assert.match(card, /project\/readme\.txt/);
   assert.match(card, /Test \(exit 1\): node --test/);
   assert.match(card, /The tracked value is incorrect/);
+  assert.doesNotMatch(card, /Inspecting the workspace/);
   assert.doesNotMatch(card, /npm test/);
   assert.equal(readWarmContext({ ...scope, hostId: 'host-b' }), '');
   assert.equal(readWarmContext({ ...scope, cwd: fixtureData.cwd }), '');
