@@ -399,6 +399,17 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   }
   const click = (id) => evaluate(`$(${JSON.stringify(id)}).click();`, true);
 
+  if (process.argv.includes('--work-split')) {
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await open(standaloneUrl, width, height, false);
+      await until(() => evaluate("return !$('token-ratio-card')?.hidden && $('work-options')?.children.length === 4 && parseFloat($('token-ratio-gpt-bar').style.width) > 0;"), 'fresh token ratio and four modes');
+      await evaluate("$('work-label').scrollIntoView({block:'start'});");
+      assert.ok(await evaluate("return [$('work-options'), $('token-ratio-card')].every(el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; });"));
+      await shot(`ui-${width}`);
+    }
+    return;
+  }
+
   const fill = (id, value) => evaluate(`const field = $(${JSON.stringify(id)});
     field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('input', { bubbles: true }));`);
 

@@ -670,6 +670,10 @@ export async function dispatchRun(args, {
         ? checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' })
         : checkWorkSplitDispatch(workSplit, 'gpt_run', args);
       if (!gate.allowed) throw new Error(gate.reason);
+      if (workSplit === 'assist' && prior && (prior.worktree_path || prior.workspace === 'share'
+          || prior.access === 'change' || prior.sandbox !== 'read-only')) {
+        throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
+      }
       if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
         sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
         cwd = resolvePath(prior.cwd || prior.worktree_path);

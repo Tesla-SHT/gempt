@@ -3057,6 +3057,15 @@ test('assist reserves one inspect per host turn across concurrent dispatches and
   writeFileSync(data.configPath, JSON.stringify(config));
   const host = 'inspect-host';
   const args = { goal: 'inspect', cwd: data.cwd, host_conversation_id: host, access: 'inspect', background: true };
+  mkdirSync(data.sessionsDir, { recursive: true });
+  for (const [sessionId, previous] of Object.entries({
+    'shared-change': { access: 'change', sandbox: 'workspace-write', worktree_path: data.cwd },
+    'shared-inspect': { access: 'inspect', sandbox: 'read-only', worktree_path: data.cwd },
+    'legacy-change': { sandbox: 'workspace-write' },
+  })) {
+    writeFileSync(join(data.sessionsDir, `${sessionId}.json`), JSON.stringify({ session_id: sessionId, cwd: data.cwd, ...previous }));
+    await assert.rejects(dispatchRun({ ...args, workspace: 'inherit', session_id: sessionId }, data), /Resume requires a read-only session/);
+  }
   const runs = await Promise.allSettled([dispatchRun(args, data), dispatchRun(args, data)]);
   const winners = runs.filter(run => run.status === 'fulfilled');
   assert.equal(winners.length, 1);
