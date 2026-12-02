@@ -14,13 +14,13 @@ Use synchronous `gpt_ask(file_paths)` for review of 1–5 known files. Give a lo
 
 1. **Node.js `>= 20.11.0`** available on `PATH`.
 2. **Magpie `>= 0.1.1340`** running locally (default `http://127.0.0.1:3425`) with a signed-in ChatGPT/Codex subscription (or API fallback configured).
-3. **Magpie-side GemPT plugin** installed — search for **GemPT** in the Magpie Plugin Marketplace or run `magpie plugin add github:yizhang-dream/gempt#v0.11.2` (`gempt` is not yet published on the npm registry) — and **Codex CLI** (`@openai/codex`) installed if you use `gpt_run` for repository execution.
+3. **Magpie-side GemPT plugin** installed — search for **GemPT** in the Magpie Plugin Marketplace or run `magpie plugin add github:Tesla-SHT/gempt#v0.11.2` (`gempt` is not yet published on the npm registry) — and **Codex CLI** (`@openai/codex`) installed if you use `gpt_run` for repository execution.
 4. **Git** on `PATH` if you use `workspace="share"` for parallel isolated worktrees.
 
 ## Install & Upgrade
 
-- **Magpie side**: install or update **GemPT** from the Magpie Plugin Marketplace, or run `magpie plugin add github:yizhang-dream/gempt#v0.11.2`.
-- **Antigravity side**: run `npx --yes github:yizhang-dream/gempt#v0.11.2 install-agy` (or build a portable bundle locally with `npm run build:agy-plugin`).
+- **Magpie side**: install or update **GemPT** from the Magpie Plugin Marketplace, or run `magpie plugin add github:Tesla-SHT/gempt#v0.11.2`.
+- **Antigravity side**: run `npx --yes github:Tesla-SHT/gempt#v0.11.2 install-agy` (or build a portable bundle locally with `npm run build:agy-plugin`).
 
 ## What This Bundle Includes
 

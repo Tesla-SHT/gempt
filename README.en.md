@@ -30,7 +30,7 @@ Search for **GemPT** directly in the Magpie Plugin Marketplace, or install from 
 
 ```bash
 # Recommended: install from the GitHub release tag
-magpie plugin add github:yizhang-dream/gempt#v0.11.2
+magpie plugin add github:Tesla-SHT/gempt#v0.11.2
 ```
 
 > **Note:** `gempt` is not yet published on the npm registry; do not run bare `magpie plugin add gempt` yet (it returns 404).
@@ -45,7 +45,7 @@ Installation targets the account running Magpie. For a custom layout, set `GEMPT
 
 ```bash
 # Recommended: one-command install from the GitHub release tag
-npx --yes github:yizhang-dream/gempt#v0.11.2 install-agy
+npx --yes github:Tesla-SHT/gempt#v0.11.2 install-agy
 ```
 
 > **Note:** Since `gempt` is not yet published on the npm registry, use the GitHub tag above or install from a local checkout (bare `npx --yes gempt@0.11.2 install-agy` is not yet active).

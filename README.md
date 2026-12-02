@@ -34,7 +34,7 @@ GemPT 让 Gemini 通过你的 [Magpie](https://github.com/yetone/magpie) 咨询�
 
 ```bash
 # 推荐：从 GitHub tag 安装
-magpie plugin add github:yizhang-dream/gempt#v0.11.2
+magpie plugin add github:Tesla-SHT/gempt#v0.11.2
 ```
 
 > 注：`gempt` 尚未发布到 npm registry，请勿直接运行裸包名命令 `magpie plugin add gempt`（当前会返回 404）。
@@ -51,7 +51,7 @@ magpie plugin add github:yizhang-dream/gempt#v0.11.2
 
 ```bash
 # 推荐：通过 GitHub tag 一键安装
-npx --yes github:yizhang-dream/gempt#v0.11.2 install-agy
+npx --yes github:Tesla-SHT/gempt#v0.11.2 install-agy
 ```
 
 > 注：`gempt` 尚未发布到 npm registry，请使用上述 GitHub tag 渠道或从本地源码安装（裸 npm 命令 `npx --yes gempt@0.11.2 install-agy` 尚未生效）。
