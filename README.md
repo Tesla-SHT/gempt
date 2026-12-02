@@ -100,7 +100,7 @@ gempt init --non-interactive
 
 - **原生 Swarm 内核与工作台。** 用 `gpt_swarm` 分配工位，用 `gpt_board` 按频道通信。普通对话的单任务自动归入当前会话工作台。可在消息板管理频道，在图谱中查看蜂巢或导出提及关系 GIF。手动 AGY `/swarm` 工位沿用相同工作分工。
 - **MCP 编排供 Antigravity 使用。** 在 `Plugins → GemPT` 为 Hydrogen、Neon、Carbon 选择当前 Magpie 网关列出的任意模型（含用户在 Magpie 自建的路由组 ID；仓库任务要求该模型支持 Responses 和工具调用），或选择「默认模型」以使用 Magpie 探测到的默认 Codex 订阅模型。面板同时提供思考强度、Swarm、执行权限和实际 Token 占比。用 `/gempt` 编排任务，用 `/gempt-chore` 做摘要、压缩和分类。
-- **工作分工（4 档双向硬门控）。** **关闭 GemPT**（`gemini`）彻底拦截所有新派单（`gpt_ask` / `gpt_run` / `gpt_swarm` 新增）并保留旧任务查看与中止；**仅顾问**（`assist`）让 Gemini 自由读写改与跑命令，仅放行同步 `gpt_ask`，硬拦截 `gpt_run` 与 `gpt_swarm` 工位；**协同分工**（`balanced`）由 Gemini 调查与验证、硬拦截源码写入交 GPT；**全权托管**（`delegate`）将源码写入、工作区内容读取与非元数据命令全交 GPT（0 读 0 命令）。媒体、技能、Antigravity brain 文件、GemPT 操作和元数据探查有豁免。协同分工与全权托管下可用 `自己改`、`自己查` 或 `自己跑` 绕过本回合门控。旧配置中的 `gemini_first` / `gpt` / `gpt_first` 会自动兼容映射。
+- **工作分工。** 按 GPT 未缓存 Token（未缓存输入 + 输出）占比分工。`gemini`（0%）阻止新派单与工位唤醒。`assist`（约 15%，目标区间 10–20%）允许咨询，每个用户回合另可执行一次 `gpt_run(access="inspect", workspace="inherit")`。`balanced`（约 50%，45–55%）每回合允许两次工作区读取、搜索或目录探查和一条非元数据命令，源码修改交给 GPT。`delegate`（80% 以上）将工作区探查、所有写入（含文档和配置）及非元数据命令交给 GPT。将调查、修改与验证合并派单，通过 `@peer [handoff]` 交接复核。 现有工位仍可查看或中止。保留 `gemini_first`、`gpt`、`gpt_first` 旧配置别名。
 - **并发模式。** `routing_policy.concurrency` 独立于工作分工，控制活动 GPT 工位上限和助手深度（`max_depth`）。`solo` 最多 1 个活动工位，深度 0。`auto`（默认）最多 3 个活动工位，深度 1，局部任务用 0–1 个，可并行或高风险任务用 2–3 个。`parallel` 最多 6 个活动工位，深度 1，遇到可独立推进的任务主动分派 2–4 个。用户明确要求「请并行开多个工位」时，本轮可超出配置的活动工位上限，`solo` 也可加一层助手。
 - **按范围派单。** 审阅 1–5 个已知文件用同步 `gpt_ask(file_paths)`。单模块改动用 `gpt_run` 或一个 Swarm 工位。需要多工位时，用一对多 `gpt_swarm` 按文件或领域分工，各工位在 `gpt_board` 用 `@peer [handoff]` 自主交接。
 

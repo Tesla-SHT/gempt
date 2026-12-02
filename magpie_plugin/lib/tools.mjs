@@ -915,8 +915,9 @@ export function createExecutionTools({
           probeTimeoutMs,
           env,
         });
-        const gate = checkWorkSplitDispatch(getWorkSplit(runtime.cfg), 'gpt_ask');
-        if (runtime.cfg.scope_meta.sources['routing_policy.work_split'] !== 'global' && !gate.allowed) throw new Error(gate.reason);
+        const workSplit = getWorkSplit(runtime.cfg);
+        const gate = checkWorkSplitDispatch(workSplit, 'gpt_ask', args);
+        if (!gate.allowed) throw new Error(gate.reason);
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, {
           allowChore: true, probeTimeoutMs,
         });
@@ -1015,6 +1016,7 @@ export function createExecutionTools({
           session_id: sessionId,
           mode: 'consult',
           prompt_cache_key: cacheKey,
+          work_split: workSplit, access: 'inspect',
           tier: resolved.tier,
           model: reply.servedModel || usedModel,
           reasoning_effort: effort,
@@ -1025,6 +1027,7 @@ export function createExecutionTools({
             ...priorSession?.turn_details,
             [turn]: {
               goal, title, host_conversation_id: hostId, timestamp: nowIso(), cwd, agent,
+              work_split: workSplit, access: 'inspect',
               tier: resolved.tier, served_model: reply.servedModel || usedModel,
               requested_model: resolved.model, sent_model: usedModel, reasoning_effort: effort,
               warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec, usage: reply.usage, response_id: reply.responseId,
@@ -1088,6 +1091,8 @@ export function createExecutionTools({
           sandbox: { type: 'string', enum: VALID_SANDBOXES },
           reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
           background: { type: 'boolean', description: 'Return a run_id immediately. Use gempt-wait to await completion or gempt_ctl for a status snapshot.' },
+          access: { type: 'string', enum: ['inspect', 'change'] },
+          workspace: { type: 'string', enum: ['inherit', 'share'] },
           run_id: { type: 'string', pattern: '^[a-f0-9]{32}$', description: 'Optional caller-generated ID; repeat delivery of the same job will not start another worker.' },
           timeout_sec: timeoutSchema,
         },
@@ -1288,6 +1293,7 @@ export function createExecutionTools({
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
           host_conversation_id: hostId, policy_conversation_id: policyHost,
           paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: resolved.tier, model: targetModel,
+          work_split: getWorkSplit(runtime.cfg), access: effectiveSandbox === 'read-only' ? 'inspect' : 'change',
           reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
           ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
@@ -1409,6 +1415,7 @@ export function createExecutionTools({
             ...priorSession?.turn_details,
             [turn]: {
               goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: resolved.tier, model: targetModel,
+              work_split: session.work_split, access: session.access,
               reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
               elapsed_sec: res.elapsedSec, usage: res.usage, verification: args.verification, commands: res.commands,
             },

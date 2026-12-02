@@ -289,6 +289,12 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
     // 3. If worker is waiting or stopped, warm-wake reusing its session_id & worktree.
     if (currentState === 'waiting' || currentState === 'stopped') {
       const seqs = remainingUnread.map((m) => m.seq);
+      const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), swarm.host_conversation_id);
+      const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', { action: 'wake' });
+      if (!gate.allowed) {
+        deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs, reason: gate.reason });
+        continue;
+      }
       const wakeCwd = (worker.workspace === 'branch' ? worker.source_cwd : worker.worktree_path)
         || worker.source_cwd || swarm.cwd;
       if (!wakeCwd) {
@@ -519,10 +525,8 @@ export async function handleSwarmAction(args = {}, options = {}) {
   const policyHost = persisted?.swarm?.host_conversation_id || args.host_conversation_id?.trim() || null;
   if (persisted?.swarm?.host_conversation_id) ctx.hostConversationId = policyHost;
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), policyHost);
-  if (options.enforceWorkSplit) {
-    const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args);
-    if (!gate.allowed) throw new Error(gate.reason);
-  }
+  const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args);
+  if (!gate.allowed) throw new Error(gate.reason);
   const actor = options.actor || args.actor || 'coordinator';
   const storage = { sessionsDir: ctx.sessionsDir, workerTurn: options.workerTurn, ...(actor === 'coordinator' ? { cwd: ctx.cwd, hostConversationId: ctx.hostConversationId } : {}) };
   let parent;

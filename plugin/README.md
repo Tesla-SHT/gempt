@@ -4,11 +4,13 @@ GemPT lets Gemini in Antigravity consult GPT models (`gpt_ask`), delegate reposi
 
 Use **Plugins → GemPT** in Magpie to pair Hydrogen, Neon, and Carbon with any model listed by your Magpie gateway and set work split, concurrency, reasoning effort, and execution permissions. Single tasks and workers share the conversation’s Swarm workbench. Manual AGY `/swarm` workers can run `gempt run` under the same work split.
 
-At **60%**, Gemini can make up to three workspace content reads or searches and run one non-metadata command per turn. At **80%**, both allowances are zero. Media, skills, Antigravity brain files, GemPT operations, and metadata probes are exempt. Users can bypass the gates for a turn with `自己改`, `自己查`, or `自己跑`.
+Work split targets GPT’s share of fresh tokens (uncached input + output). `gemini` (0%) blocks new dispatches and worker wakes. `assist` (~15%, band 10–20%) allows consultations and one `gpt_run(access="inspect", workspace="inherit")` per user turn. `balanced` (~50%, band 45–55%) allows two workspace reads, searches or listings and one non-metadata command per turn. GPT handles source edits. `delegate` (80% or more) assigns all workspace discovery, writes (including docs and config), and non-metadata commands to GPT. Bundle investigation, changes, and verification into one assignment and use `@peer [handoff]` for worker-to-worker reviews. Media, external skills, Antigravity brain artifacts and GemPT commands remain exempt. In balanced and delegate modes, users can override Gemini’s local gates for a turn with `自己改`, `自己查` or `自己跑`.
 
 Work split controls when Gemini delegates and which tools it can use directly. The independent `routing_policy.concurrency` setting controls active GPT worker caps and helper depth (`max_depth`). `solo` allows 1 active worker and depth 0. `auto` (the default) allows 3 active workers and depth 1. Use 0–1 for localized work and 2–3 for parallelizable or high-risk work. `parallel` allows 6 active workers and depth 1. Proactively assign 2–4 workers for work that can proceed independently. An explicit request such as “use parallel workers” lifts the configured active worker cap for that turn and permits one level of helpers in `solo`.
 
 Use synchronous `gpt_ask(file_paths)` for review of 1–5 known files. Give a localized change to `gpt_run` or one Swarm worker. For multi-worker assignments, use direct `@peer [handoff]` posts through `gpt_board` to complete verification and rework. Run the returned `wait_command` via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)`.
+
+Generated wait commands use `gempt-wait --compact`. They include the final report, command exit codes, changed files and error tails. Running `gempt-wait RUN_ID` without the flag returns the full receipt. For a CLI inspection in assist mode, supply `--host CONVERSATION_ID` when the current workspace has no host binding.
 
 ## Prerequisites
 

@@ -6,7 +6,8 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getMcpEffort, hasRuntimeConfig, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
+import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
+import { WORKLOAD } from './assets.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
@@ -34,6 +35,16 @@ const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
 const now = () => Date.now() / 1000;
 const readRetry = new Int32Array(new SharedArrayBuffer(4));
 const runError = (message, status, cause) => Object.assign(new Error(message, { cause }), { status });
+
+async function releaseInspectReservation(path, id) {
+  await withLock(`${path}.node.lock`, () => {
+    const state = readJsonSafe(path);
+    if (state?.assist_dispatch?.run_ids?.includes(id)) {
+      state.assist_dispatch.run_ids = state.assist_dispatch.run_ids.filter(runId => runId !== id);
+      atomicJson(path, state);
+    }
+  });
+}
 
 export function runnerCanReconcile(record) {
   const runner = getRunner(cliOf(record));
@@ -390,7 +401,7 @@ function formatWaitInvocation(args, env = process.env) {
 
 export function buildWaitCommand(runIds, { waitAll = false, env = process.env } = {}) {
   const ids = normalizeRunIds(Array.isArray(runIds) ? runIds : String(runIds));
-  const args = `${waitAll ? '--all ' : ''}${ids.join(',')}`;
+  const args = `--compact ${waitAll ? '--all ' : ''}${ids.join(',')}`;
   return formatWaitInvocation(args, env);
 }
 
@@ -399,7 +410,7 @@ export function buildBoardWaitCommand(swarmId, { since = 0, mentionsOnly = true,
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(cleanId)) {
     throw new Error(`Invalid swarm_id '${swarmId}'.`);
   }
-  const parts = ['--board', cleanId];
+  const parts = ['--compact', '--board', cleanId];
   const after = Math.max(0, Math.trunc(Number(since) || 0));
   if (after > 0) parts.push('--since', String(after));
   if (mentionsOnly === false) parts.push('--all-messages');
@@ -608,6 +619,7 @@ export async function dispatchRun(args, {
   let hostId;
   let policyHost;
   let dispatchPolicy;
+  let inspectReservation;
   const deadline = waitSec == null ? Infinity : performance.now() + waitSec * 1000;
   mkdirSync(join(sessions, 'runs'), { recursive: true });
   try {
@@ -653,10 +665,11 @@ export async function dispatchRun(args, {
       const raw = readJsonSafe(config);
       const cfg = resolveEffectiveConfig(raw, policyHost);
       if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
-      if (legacyNative && cfg.scope_meta.sources['routing_policy.work_split'] !== 'global') {
-        const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_run');
-        if (!gate.allowed) throw new Error(gate.reason);
-      }
+      const workSplit = getWorkSplit(cfg);
+      const gate = args.swarm_id || swarmWake || swarmFork
+        ? checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' })
+        : checkWorkSplitDispatch(workSplit, 'gpt_run', args);
+      if (!gate.allowed) throw new Error(gate.reason);
       if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
         sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
         cwd = resolvePath(prior.cwd || prior.worktree_path);
@@ -675,9 +688,24 @@ export async function dispatchRun(args, {
         if (requestedContext.recorded_at_ms || !hostContext.conversation_id) hostContext = requestedContext;
       }
       hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || hostContext.conversation_id || null;
+      if (workSplit === 'assist') {
+        if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
+        const statePath = hookStatePath(config, hostId);
+        await withLock(`${statePath}.node.lock`, () => {
+          const state = readJsonSafe(statePath) || {};
+          const turn = state.turn_key || 'initial';
+          const runIds = state.assist_dispatch?.turn === turn ? state.assist_dispatch.run_ids || [] : [];
+          if (runIds.length >= WORKLOAD.profiles.assist.quotas.inspect_runs) {
+            throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
+          }
+          atomicJson(statePath, { ...state, assist_dispatch: { turn, run_ids: [...runIds, id] } });
+          inspectReservation = statePath;
+        });
+      }
       const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
       record = {
         source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
+        work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
         worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
         title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
         host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
@@ -715,6 +743,7 @@ export async function dispatchRun(args, {
       }
     }, { attempts: 80, delayMs: 25 });
   } catch (error) {
+    if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
     if (record?.implicit_swarm_worker && existsSync(file)) {
       saveRun(file, { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() });
     }
@@ -756,6 +785,7 @@ export async function dispatchRun(args, {
     }, { attempts: 80, delayMs: 25 });
   } catch (error) {
     if (record.pid) throw error;
+    if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
     rmSync(packetPath, { force: true });
     const failed = { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() };
     saveRun(file, failed);
@@ -766,7 +796,8 @@ export async function dispatchRun(args, {
   const result = await waitForRun(id, { sessionsDir: sessions, timeoutSec: Math.max(0, deadline - performance.now()) / 1000 });
   if (legacyNative || ACTIVE_STATES.has(result.state) || result.state === 'interrupted') return result;
   if (!result.result) throw new Error(`${id}: ${result.error || result.state}`);
-  return { ...result.result, run_id: id, state: 'finished', execution_timeout_sec: result.execution_timeout_sec, deadline: result.deadline };
+  return { ...result.result, run_id: id, state: 'finished', access: result.access, work_split: result.work_split,
+    execution_timeout_sec: result.execution_timeout_sec, deadline: result.deadline };
 }
 
 export async function tryDelegateDispatch(args, {

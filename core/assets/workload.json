@@ -2,23 +2,35 @@
   "profiles": {
     "gemini": {
       "label": "关闭 GemPT",
-      "subtitle": "纯 Gemini · 禁止派单",
+      "target_gpt_share": 0,
+      "target_band": [0, 0],
+      "quotas": { "workspace_reads": null, "non_metadata_commands": null, "source_writes": null, "workspace_writes": null, "inspect_runs": 0 },
+      "subtitle": "0% · 纯 Gemini",
       "detail": "彻底关闭 GemPT，硬拦截所有新的 GPT 咨询与派单（仅保留旧任务查看与中止），全部任务由 Gemini 完成。"
     },
     "assist": {
-      "label": "仅顾问",
-      "subtitle": "Gemini 主导 · 仅 gpt_ask",
-      "detail": "Gemini 自由读写改代码并跑命令；仅放行同步 gpt_ask 咨询与专家复核，禁止拉起 gpt_run / gpt_swarm 工位。"
+      "label": "轻量协助",
+      "target_gpt_share": 15,
+      "target_band": [10, 20],
+      "quotas": { "workspace_reads": null, "non_metadata_commands": null, "source_writes": null, "workspace_writes": null, "inspect_runs": 1 },
+      "subtitle": "~15% · 咨询与只读检查",
+      "detail": "Gemini 自由读写和运行命令。GPT 可提供咨询，每个用户回合还可在原工作区执行一次只读检查。"
     },
     "balanced": {
       "label": "协同分工",
-      "subtitle": "Gemini 调查 · GPT 写代码",
-      "detail": "Gemini 负责沟通、调查、设计与验证；源码写入交由 GPT 工位实施，并发按下方设置生效。"
+      "target_gpt_share": 50,
+      "target_band": [45, 55],
+      "quotas": { "workspace_reads": 2, "non_metadata_commands": 1, "source_writes": 0, "workspace_writes": null, "inspect_runs": null },
+      "subtitle": "~50% · 协同调查与实施",
+      "detail": "Gemini 每个用户回合可读取或搜索工作区两次，并运行一条非元数据命令。GPT 负责源码修改与后续验证。"
     },
     "delegate": {
       "label": "全权托管",
-      "subtitle": "调查与实施全交 GPT",
-      "detail": "源码写入、工作区内容读取与非元数据命令全交 GPT（0 读 0 命令），Gemini 负责需求对齐、视觉检查与结果汇报。"
+      "target_gpt_share": 80,
+      "target_band": [80, 100],
+      "quotas": { "workspace_reads": 0, "non_metadata_commands": 0, "source_writes": 0, "workspace_writes": 0, "inspect_runs": null },
+      "subtitle": "80%+ · GPT 全程实施",
+      "detail": "GPT 负责工作区调查、写入和非元数据命令，并在工位间直接交接。Gemini 负责需求澄清、视觉检查和结果汇报。"
     }
   },
   "profile_aliases": {

@@ -3064,6 +3064,7 @@ button.recent-text:hover { text-decoration: underline; }
   color: var(--gp-muted);
 }
 
+.token-ratio-badge[data-tone="attention"] { color: var(--warning, #ad6505); }
 .token-ratio-badge[data-tone="ok"] {
   background: color-mix(in srgb, var(--gp-ok) 15%, transparent);
   color: #047857;

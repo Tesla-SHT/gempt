@@ -75,7 +75,7 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   if (name === 'gpt_ctl') return control(args, options);
   if (name === 'gpt_swarm') {
     const data = await handleSwarmAction(args, {
-      ...options, enforceWorkSplit: true,
+      ...options,
       agent: typeof callCtx?.agent === 'string' ? callCtx.agent : undefined,
     });
     const action = String(args.action || 'status').trim();

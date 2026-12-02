@@ -357,11 +357,13 @@ export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}) {
     return { allowed: true };
   }
   if (normalized === 'assist') {
-    if (toolName === 'gpt_run' || isSwarmDispatch) {
+    const inspect = toolArgs.access === 'inspect' && (toolArgs.workspace ?? 'inherit') === 'inherit'
+      && (!toolArgs.sandbox || toolArgs.sandbox === 'read-only');
+    if ((toolName === 'gpt_run' && !inspect) || isSwarmDispatch) {
       return {
         allowed: false,
         reason: `[GemPT Assist] Work split is set to "assist" (${toolName} blocked). `
-          + 'Handle reads, edits, and commands directly in Gemini; only synchronous gpt_ask is allowed for expert advice or review.',
+          + 'Use gpt_ask or one read-only gpt_run per user turn with access="inspect" and workspace="inherit".',
       };
     }
     return { allowed: true };

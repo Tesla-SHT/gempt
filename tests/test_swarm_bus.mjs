@@ -24,7 +24,7 @@ import {
   homeChannelOf, memberView, mentions, mentionsIn, mentionsOf, seesIn, validateChannelName, validateTopic, visibleUnread,
 } from '../core/swarm-channels.mjs';
 import { BOARD_TOOLS, handleBoardMcpTool } from '../core/board-mcp.mjs';
-import { buildWorkerInstructions, handleBoardAction, handleSwarmAction, onWorkerTurnFinished } from '../core/swarm-engine.mjs';
+import { buildWorkerInstructions, handleBoardAction, handleSwarmAction, onWorkerTurnFinished, routeBoardDeliveries } from '../core/swarm-engine.mjs';
 import { ensureBranchWorkspace, ensureShareWorktree, removeBranchWorkspace } from '../core/worktrees.mjs';
 import { narratorDirectory, publishNarratorView, readNarratorView } from '../core/swarm-narrator.mjs';
 import { detectMonitorStall, MONITOR_INTERVAL_MS, runMonitorTick, sweepSwarmMonitors } from '../core/swarm-monitor.mjs';
@@ -189,7 +189,7 @@ function concurrencyFixture(t, concurrency) {
   const sessionsDir = join(dir, 'sessions');
   const configPath = join(dir, 'config.json');
   const swarmId = 'concurrency-test';
-  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'gemini', concurrency } }));
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'balanced', concurrency } }));
   const opts = { sessionsDir, configPath, dispatchRunImpl: async ({ run_id }) => ({ run_id }) };
   return {
     dir,
@@ -795,8 +795,26 @@ test('MCP handleTool hard-enforces gemini OFF and assist work split policies', a
 
   writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'assist' } }));
   await assert.rejects(handleTool('gpt_run', { goal: 'Fix it', cwd: dir }, env), /\[GemPT Assist\]/);
+  await assert.rejects(handleTool('gpt_run', { goal: 'Review', cwd: dir, access: 'inspect', workspace: 'share' }, env), /\[GemPT Assist\]/);
   await assert.rejects(handleTool('gpt_swarm', { action: 'add', name: 'w1', brief: 'Do work', cwd: dir }, env), /\[GemPT Assist\]/);
   await assert.rejects(handleTool('gpt_ask', { goal: '' }, env), /`goal` is required/);
+});
+
+test('board posts stay unread when policy blocks waking an existing inspector', async t => {
+  const sessionsDir = makeTmp(t);
+  const configPath = join(sessionsDir, 'config.json');
+  const swarmId = 'blocked-wake';
+  const options = { sessionsDir, configPath, dispatchRunImpl: () => assert.fail('dispatched a blocked wake') };
+  await ensureSwarm({ swarmId, sessionsDir, cwd: sessionsDir });
+  await upsertWorker(swarmId, { name: 'reader', access: 'inspect', state: 'waiting', source_cwd: sessionsDir }, options);
+  const post = await postBoardMessage(swarmId, { from: 'coordinator', text: '@reader follow up' }, options);
+  for (const mode of ['gemini', 'assist']) {
+    writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: mode } }));
+    const [delivery] = await routeBoardDeliveries(swarmId, options);
+    assert.equal(delivery.mode, 'wake_skipped');
+    assert.equal((await getWorker(swarmId, 'reader', options)).state, 'waiting');
+    assert.ok((await listUndeliveredForWorker(swarmId, 'reader', options)).some(message => message.seq === post.seq));
+  }
 });
 
 test('board questions, posts and waits require the current live worker turn', async (t) => {

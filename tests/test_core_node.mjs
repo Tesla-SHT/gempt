@@ -212,8 +212,8 @@ test('Node hook emits entry banners and one user-only alert per context mileston
       assert.match(banner, /\[GemPT OFF\].*Do not call gpt_run, gpt_swarm, or gpt_ask/);
       assert.doesNotMatch(banner, /concurrency=|gpt_swarm worker/);
     } else if (expected === 'assist') {
-      assert.match(banner, /active: assist \(Gemini leads; gpt_ask only, family=neon\)/);
-      assert.match(banner, /gpt_ask\(file_paths\).*gpt_run and gpt_swarm are disabled/);
+      assert.match(banner, /active: assist \(Gemini leads, family=neon\)/);
+      assert.match(banner, /gpt_ask\(file_paths\).*one read-only gpt_run per user turn.*access="inspect".*workspace="inherit"/);
       assert.doesNotMatch(banner, /concurrency=|2–3 workers|2–4 workers/);
     } else {
       assert.match(banner, new RegExp(`active: ${expected} \\(concurrency=auto, family=neon\\)`));
@@ -221,7 +221,7 @@ test('Node hook emits entry banners and one user-only alert per context mileston
       assert.match(banner, /1–5 known files.*gpt_ask\(file_paths\).*0 or 1 worker.*2–3 workers/);
       assert.match(banner, /workspace="share" -> verifier.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
       if (expected === 'delegate') {
-        assert.match(banner, /0 workspace reads & 0 non-meta commands\/turn/);
+        assert.match(banner, /0 workspace reads, writes, or non-metadata commands per turn/);
       } else {
         assert.match(banner, /Delegate source edits and engineering/);
       }
@@ -271,7 +271,7 @@ test('hook combines work split and concurrency guidance and refreshes it when co
   };
   for (const [profile, boundary] of [
     ['balanced', /Delegate source edits and engineering/],
-    ['delegate', /0 workspace reads & 0 non-meta commands\/turn/],
+    ['delegate', /0 workspace reads, writes, or non-metadata commands per turn/],
   ]) {
     for (const [mode, pattern] of Object.entries(guidance)) {
       setPolicy(profile, mode);
@@ -374,22 +374,24 @@ test('Node hook applies write and explore gates with exemptions and fail-open', 
     set(profile);
     assert.equal(edit().decision, profile === 'balanced' ? 'deny' : 'allow');
     for (let index = 0; index < 4; index++) {
-      assert.equal(allow('read_file', { Path: join(f.cwd, 'app.mjs') }).decision, 'allow');
-      assert.equal(allow('run_command', { CommandLine: 'node build.mjs' }).decision, 'allow');
+      assert.equal(allow('read_file', { Path: join(f.cwd, 'app.mjs') }).decision, profile === 'balanced' && index >= 2 ? 'deny' : 'allow');
+      assert.equal(allow('run_command', { CommandLine: 'node build.mjs' }).decision, profile === 'balanced' && index >= 1 ? 'deny' : 'allow');
     }
   }
   for (const profile of ['delegate', 'gpt', 'gpt_first']) {
     set(profile);
     const turn = { lastUserInput: profile };
     assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*NotificationTimeoutSeconds=600/);
-    const probes = [
-      ['list_dir', {}], ['find_by_name', {}], ['run_command', { CommandLine: 'git status' }],
-      ['run_command', { CommandLine: 'rg --files' }],
-      ['run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag\nls | dir; Get-ChildItem; gci; tree' }],
-    ];
-    for (const probe of probes) assert.equal(allow(...probe, turn).decision, 'allow');
+    assert.equal(allow('run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag' }, turn).decision, 'allow');
+    for (const file of ['README.md', 'config.json', '.env', 'LICENSE']) assert.equal(edit(join(f.cwd, file), '', turn).decision, 'deny');
     const external = join(f.root, 'repo-sibling', 'app.mjs');
     for (const probe of [
+      ['write_file', { TargetFile: external }],
+      ['write_file', { TargetFile: join(f.cwd, 'SKILL.md') }],
+      ['write_file', { TargetFile: join(f.cwd, 'preview.svg') }],
+      ['list_dir', { DirectoryPath: dirname(external) }],
+      ['find_by_name', { SearchDirectory: dirname(external) }],
+      ['run_command', { CommandLine: `ls -la "${dirname(external)}" && rg --files "${dirname(external)}"` }],
       ['read_file', { Path: join(f.cwd, '.gemini', 'antigravity', 'brain', 'notes.mjs') }],
       ['read_file', { Path: join(f.cwd, 'local-skill', 'SKILL.md') }],
       ['view_file', { Path: join(f.cwd, 'screenshot.png') }],
@@ -401,15 +403,16 @@ test('Node hook applies write and explore gates with exemptions and fail-open', 
       ['run_command', { CommandLine: `head -n 40 "${external}" && sed -n '1,10p' "${external}"` }],
     ]) assert.equal(allow(...probe, turn).decision, 'allow');
     const read = () => allow('read_file', { Path: join(f.cwd, 'app.mjs') }, { lastUserInput: profile });
-    for (const probe of probes) assert.equal(allow(...probe, turn).decision, 'allow');
-    for (const [index, probe] of [
+    for (const probe of [
+      ['list_dir', {}], ['find_by_name', {}], ['run_command', { CommandLine: 'rg --files' }],
+      ['run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag\nls | dir; Get-ChildItem; gci; tree' }],
       ['grep_search', {}], ['run_command', { CommandLine: 'git diff' }],
       ['run_command', { CommandLine: 'git status && cat foo.mjs' }],
       ['run_command', { CommandLine: 'rg --files | Select-String app' }],
       ['run_command', { CommandLine: 'git log -p' }],
       ['run_command', { CommandLine: 'git status -v' }],
       ['run_command', { CommandLine: 'git status || rg pattern; gempt status --wait' }],
-    ].entries()) assert.match(allow(...probe, turn).reason, new RegExp(`Explore Stop-Loss.*Attempt ${index + 1} for a workspace content`));
+    ]) assert.match(allow(...probe, turn).reason, /Explore Stop-Loss.*workspace content/);
     const reason = read().reason;
     assert.ok(reason.startsWith('[GemPT Delegate Explore Stop-Loss] '));
     assert.match(reason, /limit 0/);
@@ -473,11 +476,13 @@ test('Node hook hard-blocks GPT dispatch in gemini OFF and assist modes while ke
     assert.equal(res.decision, 'allow');
   }
 
-  // Mode 2: assist — allow Gemini work + gpt_ask, hard-block gpt_run and gpt_swarm creation.
   writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'assist' } }));
   for (const res of [
     mcp('gpt_run', { goal: 'fix', cwd: f.cwd }),
     mcp('gpt_swarm', { action: 'add', name: 'w1', brief: 'work', cwd: f.cwd }),
+    invoke('gpt_run', { access: 'change', workspace: 'inherit' }, '自己改'),
+    mcp('gpt_run', { access: 'inspect', workspace: 'share' }),
+    invoke('run_command', { CommandLine: 'git status && gempt board swarm model w' }, '自己跑'),
     invoke('mcp_gempt_gempt_gpt_run', { goal: 'fix', cwd: f.cwd }),
     invoke('run_command', { CommandLine: 'gempt run --goal "fix"' }),
   ]) {
@@ -497,6 +502,87 @@ test('Node hook hard-blocks GPT dispatch in gemini OFF and assist modes while ke
   ]) {
     assert.equal(res.decision, 'allow');
   }
+});
+
+test('hook atomically shares each turn quota across concurrent tools, discovery and CLI dispatch', async t => {
+  const f = fixture(t);
+  mkdirSync(dirname(f.configPath));
+  writeFileSync(join(dirname(f.configPath), 'app-server.json'), JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
+  const set = work_split => writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split } }));
+  const conversationId = 'quota-test';
+  const call = (fields) => {
+    const pending = execFileAsync(process.execPath, [hookPath], { env: f.env, timeout: 15_000 });
+    pending.child.stdin.end(JSON.stringify({ conversationId, lastUserInput: 'Review these changes', workspacePaths: [f.cwd], ...fields }));
+    return pending.then(({ stdout }) => JSON.parse(stdout));
+  };
+  const start = (initialNumSteps, invocationNum = 0) => call({ hookEventName: 'PreInvocation', initialNumSteps, invocationNum });
+  const tool = (name, args = {}) => call({ hookEventName: 'PreToolUse', toolCall: { name, args } }).then(result => result.decision);
+  const run = CommandLine => tool('run_command', { CommandLine });
+  const inspect = { access: 'inspect', workspace: 'inherit' };
+  set('assist');
+  const unbound = (args) => call({ hookEventName: 'PreToolUse', conversationId: '', toolCall: { name: 'gpt_run', args } });
+  assert.match((await unbound(inspect)).reason, /host_conversation_id/);
+  assert.equal((await unbound({ ...inspect, host_conversation_id: 'explicit-host' })).decision, 'allow');
+  assert.equal((await unbound({ ...inspect, host_conversation_id: 'explicit-host' })).decision, 'deny');
+  await start(1);
+  const attempts = await Promise.all([
+    tool('call_mcp_tool', { ServerName: 'gempt_gempt', ToolName: 'gpt_run', Arguments: JSON.stringify(inspect) }),
+    tool('mcp_gempt_gempt_gpt_run', inspect), run('gempt run --goal review --access=inspect --workspace inherit'),
+  ]);
+  assert.deepEqual(attempts.sort(), ['allow', 'deny', 'deny']);
+  await start(1, 1);
+  assert.equal(await tool('gpt_run', inspect), 'deny');
+  await start(8);
+  assert.equal(await run('gempt run --goal first --access inspect && gempt run --goal second --access inspect'), 'deny');
+  assert.equal(await run('node ./bin/gempt.mjs run --access inspect --workspace=inherit --goal review'), 'allow');
+  assert.equal(await tool('gpt_run', inspect), 'deny');
+  assert.equal(await tool('gpt_ask'), 'allow');
+  assert.equal(JSON.parse(readFileSync(hookStatePath(f.configPath, conversationId))).inspect_run_count, 1);
+  for (const identity of [{ turnId: 'one' }, { turnId: 'two' }, { invocationId: 'three' }]) {
+    await call({ hookEventName: 'PreInvocation', invocationNum: 0, ...identity });
+    assert.equal(await tool('gpt_run', inspect), 'allow');
+    assert.equal(await tool('gpt_run', inspect), 'deny');
+  }
+
+  set('balanced');
+  await start(15);
+  for (const line of ['echo content > src.mjs', 'cat copy.mjs | tee src.mjs', 'cp copy.mjs src.mjs', "sed -i 's/old/new/g' src.mjs"]) {
+    assert.equal(await run(line), 'deny');
+  }
+  assert.equal(await run('git status && ls && node build.mjs'), 'allow');
+  assert.equal(await run('ls && node build.mjs'), 'deny');
+  const reads = await Promise.all([tool('find_by_name'), tool('list_dir'), run('rg --files')]);
+  assert.deepEqual(reads.sort(), ['allow', 'deny', 'deny']);
+  await start(20);
+  assert.equal(await run('rg --files && ls'), 'allow');
+  assert.equal(await tool('read_file', { Path: 'src.mjs' }), 'deny');
+  assert.equal(await run('node test.mjs'), 'allow');
+});
+
+test('hook fresh guidance uses only the host conversation and emits once after 20k per turn', t => {
+  const f = fixture(t);
+  mkdirSync(dirname(f.configPath));
+  writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'assist' } }));
+  const transcriptPath = join(f.root, 'transcript.jsonl');
+  const invoke = (initialNumSteps, invocationNum) => jsonProcess(process.execPath, [hookPath], { env: f.env,
+    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'ratio-host', initialNumSteps, invocationNum,
+      lastUserInput: 'Continue', transcriptPath }) });
+  const transcript = input_tokens => writeFileSync(transcriptPath,
+    JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini', input_tokens }) + '\n');
+  const receipt = (id, host, input_tokens) => state(f, id.repeat(32), { host_conversation_id: host,
+    model: 'gpt-example', result: { usage: { input_tokens } } });
+  transcript(17_999);
+  receipt('a', 'ratio-host', 2000);
+  receipt('b', 'other-host', 500_000);
+  assert.doesNotMatch(JSON.stringify(invoke(2, 0)), /fresh share/);
+  transcript(18_000);
+  assert.match(invoke(2, 1).injectSteps[0].systemMessage.systemMessage, /10% \(on_target, target 15%\).*Never dispatch solely to pad metrics/);
+  assert.deepEqual(invoke(2, 3), {});
+  transcript(38_000);
+  assert.match(invoke(8, 0).injectSteps[0].systemMessage.systemMessage, /5% \(under_target/);
+  receipt('a', 'ratio-host', 38_000);
+  assert.deepEqual(invoke(8, 1), {});
+  assert.match(invoke(15, 0).injectSteps[0].systemMessage.systemMessage, /50% \(over_target/);
 });
 
 test('Node hook resets delegate counters cleanly when the user turn changes', (t) => {
@@ -578,12 +664,12 @@ test('Node hook immediately gates delegate commands and exempts GemPT launchers'
     '& "C:\\Program Files\\nodejs\\node.exe" "C:\\Program Files\\GemPT\\bin\\gempt.mjs" board roster',
     buildWaitCommand('f'.repeat(32), { env: { ...env, GEMPT_DISABLE_WAIT_SHIM: '1' } }),
     'git status', 'git -C d:\\gempt status', 'git -C "D:\\Work Tree" status --short',
-    'git -C repo branch --list', 'git -C repo log --oneline -n 5', 'ls', 'Get-ChildItem',
+    'git -C repo branch --list', 'git -C repo log --oneline -n 5',
   ]) assert.equal(run(command).decision, 'allow', command);
   for (const command of [
     'git -C repo log -p', 'git -C repo log "-p"', 'git -C repo status -v',
     'git -C repo branch new-branch', 'git -C repo tag new-tag',
-    'git -c core.pager=cat status', 'git -C "$repo" status',
+    'git -c core.pager=cat status', 'git -C "$repo" status', 'ls', 'Get-ChildItem',
   ]) assert.equal(run(command).decision, 'deny', command);
 
   for (const input of ['自己跑', '自己查', '自己执行', '自己测']) {
@@ -617,7 +703,7 @@ test('portable work split hook binds call_mcp_tool cwd without loading the backe
   };
   assert.match(invoke('SessionStart').injectSteps[0].systemMessage.systemMessage, /active: delegate/);
   assert.deepEqual(invoke('PreInvocation'), {});
-  assert.deepEqual(invoke('PreToolUse', { toolCall: { name: 'list_dir' } }), { decision: 'allow' });
+  assert.deepEqual(invoke('PreToolUse', { toolCall: { name: 'list_dir', args: { DirectoryPath: f.root } } }), { decision: 'allow' });
   const toolCall = { name: 'call_mcp_tool', args: {
     ServerName: 'gempt_gempt', ToolName: 'gpt_run', Arguments: JSON.stringify({ cwd: f.cwd }),
   } };
@@ -2933,6 +3019,57 @@ test('wait receipts preserve full text, changes, commands and failed verificatio
   assert.deepEqual(receipt.changed_files, files);
   assert.deepEqual(receipt.progress.recent_commands, commands);
   assert.equal(receipt.result.verification.checks[0].output_tail, text);
+});
+
+test('compact waits remove both command output copies and preserve the full run', t => {
+  const fixtureData = fixture(t);
+  const id = 'd'.repeat(32);
+  const output = '一行结果😀\n'.repeat(3000) + 'failed here';
+  const commands = [{ command: 'npm test', exit_code: 1, output }, { command: 'ls', exit_code: 0, output }];
+  state(fixtureData, id, { state: 'finished', after: { status: 'M file' },
+    progress: { last_message: 'done', recent_commands: commands, touched_files: ['file'] },
+    result: { text: 'final', usage: { output_tokens: 25 }, commands, verification: { checks: commands } } });
+  const args = [cliPath, 'wait'];
+  const options = { env: fixtureData.env };
+  const slim = jsonProcess(process.execPath, [...args, '--compact', id], options);
+  const full = jsonProcess(process.execPath, [...args, id], options);
+  assert.ok(Buffer.byteLength(JSON.stringify(slim)) < Buffer.byteLength(JSON.stringify(full)) / 4);
+  for (const entries of [slim.progress.recent_commands, slim.result.commands, slim.result.verification.checks]) {
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].output, undefined);
+    assert.ok(entries[0].output_tail.endsWith('failed here'));
+    assert.deepEqual(entries[1], { command: 'ls', exit_code: 0 });
+  }
+  assert.equal(slim.result.text, 'final');
+  assert.deepEqual(slim.result.usage, full.result.usage);
+  assert.deepEqual(slim.changed_files, ['M file']);
+  assert.deepEqual(slim.progress.touched_files, ['file']);
+  assert.equal(slim.progress.last_message, 'done');
+  assert.deepEqual(full.result.commands, commands);
+  assert.deepEqual(full.progress.recent_commands, commands);
+});
+
+test('assist reserves one inspect per host turn across concurrent dispatches and stamps receipts', async t => {
+  const data = fixture(t);
+  await appFixture(t, data);
+  const config = JSON.parse(readFileSync(data.configPath));
+  config.routing_policy = { ...config.routing_policy, work_split: 'assist' };
+  writeFileSync(data.configPath, JSON.stringify(config));
+  const host = 'inspect-host';
+  const args = { goal: 'inspect', cwd: data.cwd, host_conversation_id: host, access: 'inspect', background: true };
+  const runs = await Promise.allSettled([dispatchRun(args, data), dispatchRun(args, data)]);
+  const winners = runs.filter(run => run.status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  assert.match(runs.find(run => run.status === 'rejected').reason.message, /one inspect run/);
+  const first = await waitForRun(winners[0].value.run_id, { ...data, timeoutSec: 5 });
+  assert.equal(first.state, 'finished', first.error);
+  assert.equal(first.work_split, 'assist');
+  assert.equal(first.access, 'inspect');
+  const path = hookStatePath(data.configPath, host);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path)), turn_key: 'next' }));
+  const second = await dispatchRun({ ...args, session_id: first.session_id }, data);
+  assert.equal((await waitForRun(second.run_id, { ...data, timeoutSec: 5 })).state, 'finished');
+  await assert.rejects(dispatchRun({ ...args, access: 'change', session_id: first.session_id }, data), /GemPT Assist/);
 });
 
 test('wait keeps heartbeats on stderr and uses journal, progress and state activity before stalling', async (t) => {

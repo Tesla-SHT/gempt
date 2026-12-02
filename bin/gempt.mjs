@@ -6,12 +6,12 @@ import { parseArgs } from 'node:util';
 import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
-import { CLI_CHOICES, GEMPT_VERSION, getExecutionConfig } from '../core/config.mjs';
+import { CLI_CHOICES, GEMPT_VERSION, checkWorkSplitDispatch, getExecutionConfig, getWorkSplit, resolveEffectiveConfig, resolveSessionsDir, sessionPolicyHost } from '../core/config.mjs';
 import { readHostContext } from '../core/host-context.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
 import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
   readRun, replyToolCall, steerRun, tryDelegateDispatch, validateExecTimeoutSec } from '../core/runs.mjs';
-import { resolvePath } from '../core/state.mjs';
+import { resolvePath, validateSessionId } from '../core/state.mjs';
 import { resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
@@ -278,9 +278,13 @@ async function main([command, ...args]) {
         expected_report: 'Report concisely: changed files, verification commands/results, and any remaining blockers. Omit verbose raw logs.',
       };
       const runOpts = { configPath, waitSec };
+      const prior = args.session_id && readJsonSafe(join(resolveSessionsDir(), `${validateSessionId(args.session_id)}.json`));
+      const policy = resolveEffectiveConfig(readJsonSafe(configPath), sessionPolicyHost(args, prior));
+      const gate = checkWorkSplitDispatch(getWorkSplit(policy), 'gpt_run', runPayload);
+      if (!gate.allowed) throw new Error(gate.reason);
       const run = (await tryDelegateDispatch(runPayload, runOpts)) ?? (await dispatchRun(runPayload, runOpts));
       const { run_id, session_id, state, worktree_path = null, cwd, tier = null, execution_timeout_sec, deadline } = run;
-      const receipt = { run_id, session_id, state, worktree_path, cwd, tier, execution_timeout_sec, deadline };
+      const receipt = { run_id, session_id, state, work_split: run.work_split, access: run.access, worktree_path, cwd, tier, execution_timeout_sec, deadline };
       if (ACTIVE_STATES.has(state) || state === 'interrupted') {
         const wait_command = buildWaitCommand(run_id);
         const pending = pendingToolCalls(run)[0];

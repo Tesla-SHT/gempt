@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 const runtime = existsSync(new URL('./runtime/core/host-context.mjs', import.meta.url)) ? './runtime/' : '../';
@@ -18,8 +18,8 @@ const [
 ]);
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
-const readTools = new Set('read_file view_file view_file_outline view_code_item grep_search'.split(' '));
-const assetExts = new Set('png jpg jpeg webp gif bmp ico svg mp4 mov webm wav mp3 pdf'.split(' '));
+const readTools = new Set('read_file view_file view_file_outline view_code_item grep_search list_dir find_by_name'.split(' '));
+const assetExts = new Set('png jpg jpeg webp gif bmp ico svg avif heic tif tiff mp4 mov webm mkv avi wav mp3 ogg flac m4a pdf'.split(' '));
 const docExts = new Set('md mdx txt rst adoc'.split(' '));
 const configExts = new Set('json toml yaml yml ini cfg conf env'.split(' '));
 const sourceExts = new Set('py pyi js mjs cjs ts tsx jsx go rs java kt scala c cc cpp cxx h hpp cs rb php sh bash zsh ps1 psm1 bat cmd css scss less html htm vue svelte sql lua gd swift m mm r jl dart ex exs zig'.split(' '));
@@ -39,14 +39,27 @@ function gemptCliDispatch(command) {
     .map(([word]) => word.replace(/^(['"])(.*)\1$/, '$2'));
   if (!words.length) return null;
   const executable = words[0].split(/[/\\]/).at(-1);
-  let subcommand = '';
+  let args;
   if (/^gempt(?:\.(?:cmd|exe|bat))?$/i.test(executable)) {
-    subcommand = (words[1] || '').toLowerCase();
+    args = words.slice(1);
   } else if (/^node(?:\.exe)?$/i.test(executable) && /(?:^|[/\\])bin[/\\]gempt\.mjs$/i.test(words[1] || '')) {
-    subcommand = (words[2] || '').toLowerCase();
+    args = words.slice(2);
+  } else return null;
+  const [subcommand, action, subaction] = args;
+  if (subcommand === 'run') {
+    const input = {};
+    for (let index = 1; index < args.length; index++) {
+      const flag = /^--([^=]+)(?:=(.*))?$/.exec(args[index]);
+      if (!flag || ['json', 'help'].includes(flag[1])) continue;
+      const value = flag[2] ?? args[++index];
+      if (flag[1] === 'host') input.host_conversation_id = value;
+      if (flag[1] === 'access' || flag[1] === 'workspace') input[flag[1]] = value;
+    }
+    return ['gpt_run', input];
   }
-  if (subcommand === 'run') return 'gpt_run';
-  if (subcommand === 'ask') return 'gpt_ask';
+  if (subcommand === 'ask') return ['gpt_ask', {}];
+  if (subcommand === 'swarm') return ['gpt_swarm', { action }];
+  if (subcommand === 'board' && action === 'swarm') return ['gpt_swarm', { action: subaction }];
   return null;
 }
 
@@ -74,8 +87,6 @@ function gitDirectoryCommand(segment) {
 function metadataSegment(segment) {
   // Nested shell evaluation and redirection can read content inside a listing.
   if (/[&`$(){}<>]/.test(segment)) return false;
-  if (/^(?:ls|dir|Get-ChildItem|gci|tree)(?:\.exe)?(?:\s|$)/i.test(segment)) return true;
-  if (/^rg(?:\.exe)?\s+(?:(?:--hidden|--no-ignore|-uu?)\s+)*--files(?:\s|$)/i.test(segment)) return true;
   const [, verb, rawArgs = ''] = /^git(?:\.exe)?\s+(status|branch|log|rev-parse|tag)(?:\s+(.*))?$/i.exec(gitDirectoryCommand(segment)) || [];
   if (!verb) return false;
   if (verb.toLowerCase() === 'rev-parse') return true;
@@ -93,11 +104,11 @@ function metadataSegment(segment) {
     || (args.includes('--list') || args.includes('-l')) && !arg.startsWith('-'));
 }
 
-function outsideWorkspace(target, roots, cwd) {
-  if (!target || !roots.length || (!isAbsolute(target) && !cwd)) return false;
+function exemptWorkspacePath(target, roots, cwd) {
+  if (!target) return false;
   try {
-    const path = resolvePath(isAbsolute(target) ? target : resolve(cwd, target));
-    return roots.every((root) => !withinPath(path, resolvePath(root)));
+    const path = resolvePath(isAbsolute(target) || !cwd ? target : resolve(cwd, target));
+    return exemptPath(path) || roots.length > 0 && roots.every((root) => !withinPath(path, resolvePath(root)));
   } catch {
     return false;
   }
@@ -106,18 +117,31 @@ function outsideWorkspace(target, roots, cwd) {
 function externalReadSegment(segment, outside) {
   // Exempt only statically identifiable operands. Expansions, redirections,
   // and options with unknown operands keep the normal exploration gate.
-  if (/[`$(){}<>*?]/.test(segment)) return false;
+  if (/[`$(){}<>]/.test(segment)) return false;
   const words = segment.match(/"[^"]*"|'[^']*'|[^\s"']+/g);
   if (!words?.length || words.some((word) => word.includes('\\') && process.platform !== 'win32')) return false;
   const [verb, ...args] = words.map((word) => word.replace(/^(['"])(.*)\1$/, '$2'));
+  if (/^find(?:\.exe)?$/i.test(verb)) {
+    const [root, ...predicates] = args;
+    if (!root || root.startsWith('-') || /[*?]/.test(root) || !outside(root)) return false;
+    for (let index = 0; index < predicates.length; index++) {
+      const op = predicates[index];
+      if (op === '-print' || op === '-print0') continue;
+      if (!['-name', '-iname', '-type', '-maxdepth', '-mindepth'].includes(op) || !predicates[++index]) return false;
+    }
+    return true;
+  }
+  if (/[*?]/.test(segment)) return false;
   if (/^sed(?:\.exe)?$/i.test(verb)) {
     const [quiet, script, ...paths] = args;
     return quiet === '-n' && /^\d+(?:,\d+)?p$/.test(script)
       && paths.length > 0 && paths.every((path) => !path.startsWith('-') && outside(path));
   }
   const read = /^(?:cat|head|tail|wc|Get-Content|gc|type)(?:\.exe)?$/i.test(verb);
-  const search = /^(?:rg|ripgrep|grep)(?:\.exe)?$/i.test(verb);
-  if (!read && !search) return false;
+  const rgFiles = /^(?:rg|ripgrep)(?:\.exe)?$/i.test(verb) && args.includes('--files');
+  const listing = /^(?:ls|dir|Get-ChildItem|gci|tree)(?:\.exe)?$/i.test(verb) || rgFiles;
+  const search = !rgFiles && /^(?:rg|ripgrep|grep)(?:\.exe)?$/i.test(verb);
+  if (!read && !search && !listing) return false;
   const paths = [];
   let flags = true;
   for (let i = 0; i < args.length; i++) {
@@ -129,7 +153,8 @@ function externalReadSegment(segment, outside) {
         if (!/^[+-]?\d+$/.test(args[++i])) return false;
         continue;
       }
-      const known = search ? /^(?:-[inlFvwrHUS]+|--(?:hidden|no-ignore|line-number|ignore-case|fixed-strings))$/
+      const known = listing ? /^(?:-[alh1RFdtu]+|--(?:files|hidden|no-ignore|all)|-(?:Path|LiteralPath|Force|Recurse|Name|Directory|File))$/i
+        : search ? /^(?:-[inlFvwrHUS]+|--(?:hidden|no-ignore|line-number|ignore-case|fixed-strings))$/
         : /^(?:-\d+|-[lwc]+|--(?:lines|bytes)=\d+)$/;
       if (!known.test(arg)) return false;
     } else {
@@ -137,21 +162,18 @@ function externalReadSegment(segment, outside) {
     }
   }
   if (search) paths.shift(); // The first operand is the pattern.
+  if (listing && !paths.length) return outside('.');
   return paths.length > 0 && paths.every((path) => path !== '-' && outside(path));
-}
-
-function exploreCommand(segments) {
-  return segments.some((segment) => readCommand.test(gitDirectoryCommand(segment)));
 }
 
 const reviewRoute = 'For review or analysis of 1–5 known files, use synchronous gpt_ask(file_paths) (fast, cached).';
 const waitHint = 'Run the returned gempt-wait command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600).';
 const milestones = [120, 200, 280];
 const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
-const assistBanner = 'Handle reads, edits, and commands directly in Gemini. Only synchronous gpt_ask(file_paths) is allowed for expert review, math, or hard questions; gpt_run and gpt_swarm are disabled.';
+const assistBanner = 'Handle reads, edits, and commands directly in Gemini. Use gpt_ask(file_paths) for expert review or one read-only gpt_run per user turn with access="inspect" and workspace="inherit".';
 const workSplitBanners = {
-  balanced: 'Coordinate conversation, investigation, and commands in Gemini. Delegate source edits and engineering.',
-  delegate: 'Delegate source edits, workspace reads, and non-meta commands to GPT. Gemini gets 0 workspace reads & 0 non-meta commands/turn.',
+  balanced: 'Gemini can make 2 workspace reads or searches and run 1 non-metadata command per user turn. Delegate source edits and engineering.',
+  delegate: 'Bundle workspace discovery, reads, writes, commands, and verification in end-to-end GPT runs. Gemini gets 0 workspace reads, writes, or non-metadata commands per turn. Use @peer [handoff] for follow-up.',
 };
 const modeTags = {
   gemini: 'OFF',
@@ -197,8 +219,8 @@ function stateFilePath(conversation) {
   return hookStatePath(configPath, conversation);
 }
 
-async function updateState(conversation, operation) {
-  if (!text(conversation)) return operation({});
+async function updateState(conversation, operation, { requirePersistence = false } = {}) {
+  if (!text(conversation)) return requirePersistence ? false : operation({});
   const file = stateFilePath(conversation);
   try {
     return await withLock(`${file}.node.lock`, async () => {
@@ -206,20 +228,40 @@ async function updateState(conversation, operation) {
       const state = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
       const previous = JSON.stringify(state);
       const result = await operation(state);
-      if (JSON.stringify(state) !== previous) {
-        try { atomicJson(file, state); } catch {}
-      }
+      if (JSON.stringify(state) !== previous) atomicJson(file, state);
       return result;
     });
   } catch {
-    return operation(readJsonSafe(file) || {});
+    return requirePersistence ? false : operation(readJsonSafe(file) || {});
   }
 }
 
-function resetCounts(state, key) {
-  state.explore_count = 0;
-  state.cmd_count = 0;
-  state.turn_key = key;
+function updateTurn(state, payload, event, promptHash) {
+  const turnId = payload.turnId ?? payload.turn_id;
+  const invocation = payload.invocationNum ?? payload.invocation_num;
+  const invocationId = payload.invocationId ?? payload.invocation_id;
+  const steps = payload.initialNumSteps ?? payload.initial_num_steps;
+  const entry = event === 'PreInvocation' && (invocation === 0 || invocation === 1 || invocation == null);
+  let marker;
+  if (turnId != null) marker = `turn:${turnId}`;
+  else if (steps != null && (entry || event === 'PreToolUse')) marker = state.turn_steps === steps ? state.turn_marker : `steps:${steps}`;
+  else if (entry && invocationId != null && !(state.last_invocation_num === 0 && invocation === 1)) marker = `invocation:${invocationId}`;
+  const restart = entry && invocation != null && state.last_invocation_num > invocation;
+  const promptChanged = promptHash && state.prompt_hash && promptHash !== state.prompt_hash;
+  if (!state.turn_serial || (marker ? marker !== state.turn_marker : restart || promptChanged)) {
+    state.turn_serial = (Number(state.turn_serial) || 0) + 1;
+    state.turn_marker = marker || '';
+    state.turn_key = `${state.turn_serial}:${state.turn_marker || 'prompt'}`;
+    state.turn_steps = steps ?? null;
+    state.prompt_hash = promptHash;
+    state.explore_count = 0;
+    state.cmd_count = 0;
+    state.inspect_run_count = 0;
+    delete state.fresh_note_shown;
+  }
+  if (promptHash) state.prompt_hash = promptHash;
+  if (event === 'PreInvocation' && invocation != null) state.last_invocation_num = invocation;
+  return state.turn_key;
 }
 
 async function healthy(family, cfg) {
@@ -273,12 +315,12 @@ function normalizedPath(path) {
 
 function exemptPath(path) {
   const normalized = normalizedPath(path);
-  return basename(normalized) === 'skill.md' || exemptParts.some((part) => normalized.includes(part))
+  return basename(normalized) === 'skill.md' || exemptParts.some((part) => `${normalized}/`.includes(part))
     || assetExts.has(extname(normalized).slice(1));
 }
 
 function sourceWrite(path, args) {
-  if (!path || exemptPath(path)) return false;
+  if (!path) return false;
   const normalized = normalizedPath(path);
   const suffix = extname(normalized).slice(1);
   if (docExts.has(suffix)) return false;
@@ -290,6 +332,18 @@ function sourceWrite(path, args) {
     });
   }
   return sourceExts.has(suffix) || ['dockerfile', 'makefile', 'cmakelists.txt', 'justfile', 'procfile'].includes(basename(normalized));
+}
+
+function shellWriteTargets(segment) {
+  const words = segment.match(/"[^"]*"|'[^']*'|>>?|[^\s"'>]+/g) || [];
+  const unquote = word => word.replace(/^(['"])(.*)\1$/, '$2');
+  const targets = words.flatMap((word, index) => /^>>?$/.test(word) && words[index + 1] ? [unquote(words[index + 1])] : []);
+  const [verb, ...args] = words.map(unquote);
+  const operands = args.filter(arg => !arg.startsWith('-'));
+  if (/^(?:tee|touch|rm)(?:\.exe)?$/i.test(verb)) targets.push(...operands);
+  if (/^(?:cp|mv)(?:\.exe)?$/i.test(verb) && operands.length >= 2) targets.push(operands.at(-1));
+  if (/^sed(?:\.exe)?$/i.test(verb) && args.some(arg => /^-i|^--in-place/.test(arg)) && operands.length) targets.push(operands.at(-1));
+  return targets;
 }
 
 function contextTokens(path) {
@@ -317,17 +371,32 @@ function contextTokens(path) {
   return 0;
 }
 
+function toolRequest(payload) {
+  const { name, args } = payload.toolCall || { name: payload.tool_name, args: payload.tool_input };
+  const input = args || {};
+  const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt' ? input.ToolName
+    : typeof name === 'string' ? name.replace(/^mcp_gempt_gempt_/, '') : name;
+  const command = name === 'run_command' ? text(input.CommandLine) : '';
+  const segments = (command.match(/(?:"[^"]*"|'[^']*'|[^"';&|\r\n])+|["']/g) || [])
+    .map((segment) => segment.trim()).filter(Boolean);
+  const toolInput = gemptTools.has(toolName) ? parseToolArguments(name === 'call_mcp_tool' ? input.Arguments : input) : input;
+  const dispatches = gemptTools.has(toolName) ? [[toolName, toolInput]] : segments.map(gemptCliDispatch).filter(Boolean);
+  return { name, input, toolName, command, segments, toolInput, dispatches };
+}
+
 async function handle(payload) {
-  const { workspacePaths = payload.workspace_paths, modelName, hookEventName = payload.hook_event_name, toolCall } = payload;
-  const conversationId = text(payload.conversationId) || text(payload.conversation_id);
+  const { workspacePaths = payload.workspace_paths, modelName } = payload;
+  const hookEventName = payload.hookEventName ?? payload.hook_event_name ?? (payload.toolCall ? 'PreToolUse' : undefined);
+  const request = hookEventName === 'PreToolUse' ? toolRequest(payload) : null;
+  const conversationId = text(payload.conversationId) || text(payload.conversation_id) || text(request?.dispatches[0]?.[1]?.host_conversation_id);
   const family = modelName === 'gemini-pro-orchestrator' ? 'carbon'
     : /(?:^|[^a-z0-9])(hydrogen|neon|carbon)(?:$|[^a-z0-9])/i.exec(String(modelName))?.[1]?.toLowerCase();
   if (hookEventName !== 'PreToolUse' || workspacePaths?.length) {
     await updateHostContext(conversationId, workspacePaths, { geminiFamily: family, configPath });
   }
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
-  const policy = cfg?.routing_policy;
   const ordinary = getWorkSplit(cfg);
+  const quotas = WORKLOAD.profiles[ordinary].quotas;
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
   const concurrency = getConcurrency(cfg);
@@ -337,9 +406,8 @@ async function handle(payload) {
     + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
   const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
   let isWorker = workerSignal(payload);
-  let existing;
   if (text(conversationId)) {
-    existing = readJsonSafe(stateFilePath(conversationId));
+    const existing = readJsonSafe(stateFilePath(conversationId));
     if (isWorker && !existing?.is_worker) {
       await updateState(conversationId, (state) => { state.is_worker = true; });
     }
@@ -347,45 +415,45 @@ async function handle(payload) {
   }
   const userInput = String(payload.lastUserInput || '');
   const bypass = override.test(userInput);
-  const key = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
-  if (key && conversationId && ['PreInvocation', 'PreToolUse'].includes(hookEventName)) {
+  const promptHash = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
+  if (['PreInvocation', 'PreToolUse'].includes(hookEventName)) {
     const active = parallelOverride.test(userInput);
     await updateState(conversationId, (state) => {
-      if (active || state.parallel_bypass?.turn_key !== key) {
-        state.parallel_bypass = { active, turn_key: key, at: now() };
+      const key = updateTurn(state, payload, hookEventName, promptHash);
+      if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
+        state.parallel_bypass = { active, turn_key: promptHash, at: now() };
       }
-    });
-  }
-  if (bypass && key && conversationId && execEnabled) {
-    const entry = payload.initialNumSteps != null ? `${payload.initialNumSteps}:${key}`
-      : existing?.last_entry_key?.endsWith(`:${key}`) ? existing.last_entry_key : `:${key}`;
-    if (!existing?.bypass_turns?.[entry]) {
-      await updateState(conversationId, (state) => {
+      if (bypass && execEnabled && !state.bypass_turns?.[key]) {
         const at = now();
         const turns = state.bypass_turns ||= {};
-        if (turns[entry]) return;
         for (const [prior, time] of Object.entries(turns)) {
           if (time < at - 7 * 86400) delete turns[prior];
         }
-        turns[entry] = at;
+        turns[key] = at;
         state.bypass_count = (Number(state.bypass_count) || 0) + 1;
         state.updated_at = at;
-      });
-    }
+      }
+    });
   }
-  if (Object.hasOwn(payload, 'toolCall') || hookEventName === 'PreToolUse') {
+  if (request) {
     const allow = { decision: 'allow' };
-    const { name, args = {} } = toolCall || { name: payload.tool_name, args: payload.tool_input };
-    const input = args || {};
-    const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt'
-      ? input.ToolName
-      : typeof name === 'string' && name.startsWith('mcp_gempt_gempt_')
-        ? name.slice('mcp_gempt_gempt_'.length)
-        : name;
+    const { name, input, toolName, command, segments, toolInput, dispatches } = request;
+    for (const [dispatch, params] of dispatches) {
+      const policy = checkWorkSplitDispatch(ordinary, dispatch, params);
+      if (!policy.allowed) return { decision: 'deny', reason: policy.reason };
+    }
+    const inspectRuns = dispatches.filter(([dispatch, params]) => dispatch === 'gpt_run' && params.access === 'inspect').length;
+    if (inspectRuns && quotas.inspect_runs !== null) {
+      if (!conversationId) return { decision: 'deny', reason: '[GemPT Assist] Provide host_conversation_id for the per-turn inspect allowance.' };
+      const allowed = await updateState(conversationId, (state) => {
+        const count = (state.inspect_run_count || 0) + inspectRuns;
+        if (count > quotas.inspect_runs) return false;
+        state.inspect_run_count = count;
+        return true;
+      }, { requirePersistence: true });
+      if (!allowed) return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Use gpt_ask or continue in Gemini.` };
+    }
     if (gemptTools.has(toolName)) {
-      const toolInput = name === 'call_mcp_tool' ? parseToolArguments(input.Arguments) : input;
-      const policyCheck = checkWorkSplitDispatch(ordinary, toolName, toolInput);
-      if (!policyCheck.allowed) return { decision: 'deny', reason: policyCheck.reason };
       const parentId = text(toolInput?.host_conversation_id);
       if (toolName !== 'gpt_ctl' && parentId && parentId !== conversationId) {
         await updateHostContext(conversationId, workspacePaths, { parentId, geminiFamily: family, configPath });
@@ -403,25 +471,10 @@ async function handle(payload) {
       }
       return allow;
     }
-    if (name === 'run_command') {
-      const cliDispatch = gemptCliDispatch(text(input.CommandLine));
-      if (cliDispatch) {
-        const policyCheck = checkWorkSplitDispatch(ordinary, cliDispatch);
-        if (!policyCheck.allowed) return { decision: 'deny', reason: policyCheck.reason };
-      }
-    }
     if (name === 'call_mcp_tool') return allow;
     if (!execEnabled || bypass) return allow;
-    const target = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath'].map((key) => text(input[key])).find(Boolean) || '';
-    const cwd = text(payload.cwd) || text(workspacePaths?.[0]) || (extname(target) ? dirname(target) : target) || '.';
-    if (['edit_file', 'write_file'].includes(name)) {
-      if (!sourceWrite(target, input) || !(await healthy(family, cfg))) return allow;
-      return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Source edit (${target}) routed to GemPT execution. `
-        + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
-    }
-    if (ordinary === 'balanced') return allow;
-    if (name !== 'run_command' && !readTools.has(name)) return allow;
-    const command = name === 'run_command' ? text(input.CommandLine) : '';
+    const write = name === 'edit_file' || name === 'write_file';
+    if (!write && name !== 'run_command' && !readTools.has(name)) return allow;
     if (name === 'run_command') {
       if (!command || gemptCommand(command)) return allow;
       // Manual Swarm workers can pass a file as the goal on stdin without exempting arbitrary shell pipelines.
@@ -433,31 +486,46 @@ async function handle(payload) {
       || (host.conversation_id === conversationId ? host : null);
     const roots = [workspacePaths, context?.workspace_paths, [text(process.env.GEMPT_WORKSPACE_ROOT)], [text(payload.cwd)]]
       .map((paths) => Array.isArray(paths) ? paths.map(text).filter(Boolean) : []).find((paths) => paths.length) || [];
-    const readCwd = text(input.Cwd) || text(input.WorkingDirectory) || text(payload.cwd) || roots[0];
-    const outside = (path) => outsideWorkspace(path, roots, readCwd);
-    const targets = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath']
+    const baseCwd = text(payload.cwd) || roots[0];
+    const toolCwd = text(input.Cwd) || text(input.WorkingDirectory);
+    const readCwd = toolCwd && baseCwd ? resolve(baseCwd, toolCwd) : toolCwd || baseCwd;
+    const exempt = (path) => exemptWorkspacePath(path, roots, readCwd);
+    const targets = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath', 'Directory', 'SearchDirectory', 'DirectoryToList']
       .map((key) => text(input[key])).filter(Boolean);
-    let exploring = true;
-    if (name === 'run_command') {
-      const segments = (command.match(/(?:"[^"]*"|'[^']*'|[^"';&|\r\n])+|["']/g) || [])
-        .map((segment) => segment.trim())
-        .filter((segment) => segment && !metadataSegment(segment) && !externalReadSegment(segment, outside));
-      if (!segments.length) return allow;
-      exploring = exploreCommand(segments);
-    } else if (targets.length && targets.every((path) => exemptPath(path) || outside(path))) {
-      return allow;
+    if (targets.length && targets.every(exempt)) return allow;
+    const cwd = readCwd || (targets[0] && dirname(targets[0])) || '.';
+    const writes = write ? targets : segments.flatMap(shellWriteTargets);
+    const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
+    if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
+      if (!(await healthy(family, cfg))) return allow;
+      return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
+        + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
     }
+    if (write) return allow;
+    const charges = { explore_count: Number(readTools.has(name)), cmd_count: 0 };
+    for (const segment of segments) {
+      if (metadataSegment(segment) || gemptCommand(segment) || externalReadSegment(segment, exempt)) continue;
+      charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
+    }
+    if (!charges.explore_count && !charges.cmd_count) return allow;
     if (!(await healthy(family, cfg))) return allow;
-    const limit = 0;
-    const counter = exploring ? 'explore_count' : 'cmd_count';
-    const count = await updateState(conversationId, (state) => {
-      if (key && state.turn_key && key !== state.turn_key) resetCounts(state, key);
-      if (key) state.turn_key = key;
-      state[counter] = (Number(state[counter]) || 0) + 1;
+    const exceeded = await updateState(conversationId, (state) => {
+      const limits = { explore_count: quotas.workspace_reads, cmd_count: quotas.non_metadata_commands };
+      for (const [counter, charge] of Object.entries(charges)) {
+        const limit = limits[counter];
+        const count = (state[counter] || 0) + charge;
+        if (charge && limit !== null && count > limit) {
+          if (limit === 0) state[counter] = count;
+          return { counter, count, limit };
+        }
+      }
+      for (const [counter, charge] of Object.entries(charges)) state[counter] = (state[counter] || 0) + charge;
       state.updated_at = now();
-      return state[counter];
+      return null;
     });
-    if (count <= limit) return allow;
+    if (!exceeded) return allow;
+    const { counter, count, limit } = exceeded;
+    const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
     const hint = exploring ? 'Use access="inspect" for exploration. (Say "自己查" to bypass.)'
@@ -476,7 +544,7 @@ async function handle(payload) {
     if (!await updateState(conversationId, rememberRouting)) return {};
     if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
     if (ordinary === 'assist') {
-      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads; gpt_ask only${family ? `, family=${family}` : ''}).\n`
+      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''}).\n`
         + assistBanner + bindingHint)] };
     }
     return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''}).\n`
@@ -495,14 +563,6 @@ async function handle(payload) {
         user_markdown: `⚠️ 当前会话上下文已达 **${tokens}k tokens**（越过 ${highest}k 里程碑），继续多轮对话将成倍重放 Gemini 缓存。建议输入 \`/compact\` 压缩上下文，或开新对话继续。`,
       } } });
     }
-    const entry = `${payload.initialNumSteps ?? ''}:${key}`;
-    if (hookEventName === 'PreInvocation' && [0, 1].includes(payload.invocationNum) &&
-        !(conversationId && state.last_entry_key === entry && (entry !== ':' || now() - state.last_entry_at < 15))) {
-      resetCounts(state, key);
-      state.last_entry_key = entry;
-      state.last_entry_at = now();
-      state.updated_at = state.last_entry_at;
-    }
     if (state.routing_key !== routingKey) {
       if (ordinary === 'gemini') {
         rememberRouting(state);
@@ -513,6 +573,15 @@ async function handle(payload) {
       } else if (execEnabled && !bypass && await healthy(family, cfg)) {
         rememberRouting(state);
         result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
+      }
+    }
+    if (hookEventName === 'PreInvocation' && conversationId && !isWorker && ordinary !== 'gemini' && !state.fresh_note_shown) {
+      const { readHostFreshRatio } = await import(`${runtime}core/host-fresh.mjs`);
+      const ratio = readHostFreshRatio(conversationId, { sessionsDir: resolveSessionsDir(), brainDir: process.env.GEMPT_AGY_BRAIN_DIR,
+        transcriptPath: payload.transcriptPath, profile: ordinary });
+      if (ratio.combined_fresh >= 20_000 && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
+        state.fresh_note_shown = true;
+        result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.actual_gpt_share}% (${ratio.status}, target ${ratio.target_gpt_share}%). Never dispatch solely to pad metrics.`));
       }
     }
     return result;

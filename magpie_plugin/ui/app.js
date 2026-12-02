@@ -10,11 +10,11 @@ export function mountConsole(root, transport, {
   const LIVE_POLL_MS = 2800;
   const RATIO_RANGE_STORAGE_KEY = 'gempt-ratio-range';
   const RATIO_RANGE_TITLES = {
-    '1h': '1 小时内实际工作量占比',
-    '6h': '6 小时内实际工作量占比',
-    today: '今天实际工作量占比',
-    '24h': '近 24h 实际工作量占比',
-    '7d': '近 7 天实际工作量占比',
+    '1h': '1 小时内未缓存 Token 占比',
+    '6h': '6 小时内未缓存 Token 占比',
+    today: '今天未缓存 Token 占比',
+    '24h': '近 24h 未缓存 Token 占比',
+    '7d': '近 7 天未缓存 Token 占比',
   };
   const SUPPORTS_HAS = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('selector(:has(*))');
   const $ = (id) => root.querySelector(`#${id}`);
@@ -264,7 +264,9 @@ export function mountConsole(root, transport, {
     off: '已关闭',
     no_data: '暂无数据',
     warming_up: '样本积累中',
-    observing: '实时观测',
+    on_target: '达标',
+    under_target: '偏低',
+    over_target: '偏高',
   };
 
   function renderTokenRatio(ratio) {
@@ -287,38 +289,40 @@ export function mountConsole(root, transport, {
 
     if (badge) {
       badge.textContent = tr(RATIO_STATUS[ratio.status]) || tr(RATIO_STATUS.no_data);
-      badge.dataset.tone = ratio.status === 'observing' ? 'ok' : 'neutral';
+      badge.dataset.tone = { on_target: 'ok', under_target: 'attention', over_target: 'attention' }[ratio.status] || 'neutral';
     }
-    const hasData = typeof ratio.actual_gpt_share === 'number' && Number(ratio.combined_total || 0) > 0;
+    const hasData = typeof ratio.actual_gpt_share === 'number' && ratio.combined_fresh > 0;
     const gptPct = hasData ? Math.max(0, Math.min(100, ratio.actual_gpt_share)) : 0;
     const gemPct = hasData ? Math.max(0, Math.min(100, 100 - gptPct)) : 0;
 
     if (gptBar) gptBar.style.width = `${gptPct}%`;
     if (gemBar) gemBar.style.width = `${gemPct}%`;
     if (tick) {
-      tick.hidden = true;
+      tick.hidden = !Number.isFinite(ratio.target_gpt_share);
+      if (!tick.hidden) tick.style.left = `${ratio.target_gpt_share}%`;
     }
     if (track) {
       track.setAttribute('aria-label', hasData
         ? tr("{0}，GPT 占 {1}%，Gemini 占 {2}%", rangeTitle, gptPct.toFixed(1), gemPct.toFixed(1))
-        : tr("{0}，暂无可计算的工作量占比", rangeTitle));
+        : tr("{0}，暂无未缓存 Token", rangeTitle));
     }
 
     if (gptText) {
       gptText.textContent = hasData
-        ? tr("GPT / 委派 {0}% · {1}", gptPct.toFixed(1), formatCompactTokens(ratio.gpt_tokens))
+        ? tr("GPT / 委派 {0}% · {1}", gptPct.toFixed(1), formatCompactTokens(ratio.gpt_fresh_tokens))
         : tr('GPT 暂无数据');
       gptText.title = hasData ? tr("GPT 总 Token {0}（含缓存）", formatCompactTokens(ratio.gpt_tokens)) : '';
     }
     if (gemText) {
       gemText.textContent = hasData
-        ? `Gemini ${gemPct.toFixed(1)}% · ${formatCompactTokens(ratio.gemini_tokens)}`
+        ? `Gemini ${gemPct.toFixed(1)}% · ${formatCompactTokens(ratio.gemini_fresh_tokens)}`
         : tr('Gemini 暂无数据');
     }
     if (metaEl) {
-      const total = ratio.actual_gpt_total_share;
-      metaEl.textContent = typeof total === 'number' ? tr("含缓存 {0}%", total.toFixed(1)) : tr('仅观测实际消耗');
-      metaEl.title = tr('主占比按工作量 in + 5×out 计算，「含缓存」为 GPT 占总 Token 的比例；仅观测，不自动催单或改档');
+      metaEl.textContent = Number.isFinite(ratio.target_gpt_share)
+        ? tr(ratio.profile === 'delegate' ? '目标 ≥{0}%' : '目标 {0}%', ratio.target_gpt_share) : '';
+      metaEl.title = tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
+        ratio.actual_gpt_work_share?.toFixed(1) ?? '—', ratio.actual_gpt_total_share?.toFixed(1) ?? '—');
     }
   }
 
@@ -435,7 +439,7 @@ export function mountConsole(root, transport, {
     const detail = gemptOff
       ? tr('重新开启 GemPT 后恢复此并发设置。')
       : assistOnly
-        ? tr('仅顾问模式只使用同步 gpt_ask，不拉起并发工位。')
+        ? tr('每回合最多一次只读检查。')
         : tr(profiles[state.concurrency]?.detail || '');
     const hint = $('concurrency-detail');
     if (hint.textContent !== detail) hint.textContent = detail;

@@ -11,7 +11,7 @@ description: >-
 
 GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MCP 提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种可插拔执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）以及按 Hydrogen、Neon、Carbon 家族配对 Magpie 模型。
 
-> 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 4 档工作分工（关闭 GemPT / 仅顾问 / 协同分工 / 全权托管）提供双向硬门控：不仅决定何时将工作交给 GPT，也会在关闭与仅顾问模式下硬拦截不允许的派单。并发模式 `routing_policy.concurrency` 仅在「协同分工 / 全权托管」下控制活动 GPT 工位数和助手深度。
+> 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 4 档工作分工（关闭 GemPT / 轻量协助 / 协同分工 / 全权托管）提供双向硬门控：不仅决定何时将工作交给 GPT，也会在关闭与轻量协助模式下硬拦截不允许的派单。并发模式 `routing_policy.concurrency` 仅在「协同分工 / 全权托管」下控制活动 GPT 工位数和助手深度。
 
 按并发模式和任务范围选工位。Gemini 澄清目标、核对返回的证据，并向用户简报结果。
 
@@ -47,10 +47,10 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ### 4 档工作分工双向门控
 
-- **关闭 GemPT（`gemini`）**：彻底硬锁死新派单（Hook 与 MCP Server 双层拦截 `gpt_ask`、`gpt_run` 及 `gpt_swarm` 新增/规划/开频道，仅保留 `gpt_ctl`、`gpt_board` 与 `gpt_swarm` 的 `status`/`models`/`kill` 收尾旧任务）；Gemini 全自由。
-- **仅顾问（`assist`）**：Gemini 自由读写改与跑命令；仅放行同步 `gpt_ask`，硬拦截 `gpt_run` 与 `gpt_swarm` 新建工位，禁用并发设置。
-- **协同分工（`balanced`）**：Gemini 自由探索、跑命令与设计，源码写入硬拦截交 GPT 工位实施；并发按 `concurrency` 生效。
-- **全权托管（`delegate`）**：源码写入、工作区内容读取与非元数据命令全交 GPT（每回合 0 读 0 命令）。媒体、技能文件、Antigravity brain 路径、GemPT 操作和元数据探查（如普通 `git status`、`rg --files`）均有豁免。
+- **关闭 GemPT（0%）**：阻止 GPT 咨询、新派单和工位唤醒。现有任务仍可查看、回复或中止。
+- **轻量协助（约 15%）**：Gemini 自由读写和运行命令。每个用户回合允许咨询和一次 `gpt_run(access="inspect", workspace="inherit")`，不启用并发。
+- **协同分工（约 50%）**：Gemini 每个用户回合可读取、搜索或列出工作区两次，运行一条非元数据命令。源码修改交给 GPT。
+- **全权托管（80% 以上）**：GPT 接手工作区探查、所有写入（包括文档与配置）和非元数据命令。整包派发调查、实施、验收，通过 `@peer [handoff]` 在工位间复核。比例以未缓存输入加输出计算，勿为凑比例派单。
 - 在协同分工 / 全权托管下，用户明示 `自己改` / `自己查` / `自己跑` 时，本回合由 Gemini 直接处理。
 
 ### Gemini 配对与思考强度

@@ -13,7 +13,7 @@ import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 
 const HEARTBEAT_SEC = 30;
 const STALE_SEC = 0;
-const monitorUsage = '[--heartbeat-sec N] [--stale-sec N]';
+const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
 export const waitUsage = (command) => `Usage: ${command} [--all] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
 export const STATUS_USAGE = 'Usage: gempt status [RUN_ID | --run-id RUN_ID | --run-ids RUN_ID[,RUN_ID...]] [--wait | --wait-all] [--heartbeat-sec N] [--stale-sec N] [--config PATH] [--json]';
@@ -117,17 +117,32 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
   };
 }
 
-function waitReceipt(record) {
+function compactCommands(commands) {
+  return commands.map(entry => {
+    if (!entry || typeof entry.output !== 'string') return entry;
+    const { output, ...summary } = entry;
+    if (entry.exit_code && output) summary.output_tail = output.slice(-1024);
+    return summary;
+  });
+}
+
+function waitReceipt(record, compact) {
   const { before, after, config_path, source, pid, ...receipt } = record;
   if (after?.status?.trim() && after.status.trim() !== before?.status?.trim()) {
     const files = after.status.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     receipt.changed_files = files;
   }
   const verification = record.result?.verification;
+  if (compact && Array.isArray(record.progress?.recent_commands)) {
+    receipt.progress = { ...record.progress, recent_commands: compactCommands(record.progress.recent_commands) };
+  }
+  if (compact && Array.isArray(record.result?.commands)) {
+    receipt.result = { ...record.result, commands: compactCommands(record.result.commands) };
+  }
   if (Array.isArray(verification?.checks)) {
-    const checks = verification.checks.map((check) => check.exit_code && check.output
+    const checks = compact ? compactCommands(verification.checks) : verification.checks.map((check) => check.exit_code && check.output
       ? { ...check, output_tail: check.output } : check);
-    receipt.result = { ...record.result, verification: { ...verification, checks } };
+    receipt.result = { ...receipt.result, verification: { ...verification, checks } };
   }
   return { ...receipt, ...replyFields(record) };
 }
@@ -273,6 +288,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
       options: { ...monitorOptions, ...(legacy ? { 'run-id': { type: 'string' }, 'run-ids': { type: 'string' },
         wait: { type: 'boolean' }, 'wait-all': { type: 'boolean' } } : {
           all: { type: 'boolean' },
+          compact: { type: 'boolean' },
           board: { type: 'string' },
           since: { type: 'string' },
           channel: { type: 'string' },
@@ -325,7 +341,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
       }),
     });
     const runs = Object.fromEntries(Object.entries(result.runs).map(([id, record]) =>
-      [id, { ...(wait ? waitReceipt(record) : { ...record, ...replyFields(record) }), ...stalls.get(id) }]));
+      [id, { ...(wait ? waitReceipt(record, values.compact) : { ...record, ...replyFields(record) }), ...stalls.get(id) }]));
     const records = Object.values(runs);
     const single = !values['run-ids'] && records.length === 1;
     console.log(JSON.stringify(single ? records[0] : { ...result, runs, ...stalls.values().next().value }));

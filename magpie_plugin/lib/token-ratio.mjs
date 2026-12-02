@@ -1,19 +1,18 @@
 /**
  * Gemini vs. GPT token-ratio telemetry for the MCP server and Magpie control panel.
  */
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { createBackgroundWorker, serveBackgroundWorker } from './background-worker.mjs';
 import { extname, join, resolve } from 'node:path';
-import { WORKLOAD } from '../../core/assets.mjs';
-import { getWorkSplit, normalizeWorkSplit } from '../../core/config.mjs';
+import { classifyRatioModel, freshShares, freshTarget } from '../../core/host-fresh.mjs';
 import { readJsonSafe, resolveSessionsDir } from '../../core/config.mjs';
+export { readHostFreshRatio } from '../../core/host-fresh.mjs';
 
 export const RATIO_RANGES = Object.freeze(['1h', '6h', 'today', '24h', '7d']);
 const ROLLING_HOURS = { '1h': 1, '6h': 6, '24h': 24, '7d': 168 };
 const HOUR_MS = 3_600_000;
-const MIN_SAMPLE_TOKENS = 20_000;
 export const OUTPUT_WEIGHT = 5;
 export const MAX_USAGE_TAIL_BYTES = 16 * 1024 * 1024;
 const USAGE_READ_CHUNK_BYTES = 256 * 1024;
@@ -31,6 +30,7 @@ const MEDIA_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.
 
 const _memCache = new Map();
 const files = new Map();
+const ledgers = new Map();
 
 function readCachedFile(path, stat, parse, variant = '') {
   const signature = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${variant}`;
@@ -115,18 +115,6 @@ function classifyToolCall(name, args) {
   return 'work';
 }
 
-function classifyModel(model, provider = '') {
-  const m = String(model || '').trim().toLowerCase();
-  const p = String(provider || '').trim().toLowerCase();
-  if (m.includes('gpt') || p === 'codex' || p === 'openai' || m.startsWith('codex/') || m.startsWith('openai/')) {
-    return 'gpt';
-  }
-  if (m.includes('gemini') || p === 'gemini' || p === 'google' || p === 'vertex' || p === 'antigravity') {
-    return 'gemini';
-  }
-  return 'other';
-}
-
 function parseTimestampMs(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     const ms = raw < 1e12 ? raw * 1000 : raw;
@@ -138,8 +126,9 @@ function parseTimestampMs(raw) {
 }
 
 function isGemptToolCall(name, args) {
+  const unquote = (value) => typeof value === 'string' ? value.replace(/^"(.*)"$/, '$1') : '';
   return GEMPT_TOOLS.has(name.split('__').at(-1))
-    || (name === 'call_mcp_tool' && (args.ServerName === 'gempt_gempt' || GEMPT_TOOLS.has(args.ToolName)))
+    || (name === 'call_mcp_tool' && (unquote(args.ServerName) === 'gempt_gempt' || GEMPT_TOOLS.has(unquote(args.ToolName))))
     || (name === 'invoke_subagent' && args.TypeName === 'gempt-worker')
     || (name === 'run_command' && GEMPT_COMMAND.test(String(args.CommandLine || '').trim()));
 }
@@ -175,7 +164,7 @@ function readTranscriptFile(filePath) {
       if (cat === 'work') mask |= 2;
       else if (cat === 'swarm' || cat === 'vision') mask |= 4;
     }
-    rows.push([ts, mask, classifyModel(obj.model || '') === 'gpt', obj.input_tokens, obj.output_tokens, obj.cache_read_tokens]);
+    rows.push([ts, mask, classifyRatioModel(obj.model) === 'gpt', obj.input_tokens, obj.output_tokens, obj.cache_read_tokens]);
   }
   return { rows, swarmParent };
 }
@@ -287,85 +276,96 @@ function scanAgyBrain(brainDir, sessionsDir, cutoffMs, nowMs, gemini, gpt) {
   };
 }
 
-function readUsageRows(usageFile, size, start) {
-  const truncated = start > 0;
-  const rows = [];
-  const processLine = (buf) => {
-    const raw = buf.toString('utf-8').trim();
-    if (!raw) return;
-    let obj;
-    try { obj = JSON.parse(raw); } catch { return; }
-    if (!obj || typeof obj !== 'object') return;
-    const ts = parseTimestampMs(obj.t ?? obj.created_at ?? obj.timestamp);
-    if (ts === null) return;
-    const cls = classifyModel(obj.served || obj.model || obj.req, obj.provider);
-    const cached = obj.cache_read ?? obj.cached_input_tokens ?? obj.cache_read_tokens ?? 0;
-    // Short Magpie input is uncached. Canonical input already includes hits.
-    const fresh = obj.in ?? Math.max(0, (obj.input_tokens ?? 0) - cached);
-    rows.push([ts, cls, fresh, obj.out ?? obj.output_tokens, cached]);
-  };
+function parseUsageRow(line, since) {
+  let obj;
+  try { obj = JSON.parse(line.toString('utf8')); } catch { return null; }
+  if (!obj || typeof obj !== 'object') return null;
+  const ts = parseTimestampMs(obj.t ?? obj.created_at ?? obj.timestamp ?? obj.ts);
+  if (ts === null || ts < since) return null;
+  const family = classifyRatioModel(obj.served || obj.served_model || obj.model || obj.req, obj.provider);
+  const cached = obj.cache_read ?? obj.cached_input_tokens ?? obj.cache_read_tokens ?? 0;
+  const fresh = obj.in ?? Math.max(0, (obj.input_tokens ?? 0) - cached);
+  return [ts, family, fresh, obj.out ?? obj.output_tokens, cached];
+}
 
+function precedingBytes(fd, offset, maxBytes = 4096) {
+  const bytes = Buffer.alloc(Math.min(offset, maxBytes));
+  const count = readSync(fd, bytes, 0, bytes.length, offset - bytes.length);
+  return bytes.subarray(0, count);
+}
+
+function readUsageRows(usageFile, cutoffMs, nowMs, byteLimit) {
   let fd;
   try {
     fd = openSync(usageFile, 'r');
-    const chunk = Buffer.alloc(Math.min(USAGE_READ_CHUNK_BYTES, size - start));
-    let carry = Buffer.alloc(0);
-    let oversized = false;
-    let skipFirst = truncated;
-    for (let pos = start; pos < size;) {
-      const n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
-      if (n <= 0) break;
-      const slice = chunk.subarray(0, n);
+    const { dev, ino, size: fileSize, mtimeNs, ctimeNs } = fstatSync(fd, { bigint: true });
+    const size = Number(fileSize);
+    const start = Math.max(0, size - byteLimit);
+    const dayMs = 24 * HOUR_MS;
+    const since = Math.floor(Math.min(cutoffMs, nowMs - 7 * dayMs) / dayMs) * dayMs;
+    let ledger = ledgers.get(usageFile);
+    if (!ledger || ledger.dev !== dev || ledger.ino !== ino || ledger.offset > size || ledger.start !== start
+        || ledger.since > cutoffMs || (ledger.offset === size && (ledger.mtimeNs !== mtimeNs || ledger.ctimeNs !== ctimeNs))
+        || !ledger.anchor.equals(precedingBytes(fd, ledger.offset))) {
+      ledger = { dev, ino, start, offset: start, since, rows: [], carry: Buffer.alloc(0),
+        skip: start > 0 && precedingBytes(fd, start, 1)[0] !== 10 };
+    } else if (ledger.since < since) {
+      ledger.rows = ledger.rows.filter(([ts]) => ts >= since);
+      ledger.since = since;
+    }
+    if (ledger.offset === size && ledger.mtimeNs === mtimeNs && ledger.ctimeNs === ctimeNs) return ledger;
+    const chunk = Buffer.alloc(Math.min(USAGE_READ_CHUNK_BYTES, size - ledger.offset));
+    while (ledger.offset < size) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - ledger.offset), ledger.offset);
+      if (!count) throw new Error('Ledger changed while reading');
+      const slice = chunk.subarray(0, count);
       let lineStart = 0;
       for (let nl; (nl = slice.indexOf(10, lineStart)) >= 0; lineStart = nl + 1) {
-        if (skipFirst) {
-          skipFirst = false;
-        } else if (!oversized && carry.length + nl - lineStart <= MAX_USAGE_LINE_BYTES) {
+        if (!ledger.skip && ledger.carry.length + nl - lineStart <= MAX_USAGE_LINE_BYTES) {
           const part = slice.subarray(lineStart, nl);
-          processLine(carry.length ? Buffer.concat([carry, part]) : part);
+          const row = parseUsageRow(ledger.carry.length ? Buffer.concat([ledger.carry, part]) : part, ledger.since);
+          if (row) ledger.rows.push(row);
         }
-        carry = Buffer.alloc(0);
-        oversized = false;
+        ledger.carry = Buffer.alloc(0);
+        ledger.skip = false;
       }
       const rest = slice.subarray(lineStart);
-      if (!skipFirst) {
-        oversized ||= carry.length + rest.length > MAX_USAGE_LINE_BYTES;
-        if (!oversized && rest.length) carry = Buffer.concat([carry, rest]);
-      }
-      pos += n;
+      ledger.skip ||= ledger.carry.length + rest.length > MAX_USAGE_LINE_BYTES;
+      if (!ledger.skip && rest.length) ledger.carry = Buffer.concat([ledger.carry, rest]);
+      ledger.offset += count;
     }
-    if (!skipFirst && !oversized && carry.length) {
-      processLine(carry);
-    }
+    ledger.pending = !ledger.skip && ledger.carry.length ? parseUsageRow(ledger.carry, ledger.since) : null;
+    Object.assign(ledger, { mtimeNs, ctimeNs, anchor: precedingBytes(fd, ledger.offset) });
+    if (!ledgers.has(usageFile) && ledgers.size >= 4) ledgers.delete(ledgers.keys().next().value);
+    ledgers.set(usageFile, ledger);
+    return ledger;
   } catch {
+    ledgers.delete(usageFile);
     return null;
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
   }
-  return rows;
 }
 
 function scanMagpieUsage(magpieDir, cutoffMs, nowMs, gemini, gpt, other, maxTailBytes) {
   const empty = { matched: 0, truncated: false };
   if (!magpieDir) return empty;
   const usageFile = join(magpieDir, 'usage.jsonl');
-  let stat;
-  try { stat = statSync(usageFile, { bigint: true }); } catch { return empty; }
-  const size = Number(stat.size);
-  if (!size) return empty;
-  const tailLimit = Number.isFinite(maxTailBytes) && maxTailBytes > 0 ? Math.trunc(maxTailBytes) : MAX_USAGE_TAIL_BYTES;
-  const start = Math.max(0, size - tailLimit);
-  const rows = readCachedFile(usageFile, stat, () => readUsageRows(usageFile, size, start), start);
+  const tailLimit = Number.isFinite(maxTailBytes) && maxTailBytes > 0 ? Math.trunc(maxTailBytes) : Infinity;
+  const ledger = readUsageRows(usageFile, cutoffMs, nowMs, tailLimit);
+  if (!ledger) return empty;
   let matched = 0;
   const buckets = { gemini, gpt, other };
-  for (const [ts, cls, input, output, cache] of rows || []) {
-    if (ts < cutoffMs || ts > nowMs) continue;
+  const collect = ([ts, cls, input, output, cache]) => {
+    if (ts < cutoffMs || ts > nowMs) return;
     addTokens(buckets[cls], input, output, cache);
     matched++;
-  }
-  return { matched, truncated: start > 0 };
+  };
+  ledger.rows.forEach(collect);
+  if (ledger.pending) collect(ledger.pending);
+  return { matched, truncated: ledger.start > 0 };
 }
 
 export function readTokenRatio({
@@ -375,7 +375,7 @@ export function readTokenRatio({
   sessionsDir,
   brainDir,
   magpieConfigDir,
-  maxUsageTailBytes = MAX_USAGE_TAIL_BYTES,
+  maxUsageTailBytes,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   nowMs,
   requestTime,
@@ -412,30 +412,24 @@ export function readTokenRatio({
     scanMagpieUsage(resolvedMagpie, cutoffMs, now, gemini, gpt, other, maxUsageTailBytes);
 
   const combinedWork = gemini.work + gpt.work;
-  const combinedFresh = gemini.fresh + gpt.fresh;
   const combinedTotal = gemini.total + gpt.total;
   const actualGptWorkShare = combinedWork > 0 ? Math.round((gpt.work / combinedWork) * 1000) / 10 : null;
-  const actualGptFreshShare = combinedFresh > 0 ? Math.round((gpt.fresh / combinedFresh) * 1000) / 10 : null;
   const actualGptTotalShare = combinedTotal > 0 ? Math.round((gpt.total / combinedTotal) * 1000) / 10 : null;
-  const actualGptShare = actualGptWorkShare;
-  const actualGeminiShare = actualGptShare !== null ? Math.round((100 - actualGptShare) * 10) / 10 : null;
 
   const snapshot = {
     range: selectedRange,
     window_hours: (now - cutoffMs) / HOUR_MS,
-    metric: 'attributable_work_in_plus_5out',
+    ...freshShares(gpt.fresh, gemini.fresh),
     scope,
     truncated: usageTruncated,
     gemini,
     gpt,
     other,
+    gemini_tokens: gemini.total,
+    gpt_tokens: gpt.total,
     combined_work: combinedWork,
-    combined_fresh: combinedFresh,
     combined_total: combinedTotal,
-    actual_gpt_share: actualGptShare,
-    actual_gemini_share: actualGeminiShare,
     actual_gpt_work_share: actualGptWorkShare,
-    actual_gpt_fresh_share: actualGptFreshShare,
     actual_gpt_total_share: actualGptTotalShare,
     sources: {
       agy_files: agyFiles, excluded_sessions: excludedSessions,
@@ -456,25 +450,24 @@ export function readTokenRatio({
 
 export function resolveBudget(profile, options = {}) {
   const snapshot = readTokenRatio(options);
-  const normalized = normalizeWorkSplit(profile) ?? 'balanced';
-  const status = normalized === 'gemini' ? 'off' : snapshot.combined_total === 0 ? 'no_data'
-    : snapshot.combined_work < MIN_SAMPLE_TOKENS ? 'warming_up' : 'observing';
   return {
-    status,
+    ...freshTarget(profile, snapshot),
     metric: snapshot.metric,
-    profile: normalized,
     range: snapshot.range,
     scope: snapshot.scope,
     truncated: snapshot.truncated,
-    target_gpt_share: null,
     actual_gpt_share: snapshot.actual_gpt_share,
     actual_gemini_share: snapshot.actual_gemini_share,
     actual_gpt_fresh_share: snapshot.actual_gpt_fresh_share,
+    actual_gpt_work_share: snapshot.actual_gpt_work_share,
     actual_gpt_total_share: snapshot.actual_gpt_total_share,
+    gpt_fresh_tokens: snapshot.gpt_fresh_tokens,
+    gemini_fresh_tokens: snapshot.gemini_fresh_tokens,
+    combined_fresh: snapshot.combined_fresh,
     gemini_work_tokens: snapshot.gemini.work,
     gpt_work_tokens: snapshot.gpt.work,
-    gemini_tokens: snapshot.gemini.total,
-    gpt_tokens: snapshot.gpt.total,
+    gemini_tokens: snapshot.gemini_tokens,
+    gpt_tokens: snapshot.gpt_tokens,
     combined_work: snapshot.combined_work,
     combined_total: snapshot.combined_total,
     skipped_non_gempt_sessions: snapshot.sources.skipped_non_gempt_sessions,

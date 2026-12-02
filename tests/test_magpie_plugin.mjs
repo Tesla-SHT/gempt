@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { execFile } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -570,20 +570,21 @@ test('UI token-ratio card offers all ranges, shows observation states and has no
     tr: (str, ...args) => args.length ? str.replace(/\{(\d+)\}/g, (_, i) => args[i]) : str,
   });
   for (const [range, titleText, status, badgeText] of [
-    ['1h', '1 小时内实际工作量占比', 'off', '已关闭'],
-    ['6h', '6 小时内实际工作量占比', 'no_data', '暂无数据'],
-    ['today', '今天实际工作量占比', 'warming_up', '样本积累中'],
-    ['24h', '近 24h 实际工作量占比', 'observing', '实时观测'],
-    ['7d', '近 7 天实际工作量占比', 'observing', '实时观测'],
+    ['1h', '1 小时内未缓存 Token 占比', 'off', '已关闭'],
+    ['6h', '6 小时内未缓存 Token 占比', 'no_data', '暂无数据'],
+    ['today', '今天未缓存 Token 占比', 'warming_up', '样本积累中'],
+    ['24h', '近 24h 未缓存 Token 占比', 'under_target', '偏低'],
+    ['7d', '近 7 天未缓存 Token 占比', 'on_target', '达标'],
+    ['7d', '近 7 天未缓存 Token 占比', 'over_target', '偏高'],
   ]) {
-    const total = status === 'observing' ? 66.7 : null;
-    renderTokenRatio({ range, target_gpt_share: null, status, actual_gpt_total_share: total });
+    renderTokenRatio({ range, target_gpt_share: 50, status, combined_fresh: 30_000, actual_gpt_share: 48, actual_gpt_total_share: 66.7 });
     assert.equal(card.hidden, false);
     assert.equal(title.textContent, titleText);
     assert.equal(badge.textContent, badgeText);
-    assert.equal(tick.hidden, true);
-    assert.equal(meta.textContent, total === null ? '仅观测实际消耗' : '含缓存 66.7%');
-    assert.match(meta.title, /in \+ 5×out/);
+    assert.equal(tick.hidden, false);
+    assert.equal(tick.style.left, '50%');
+    assert.equal(meta.textContent, '目标 50%');
+    assert.match(meta.title, /未缓存输入 \+ 输出/);
   }
 });
 
@@ -902,10 +903,12 @@ test('token-ratio scopes Antigravity usage to conversations with recent GemPT ac
     assert.equal(snapshot.gemini.work, 10_000);
     assert.equal(snapshot.gpt.work, 20_000);
     assert.equal(snapshot.actual_gpt_share, 66.7);
+    assert.equal(snapshot.actual_gpt_work_share, 66.7);
   };
   for (const call of [
     { name: 'gpt_run' },
     { name: 'call_mcp_tool', args: { ServerName: 'gempt_gempt', ToolName: 'gpt_run' } },
+    { name: 'call_mcp_tool', args: { ServerName: '"gempt_gempt"', ToolName: '"gpt_run"' } },
     { name: 'invoke_subagent', args: { TypeName: 'gempt-worker' } },
     ...['gempt run --goal -', 'gempt ask --goal -', 'gempt-wait 123', 'gempt steer 123 update',
       'gempt reply-tool 123 ask_1 reply', 'cat brief.txt | gempt run --goal -',
@@ -925,7 +928,7 @@ test('token-ratio scopes Antigravity usage to conversations with recent GemPT ac
   const fallback = read();
   assert.equal(fallback.scope, 'all_sessions');
   assert.equal(fallback.sources.skipped_non_gempt_sessions, 0);
-  assert.equal(fallback.actual_gpt_share, 2);
+  assert.equal(fallback.actual_gpt_share, 1.2);
   saveRun(recent);
   assertScoped();
 });
@@ -2669,7 +2672,7 @@ test('requests and sessions analytics return buckets, breakdowns, speed board, 5
   }
 });
 
-test('token-ratio reports weighted work and cache-inclusive shares independently of the target', async () => {
+test('token-ratio makes fresh tokens primary and retains weighted work and cache-inclusive shares', async () => {
   const { readTokenRatio, resolveBudget } = await import('../magpie_plugin/lib/token-ratio.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'gempt-ratio-'));
   try {
@@ -2703,18 +2706,23 @@ test('token-ratio reports weighted work and cache-inclusive shares independently
     assert.equal(snap.sources.skipped_non_gempt_sessions, 0);
     assert.equal(snap.gemini.total, 9_000_000);
     assert.equal(snap.gpt.total, 1_000_000);
-    // Attributable work = in + 5*out: gemini=1.4M, gpt=150k -> 9.7% (total share remains 10.0%)
-    assert.equal(snap.actual_gpt_share, 9.7);
-    assert.equal(snap.actual_gemini_share, 90.3);
+    assert.equal(snap.actual_gpt_share, 9.9);
+    assert.equal(snap.actual_gemini_share, 90.1);
+    assert.equal(snap.actual_gpt_work_share, 9.7);
     assert.equal(snap.actual_gpt_total_share, 10.0);
 
     const options = { brainDir, magpieConfigDir: magpieDir, sessionsDir: join(dir, 'sessions'), cacheTtlMs: 0 };
     for (const [profile, normalized] of Object.entries({ gemini: 'gemini', gemini_first: 'assist', assist: 'assist', balanced: 'balanced', gpt: 'delegate', gpt_first: 'delegate', delegate: 'delegate' })) {
       const ratio = resolveBudget(profile, options);
       assert.equal(ratio.profile, normalized);
-      assert.equal(ratio.target_gpt_share, null);
-      assert.equal(ratio.status, normalized === 'gemini' ? 'off' : 'observing');
-      assert.equal(ratio.actual_gpt_share, 9.7);
+      assert.equal(ratio.target_gpt_share, { gemini: 0, assist: 15, balanced: 50, delegate: 80 }[normalized]);
+      assert.deepEqual(ratio.target_band, { gemini: [0, 0], assist: [10, 20], balanced: [45, 55], delegate: [80, 100] }[normalized]);
+      assert.equal(ratio.status, normalized === 'gemini' ? 'off' : 'under_target');
+      assert.equal(ratio.metric, 'uncached_fresh_in_plus_out');
+      assert.equal(ratio.actual_gpt_share, 9.9);
+      assert.equal(ratio.actual_gpt_work_share, 9.7);
+      assert.deepEqual([ratio.gpt_fresh_tokens, ratio.gemini_fresh_tokens, ratio.combined_fresh], [110_000, 1_000_000, 1_110_000]);
+      assert.deepEqual([ratio.gpt_tokens, ratio.gemini_tokens, ratio.combined_total], [1_000_000, 9_000_000, 10_000_000]);
       assert.equal(ratio.actual_gpt_fresh_share, 9.9);
       assert.equal(ratio.actual_gpt_total_share, 10);
       assert.equal(ratio.scope, 'all_sessions');
@@ -3009,7 +3017,7 @@ test('token-ratio and /api/state apply five timestamp windows and roll today ove
     assert.equal(ratio.combined_work, gpt + gemini);
     assert.equal(ratio.combined_total, gpt + gemini);
     assert.equal(ratio.actual_gpt_share, Math.round(gpt / (gpt + gemini) * 1_000) / 10);
-    assert.equal(ratio.status, range === '1h' ? 'warming_up' : 'observing');
+    assert.equal(ratio.status, { '1h': 'warming_up', '6h': 'under_target', today: 'under_target', '24h': 'on_target', '7d': 'over_target' }[range]);
     assert.equal(ratio.scope, 'gempt_active_sessions');
   }
   assert.equal(JSON.parse((await get()).text).token_ratio.range, '24h');
@@ -3582,6 +3590,123 @@ test('token-ratio skips unparseable timestamps and flags truncated usage.jsonl m
     brainDir, magpieConfigDir, sessionsDir, range: '1h', nowMs, cacheTtlMs: 0, maxUsageTailBytes: 512,
   });
   assert.equal(budget.truncated, true);
+});
+
+test('token-ratio cold scans large ledgers and advances across partial, out-of-order, rotated and rewritten records', async (t) => {
+  const { readTokenRatio } = await import('../magpie_plugin/lib/token-ratio.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-ledger-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'usage.jsonl');
+  const nowMs = Date.now();
+  const row = (tokens, t = nowMs) => JSON.stringify({ t, model: 'gpt', in: tokens });
+  const options = { brainDir: '', sessionsDir: dir, magpieConfigDir: dir, range: '1h', nowMs };
+  const check = (tokens, records) => {
+    const snapshot = readTokenRatio(options);
+    assert.deepEqual([snapshot.gpt_fresh_tokens, snapshot.sources.magpie_records, snapshot.truncated], [tokens, records, false]);
+  };
+  writeFileSync(file, row(1) + '\n');
+  const old = nowMs - 30 * 86400_000;
+  const oldLine = JSON.stringify({ t: old, model: 'gpt', in: 700, pad: 'x'.repeat(256 * 1024) }) + '\n';
+  for (let index = 0; index < 92; index++) appendFileSync(file, oldLine);
+  appendFileSync(file, row(2, nowMs - 10_000));
+  check(3, 2);
+  appendFileSync(file, '\n' + row(4, nowMs - 30_000).slice(0, -2));
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const readSync = fs.readSync;
+  let bytesRead = 0;
+  const reader = t.mock.method(fs, 'readSync', (...args) => {
+    const count = readSync(...args);
+    bytesRead += count;
+    return count;
+  });
+  syncBuiltinESMExports();
+  try {
+    check(3, 2);
+    assert.ok(bytesRead > 0 && bytesRead < 16_384, `Incremental read consumed ${bytesRead} bytes`);
+  } finally {
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  }
+  appendFileSync(file, '4}\n' + row(8, nowMs - 40_000));
+  check(15, 4);
+  appendFileSync(file, '\n' + row(1_000, old));
+  check(15, 4);
+  assert.equal(readTokenRatio({ ...options, range: 'custom', windowHours: 24 * 31 }).sources.magpie_records, 97);
+  renameSync(file, file + '.1');
+  writeFileSync(file, row(32));
+  check(32, 1);
+  writeFileSync(file, row(1));
+  check(1, 1);
+  writeFileSync(file, row(64) + '\n' + row(128));
+  check(192, 2);
+});
+
+test('token-ratio status uses exact uncached shares, inclusive bands and a 20k fresh sample', async (t) => {
+  const { resolveBudget } = await import('../magpie_plugin/lib/token-ratio.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-bands-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.now();
+  const options = { brainDir: '', sessionsDir: dir, magpieConfigDir: dir, nowMs };
+  const status = (mode, gpt, total = 20_000) => {
+    writeFileSync(join(dir, 'usage.jsonl'), [{ model: 'gpt', out: gpt }, { model: 'gemini', out: total - gpt }]
+      .map(row => JSON.stringify({ t: nowMs, in: 0, cache_read: 100_000, ...row })).join('\n'));
+    return resolveBudget(mode, options).status;
+  };
+  assert.equal(status('gemini', 9_000), 'off');
+  assert.equal(status('assist', 0, 0), 'no_data');
+  assert.equal(status('assist', 10_000, 19_999), 'warming_up');
+  for (const [mode, low, high] of [['assist', 2_000, 4_000], ['balanced', 9_000, 11_000], ['delegate', 16_000, 20_000]]) {
+    assert.equal(status(mode, low - 1), 'under_target');
+    assert.equal(status(mode, low), 'on_target');
+    assert.equal(status(mode, high), 'on_target');
+    if (high < 20_000) assert.equal(status(mode, high + 1), 'over_target');
+  }
+});
+
+test('token-ratio host feedback uses only the host transcript and linked run and consult receipts', async (t) => {
+  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'gempt-host-fresh-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const brainDir = join(root, 'brain');
+  const sessionsDir = join(root, 'sessions');
+  const transcript = (id, input) => {
+    const path = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini', input_tokens: input, output_tokens: 1_000, cache_read_tokens: 50_000 }));
+    return path;
+  };
+  const ours = transcript('ours', 16_000);
+  const theirs = transcript('theirs', 999_000);
+  const usage = { input_tokens: 10_000, cached_input_tokens: 8_500, output_tokens: 500 };
+  const run = (id, host, model) => {
+    const path = join(sessionsDir, 'runs', id, 'state.json');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ host_conversation_id: host, model, cli: 'codex', result: { usage }, progress: { token_usage: usage } }));
+  };
+  run('one', 'ours', 'gpt-6');
+  run('two', 'theirs', 'gpt-6');
+  run('three', 'ours', 'deepseek');
+  writeFileSync(join(sessionsDir, 'exec-one.json'), JSON.stringify({ mode: 'exec', host_conversation_id: 'ours', model: 'gpt', turns: [{ usage }] }));
+  const consult = (host, model) => ({ host_conversation_id: host, served_model: model, usage: {
+    prompt_tokens: 9_000, prompt_tokens_details: { cached_tokens: 8_500 }, completion_tokens: 500 } });
+  writeFileSync(join(sessionsDir, 'consult-mixed.json'), JSON.stringify({ mode: 'consult', host_conversation_id: 'theirs', turn_details: {
+    1: consult('ours', 'gpt-6'), 2: consult('theirs', 'gpt-6'), 3: consult('ours', 'deepseek'), 4: consult(null, 'gpt-6'),
+    5: { served_model: 'gpt', usage },
+  } }));
+  writeFileSync(join(sessionsDir, 'consult-legacy.json'), JSON.stringify({ mode: 'consult', model: 'gpt', host_conversation_id: 'archived',
+    turns: [{ usage }, { usage }], turn_details: { 2: { served_model: 'deepseek' } } }));
+  writeFileSync(join(root, 'usage.jsonl'), JSON.stringify({ model: 'gpt', in: 999_000, t: Date.now() }));
+  const options = { brainDir, sessionsDir, magpieConfigDir: root, profile: 'assist' };
+  const ratio = readHostFreshRatio('ours', options);
+  assert.deepEqual([ratio.combined_fresh, ratio.gpt_fresh_tokens, ratio.gemini_fresh_tokens, ratio.actual_gpt_share], [20_000, 3_000, 17_000, 15]);
+  assert.deepEqual([ratio.scope, ratio.status, ratio.target_gpt_share, ratio.target_band], ['host_conversation', 'on_target', 15, [10, 20]]);
+  assert.deepEqual(readHostFreshRatio('ours', { ...options, brainDir: '', transcriptPath: ours }), ratio);
+  assert.equal(readHostFreshRatio('ours', { ...options, transcriptPath: theirs }).gemini_fresh_tokens, 0);
+  assert.equal(readHostFreshRatio('unknown', options).status, 'no_data');
+  assert.equal(readHostFreshRatio('theirs', options).gpt_fresh_tokens, 3_000);
+  assert.equal(readHostFreshRatio('archived', options).gpt_fresh_tokens, 2_000);
+  assert.equal(readHostFreshRatio('../ours', options).status, 'no_data');
 });
 
 test('advanced HTTP settings validate, protect credentials, probe drafts and reset defaults', async (t) => {
