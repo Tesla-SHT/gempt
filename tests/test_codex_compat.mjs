@@ -183,15 +183,21 @@ for (const fatalAt of ['probe', 'stderr']) test('quarantine persists across mana
   } finally { await reloaded.stop(); }
 });
 
-test('resident restart returns busy to CLI and MCP and accepts explicit force', async (t) => {
+test('resident restart returns busy to CLI and MCP, accepts explicit force and works in a Gemini-only conversation', async (t) => {
   const f = setup(t);
+  const host = 'gemini-only';
+  const config = JSON.parse(readFileSync(f.configPath));
+  config.conversation_bindings = { [host]: { overrides: { routing_policy: { work_split: 'gemini' } } } };
+  writeFileSync(f.configPath, JSON.stringify(config));
   const service = await startServer({ ...f, port: 0, manageAppServer: true,
     appServerOptions: { env: f.env, healthIntervalMs: 0, connect: async () => ({ close() {} }), spawnProcess: fakeChild } });
   try {
     assert.ok((await service.appServer.ensureRunning()).running);
     const before = f.state().instance_id;
-    busyRun(f);
-    const response = await handleTool('gpt_ctl', { action: 'restart_server' }, f.env, f);
+    const finish = busyRun(f);
+    await assert.rejects(handleTool('gpt_run', { host_conversation_id: host }, f.env, f), /GemPT OFF/);
+    const restart = () => handleTool('gpt_ctl', { action: 'restart_server', host_conversation_id: host }, f.env, f);
+    const response = await restart();
     assert.equal(JSON.parse(response.content[0].text).status, 409);
     await assert.rejects(exec(process.execPath, [cli, 'restart-server', '--config', f.configPath], { env: f.env }),
       (err) => JSON.parse(err.stdout).status === 409);
@@ -199,6 +205,11 @@ test('resident restart returns busy to CLI and MCP and accepts explicit force', 
     const forced = await exec(process.execPath, [cli, 'restart-server', '--force', '--config', f.configPath], { env: f.env });
     assert.equal(JSON.parse(forced.stdout).ok, true);
     assert.notEqual(f.state().instance_id, before);
+    const afterForce = f.state().instance_id;
+    finish();
+    const restarted = await restart();
+    assert.equal(JSON.parse(restarted.content[0].text).ok, true);
+    assert.notEqual(f.state().instance_id, afterForce);
   } finally { await service.close(); }
 });
 
