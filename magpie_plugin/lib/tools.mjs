@@ -738,6 +738,28 @@ async function resolveGptTarget(runtime, args, priorSession, { allowChore = fals
   return { resolved, autoEffortInfo, paired: paired?.model || '' };
 }
 
+function execRunner(requested, model, access, sandbox, cfg, configPath, env) {
+  const runner = resolveRunnerId({ requested, model, access, sandbox, cfg, env });
+  if (!runner.ok && ['auto', 'codex'].includes(requested || cfg.execution?.default_cli || 'auto')) {
+    try {
+      if (readAppServerState(configPath, env)?.ws_url) {
+        return { ok: true, cli: 'codex', runner: getRunner('codex'), path: '', reason: 'running_app_server' };
+      }
+    } catch { /* No running app-server. */ }
+  }
+  return runner;
+}
+
+export async function warmExecTarget(args, options) {
+  const runtime = await resolveRuntimeConfig(options);
+  const { resolved } = await resolveGptTarget(runtime, args, null, options);
+  const model = resolved.execModel || resolved.model;
+  const sandbox = args.access === 'inspect' ? 'read-only' : args.sandbox || runtime.cfg.codex?.default_sandbox || 'workspace-write';
+  const runner = execRunner(String(args.cli || '').trim().toLowerCase(), model, args.access, sandbox,
+    runtime.cfg, options.configPath, options.env);
+  return runner.ok ? { cli: runner.cli, model, gateway: runtime.baseUrl, sandbox } : null;
+}
+
 export function createGemptTools({ options = {}, env = process.env, ...host } = {}) {
   return Object.fromEntries(TOOLS.filter(({ name }) => name.startsWith('gpt_')).map((tool) => {
     const { name, description, inputSchema } = tool;
@@ -1217,28 +1239,7 @@ export function createExecutionTools({
               },
             }
           : runtime.cfg;
-        let resolvedRunner = resolveRunnerId({
-          requested: requestedCli,
-          model: targetModel,
-          access: args.access,
-          sandbox: effectiveSandbox,
-          cfg: cfgForDetect,
-          env,
-        });
-        if (!resolvedRunner.ok && ['auto', 'codex'].includes(requestedCli || runtime.cfg.execution?.default_cli || 'auto')) {
-          try {
-            const appState = readAppServerState(configPath, env);
-            if (appState?.status === 'running' && appState?.ws_url) {
-              resolvedRunner = {
-                ok: true,
-                cli: 'codex',
-                runner: getRunner('codex'),
-                path: '',
-                reason: 'running_app_server',
-              };
-            }
-          } catch { /* No running app-server; fall through to structured zero-CLI error. */ }
-        }
+        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
         if (!resolvedRunner.ok) {
           throw new Error(resolvedRunner.error);
         }
@@ -1253,7 +1254,7 @@ export function createExecutionTools({
         const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
         const sameCli = priorSession && (priorSession.cli || 'codex') === resolvedCli;
         const resumeId = nativeSessionId(priorSession);
-        const canResumeRunner = Boolean(sameCli && !sandboxUpgraded && runner.capabilities.resume
+        const canResumeRunner = Boolean(sameCli && (!sandboxUpgraded || resolvedCli === 'codex') && runner.capabilities.resume
           && priorSession.runtime_capabilities?.resume !== false && resumeId);
         const previousRunId = resolvedCli === 'gemini' && canResumeRunner
           ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;

@@ -12,7 +12,7 @@ import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { readHostContext } from './host-context.mjs';
-import { atomicJson, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
+import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { saveRun, turnEvidence } from './run-journal.mjs';
@@ -30,6 +30,7 @@ export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
 export { EXEC_TIMEOUT_MIN_SEC, EXEC_TIMEOUT_MAX_SEC, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 export const UNCONFIRMED_HOLD_MS = 30 * 60 * 1000;
 const STARTUP_GRACE_MS = 60_000;
+const WARM_SESSION_TTL_MS = 5 * 60_000;
 const RECEIPT_BYTES = 6144;
 const pending = (state) => state === 'queued' || state === 'running';
 const workerPath = fileURLToPath(new URL('../magpie_plugin/lib/exec-worker.mjs', import.meta.url));
@@ -718,6 +719,51 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
   return roster;
 }
 
+function dispatchHostContext(config, sourceCwd, requestedCwd) {
+  const source = readHostContext(config, sourceCwd);
+  if (samePath(sourceCwd, requestedCwd)) return source;
+  const requested = readHostContext(config, requestedCwd);
+  return requested.recorded_at_ms || !source.conversation_id ? requested : source;
+}
+
+function recentExecRuns(sessions, hostId, cwd) {
+  const latest = new Map();
+  const cutoff = Date.now() - WARM_SESSION_TTL_MS;
+  for (const { id, stat, mtime } of stateEntries(sessions)) {
+    if (mtime < cutoff) break;
+    let run;
+    try { run = readRun(id, sessions, { stat, readonly: true }); } catch { continue; }
+    if (!isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) continue;
+    const prior = latest.get(run.session_id);
+    if (!prior || Date.parse(run.created_at) > Date.parse(prior.created_at)) latest.set(run.session_id, run);
+  }
+  return [...latest.values()].filter(run => run.source === 'magpie_exec' && run.state === 'finished'
+    && !run.remote_turn_unconfirmed && !run.worktree_path && (!(run.swarm_id || run.swarm_agent) || run.implicit_swarm_worker)
+    && Date.parse(run.finished_at) >= cutoff && Date.parse(run.finished_at) <= Date.now())
+    .sort((left, right) => Date.parse(right.finished_at) - Date.parse(left.finished_at));
+}
+
+function canReuseSession(session, run, target, workSplit, allowUpgrade) {
+  if (!session || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
+      || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
+      || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
+      || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway
+      || Date.now() - Date.parse(run.finished_at) > WARM_SESSION_TTL_MS) return false;
+  if (workSplit === 'assist' && (session.access === 'change' || session.sandbox !== 'read-only' || target.sandbox !== 'read-only')) return false;
+  if (session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
+  if (session.sandbox === 'read-only' && target.sandbox !== 'read-only' && !allowUpgrade) return false;
+  const turns = Object.values(session.turn_details || {});
+  if (turns.at(-1)?.run_id !== run.run_id) return false;
+  let tokens = 0;
+  for (const turn of turns) {
+    if (turn?.host_conversation_id !== run.host_conversation_id) return false;
+    const count = normalizeUsage(turn.usage || {}).total_tokens;
+    if (count === undefined) return false;
+    tokens += count;
+  }
+  return tokens < 120_000;
+}
+
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
   probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, policyConversationId,
@@ -732,12 +778,14 @@ export async function dispatchRun(args, {
   const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
   const config = resolveConfigPath(configPath || env.GEMPT_CONFIG);
   const sessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
-  const { normalizeWorkspaceCwd } = await import('../magpie_plugin/lib/tools.mjs');
+  const { normalizeWorkspaceCwd, warmExecTarget } = await import('../magpie_plugin/lib/tools.mjs');
   const requestedCwd = normalizeWorkspaceCwd(args.cwd, { configPath: config, magpieConfigDir, env });
   const id = args.run_id || randomUUID().replaceAll('-', '');
   const directory = runDirectory(id, sessions);
   const file = join(directory, 'state.json');
-  const sessionId = args.session_id ? validateSessionId(args.session_id) : `exec-${randomUUID()}`;
+  const initialSessionId = args.session_id ? validateSessionId(args.session_id) : `exec-${randomUUID()}`;
+  let sessionId = initialSessionId;
+  let resume = Boolean(args.session_id);
   let hostContext;
   let hostId;
   let policyHost;
@@ -773,22 +821,40 @@ export async function dispatchRun(args, {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
       if (prior?.remote_turn_unconfirmed) await refreshRun(readRun(prior.run_id, sessions), { sessionsDir: sessions, configPath: config, env });
     }
-    await withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
-      if (args.session_id) {
+    let target;
+    let candidates = [];
+    if (!resume && workspace === 'inherit' && !args.fresh && !args.swarm_id && !args.swarm_agent && !swarmWake && !swarmFork
+        && !(env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME)) {
+      sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
+      hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
+      hostId = args.host_conversation_id?.trim() || hostContext.conversation_id;
+      if (hostId) candidates = recentExecRuns(sessions, hostId, cwd);
+      if (candidates.length) {
+        const policy = policyConversationId === undefined ? sessionPolicyHost(args) : policyConversationId;
+        const family = args.gemini_family || (!policy || hostContext.conversation_id === policy ? hostContext.gemini_family : undefined);
+        target = await warmExecTarget({ ...args, gemini_family: family }, {
+          configPath: config, hostConversationId: policy, probeTimeoutMs, env,
+        }).catch(() => null);
+      }
+    }
+    const claim = (candidate) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
+      const prior = resume && readJsonSafe(join(sessions, `${sessionId}.json`));
+      policyHost = policyConversationId === undefined ? sessionPolicyHost(args, args.session_id ? prior : null) : policyConversationId;
+      const raw = readJsonSafe(config);
+      const cfg = resolveEffectiveConfig(raw, policyHost);
+      const workSplit = getWorkSplit(cfg);
+      if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative)) return false;
+      if (resume) {
         const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
         if (busy) {
+          if (candidate) return false;
           const detail = busy.remote_turn_unconfirmed
             ? `Session '${sessionId}' has an unconfirmed remote turn (${busy.run_id}); run gpt_ctl(action='interrupt', run_id='${busy.run_id}') to confirm/clear it, or omit session_id to start a new thread.`
             : `Session '${sessionId}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`;
           throw runError(detail, 409);
         }
       }
-      const prior = args.session_id && readJsonSafe(join(sessions, `${sessionId}.json`));
-      policyHost = policyConversationId === undefined ? sessionPolicyHost(args, prior) : policyConversationId;
-      const raw = readJsonSafe(config);
-      const cfg = resolveEffectiveConfig(raw, policyHost);
       if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
-      const workSplit = getWorkSplit(cfg);
       const gate = args.swarm_id || swarmWake || swarmFork
         ? checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' })
         : checkWorkSplitDispatch(workSplit, 'gpt_run', args);
@@ -806,14 +872,10 @@ export async function dispatchRun(args, {
         }
       } else if (workspace === 'share') {
         ({ cwd, source_cwd: sourceCwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
-      } else {
+      } else if (!hostContext) {
         sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
       }
-      hostContext = readHostContext(config, sourceCwd);
-      if (!samePath(sourceCwd, requestedCwd)) {
-        const requestedContext = readHostContext(config, requestedCwd);
-        if (requestedContext.recorded_at_ms || !hostContext.conversation_id) hostContext = requestedContext;
-      }
+      hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
       hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || hostContext.conversation_id || null;
       if (workSplit === 'assist') {
         if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
@@ -874,7 +936,14 @@ export async function dispatchRun(args, {
           error: null, parked_on: null,
         }, { sessionsDir: sessions, hostConversationId: hostId.trim(), cwd: sourceCwd });
       }
+      return true;
     }, { attempts: 80, delayMs: 25 });
+    const matching = target ? candidates.filter(run => cliOf(run) === target.cli && run.model === target.model) : [];
+    for (const candidate of [...matching, null]) {
+      resume = Boolean(candidate || args.session_id);
+      sessionId = candidate?.session_id ?? initialSessionId;
+      if (await claim(candidate)) break;
+    }
   } catch (error) {
     if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
     if (record?.implicit_swarm_worker && existsSync(file)) {
@@ -887,7 +956,7 @@ export async function dispatchRun(args, {
     probeTimeoutMs, swarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd,
     ...(args.swarm_id ? { swarmId: String(args.swarm_id) } : {}),
     ...(args.swarm_agent ? { swarmAgent: String(args.swarm_agent) } : {}) };
-  const request = { ...args, cwd, session_id: args.session_id ? sessionId : undefined,
+  const request = { ...args, cwd, session_id: resume ? sessionId : undefined,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
   const launchEnv = { ...env };

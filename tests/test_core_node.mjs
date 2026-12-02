@@ -1313,6 +1313,7 @@ async function appFixture(t, f, controls = {}) {
           return send({ id, error: { code: -32601, message: 'Unknown method thread/fork' } });
         }
         result = openThread(method, params);
+        if (method === 'thread/resume' && controls.resumeSandbox) result.sandbox.type = controls.resumeSandbox;
         if (method === 'thread/resume' && controls.completeOnRejoin) {
           setImmediate(() => send({ method: 'turn/completed', params: { threadId: params.threadId,
             turn: { id: 'turn-1', status: 'completed', items: [{ type: 'agentMessage', id: 'final', text: 'after reconnect' }] } } }));
@@ -1705,7 +1706,7 @@ test('external linked worktree runs retain workspace visibility while file links
   }
 });
 
-test('background dispatch reuses a shared worktree and upgrades inspect to a fresh writable thread', async (t) => {
+test('background dispatch reuses a shared worktree and resumes the inspection thread with writable access', async (t) => {
   const f = fixture(t);
   const subdir = initRepo(f.cwd);
   const packets = await appFixture(t, f);
@@ -1726,17 +1727,16 @@ test('background dispatch reuses a shared worktree and upgrades inspect to a fre
   assert.equal(upgraded.sandbox_upgraded, true);
   assert.equal(upgraded.result.sandbox_upgraded, true);
   assert.equal(upgraded.cwd, first.cwd);
-  assert.notEqual(upgraded.codex_thread_id, done.codex_thread_id);
+  assert.equal(upgraded.codex_thread_id, done.codex_thread_id);
   const session = JSON.parse(readFileSync(join(f.sessionsDir, `${done.session_id}.json`), 'utf8'));
   assert.equal(session.sandbox_upgraded, true);
   assert.equal(session.sandbox, 'workspace-write');
   assert.equal(session.codex_thread_id, upgraded.codex_thread_id);
   assert.deepEqual(packets.filter(({ method }) => /^thread\/(start|resume)$/.test(method)).map(({ method, params }) =>
-    [method, params.sandbox]), [['thread/start', 'read-only'], ['thread/start', 'workspace-write']]);
+    [method, params.sandbox]), [['thread/start', 'read-only'], ['thread/resume', 'workspace-write']]);
   const input = packets.filter(({ method }) => method === 'turn/start').at(-1).params;
   assert.deepEqual(input.sandboxPolicy, { type: 'workspaceWrite' });
-  assert.match(input.input[0].text, /Carryover from the prior read-only Codex thread/);
-  assert.match(input.input[0].text, /Prior finding: verify the result/);
+  assert.doesNotMatch(input.input[0].text, /Carryover|Prior finding: verify the result/);
 
   const sharedFirst = await dispatchRun({ goal: 'Edit in shared worktree', cwd: subdir, workspace: 'share',
     background: true }, f);
@@ -1760,8 +1760,78 @@ test('background dispatch reuses a shared worktree and upgrades inspect to a fre
     sandbox: 'danger-full-access' }, { ...f, waitSec: 5 });
   assert.equal(full.sandbox_upgraded, true);
   assert.equal(full.sandbox, 'danger-full-access');
-  assert.notEqual(full.codex_thread_id, 'legacy-thread');
-  assert.match(packets.findLast(({ method }) => method === 'turn/start').params.input[0].text, /Legacy finding/);
+  assert.equal(full.codex_thread_id, 'legacy-thread');
+  assert.doesNotMatch(packets.findLast(({ method }) => method === 'turn/start').params.input[0].text, /Legacy finding/);
+});
+
+test('sandbox upgrade requires app-server confirmation before starting a turn', async (t) => {
+  const f = fixture(t);
+  const packets = await appFixture(t, f, { resumeSandbox: 'readOnly' });
+  const first = await dispatchRun({ goal: 'Inspect', access: 'inspect', cwd: f.cwd }, { ...f, waitSec: 5 });
+  assert.equal(first.state, 'finished', first.error);
+  await assert.rejects(dispatchRun({ goal: 'Edit', access: 'change', cwd: f.cwd, session_id: first.session_id },
+    { ...f, waitSec: 5 }), /did not confirm the requested workspace, sandbox/);
+  assert.equal(packets.filter(p => p.method === 'turn/start').length, 1);
+});
+
+test('automatic exec continuation matches host, directory, CLI and model, honors fresh, token budget and expiry', async (t) => {
+  const f = fixture(t);
+  const usage = { inputTokens: 59_000, outputTokens: 1_000, totalTokens: 60_000 };
+  await appFixture(t, f, { usage: [{ total: usage, last: usage }] });
+  const host = 'warm-host';
+  const run = async (args = {}) => {
+    const result = await dispatchRun({ goal: 'Check result', cwd: f.cwd, host_conversation_id: host, ...args },
+      { ...f, waitSec: 5, returnRecord: true });
+    assert.equal(result.state, 'finished', result.error);
+    return result;
+  };
+  const first = await run({ access: 'inspect' });
+  const subdir = join(f.cwd, 'subdir');
+  mkdirSync(subdir);
+  assert.notEqual((await run({ cwd: subdir })).session_id, first.session_id);
+  assert.notEqual((await run({ host_conversation_id: 'another-host' })).session_id, first.session_id);
+  assert.notEqual((await run({ model: 'codex/gpt-6.2-astra' })).session_id, first.session_id);
+  const second = await run({ access: 'change' });
+  assert.equal(second.session_id, first.session_id);
+  assert.equal(second.codex_thread_id, first.codex_thread_id);
+  assert.equal(second.sandbox, 'workspace-write');
+  const third = await run();
+  assert.notEqual(third.session_id, second.session_id);
+  const fresh = await run({ fresh: true });
+  assert.notEqual(fresh.session_id, third.session_id);
+  assert.equal((await run()).session_id, fresh.session_id);
+  const expired = { ...third, finished_at: new Date(Date.now() - 301_000).toISOString() };
+  state(f, expired.run_id, expired);
+  const next = await run();
+  assert.notEqual(next.session_id, third.session_id);
+  const file = join(f.sessionsDir, `${next.session_id}.json`);
+  const session = JSON.parse(readFileSync(file));
+  writeFileSync(file, JSON.stringify({ ...session, cli: 'opencode' }));
+  state(f, next.run_id, { ...next, cli: 'opencode' });
+  assert.notEqual((await run({ cli: 'codex' })).session_id, next.session_id);
+});
+
+test('simultaneous implicit dispatch claims a warm session once and skips an unconfirmed turn', async (t) => {
+  const f = fixture(t);
+  const usage = { inputTokens: 100, outputTokens: 2, totalTokens: 102 };
+  await appFixture(t, f, { usage: [{ total: usage, last: usage }] });
+  const args = { cwd: f.cwd, host_conversation_id: 'warm-race', cli: 'codex' };
+  const first = await dispatchRun({ ...args, goal: 'Inspect', access: 'inspect' }, { ...f, waitSec: 5 });
+  assert.equal(first.state, 'finished', first.error);
+  const concurrent = await Promise.all([1, 2].map(() => dispatchRun({ ...args, goal: 'Hold this turn', background: true }, f)));
+  assert.equal(new Set(concurrent.map(run => run.session_id)).size, 2);
+  assert.equal(concurrent.filter(run => run.session_id === first.session_id).length, 1);
+  for (const run of concurrent) {
+    await until(() => readRun(run.run_id, f.sessionsDir).turn_id);
+    await interruptRun(run.run_id, f);
+    await waitForRun(run.run_id, { ...f, timeoutSec: 5 });
+  }
+  const ready = await dispatchRun({ ...args, goal: 'New solo run', fresh: true }, { ...f, waitSec: 5 });
+  state(f, 'a'.repeat(32), { state: 'outcome_unknown', session_id: ready.session_id, remote_turn_unconfirmed: true,
+    codex_thread_id: ready.codex_thread_id, turn_id: 'unconfirmed-turn', unconfirmed_at: new Date().toISOString() });
+  const next = await dispatchRun({ ...args, goal: 'Skip occupied session' }, { ...f, waitSec: 5 });
+  assert.equal(next.state, 'finished', next.error);
+  assert.notEqual(next.session_id, ready.session_id);
 });
 
 test('steer and interrupt send turn identity over WebSocket and ask_gemini relays file replies', async (t) => {
