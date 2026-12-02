@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 const runtime = existsSync(new URL('./runtime/core/host-context.mjs', import.meta.url)) ? './runtime/' : '../';
@@ -425,7 +426,7 @@ function toolRequest(payload) {
   return { name, input, toolName, command, segments, toolInput, dispatches };
 }
 
-async function handle(payload) {
+export async function handle(payload) {
   const { workspacePaths = payload.workspace_paths, modelName } = payload;
   const hookEventName = payload.hookEventName ?? payload.hook_event_name ?? (payload.toolCall ? 'PreToolUse' : undefined);
   const request = hookEventName === 'PreToolUse' ? toolRequest(payload) : null;
@@ -639,6 +640,8 @@ async function handle(payload) {
   return steps.length ? { injectSteps: steps } : {};
 }
 
-const chunks = [];
-for await (const chunk of process.stdin) chunks.push(chunk);
-console.log(JSON.stringify(await handle(JSON.parse(Buffer.concat(chunks).toString('utf8')))));
+if (process.argv[1] && existsSync(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  console.log(JSON.stringify(await handle(JSON.parse(Buffer.concat(chunks).toString('utf8')))));
+}
