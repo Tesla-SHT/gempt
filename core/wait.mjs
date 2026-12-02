@@ -14,7 +14,7 @@ import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 const HEARTBEAT_SEC = 30;
 const STALE_SEC = 0;
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
-export const waitUsage = (command) => `Usage: ${command} [--all] [--full] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
+export const waitUsage = (command) => `Usage: ${command} [--all] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
 export const STATUS_USAGE = 'Usage: gempt status [RUN_ID | --run-id RUN_ID | --run-ids RUN_ID[,RUN_ID...]] [--wait | --wait-all] [--heartbeat-sec N] [--stale-sec N] [--config PATH] [--json]';
 
@@ -119,10 +119,18 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
   };
 }
 
-export function fullRunReceipt(record) {
+export function fullRunReceipt(record, { raw = false } = {}) {
   const { before, after, config_path, source, pid, ...receipt } = record;
   const files = changedFiles(record);
   if (files) receipt.changed_files = files;
+  if (!raw && Array.isArray(record.progress?.recent_commands)) {
+    const recent_commands = record.progress.recent_commands.map(entry => {
+      if (typeof entry?.output !== 'string') return entry;
+      const { output, ...summary } = entry;
+      return { ...summary, output_bytes: summary.output_bytes ?? Buffer.byteLength(output) };
+    });
+    receipt.progress = { ...record.progress, recent_commands };
+  }
   const verification = record.result?.verification;
   if (Array.isArray(verification?.checks)) {
     const checks = verification.checks.map((check) => check.exit_code && check.output
@@ -275,6 +283,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
           all: { type: 'boolean' },
           compact: { type: 'boolean' },
           full: { type: 'boolean' },
+          raw: { type: 'boolean' },
           board: { type: 'string' },
           since: { type: 'string' },
           channel: { type: 'string' },
@@ -327,8 +336,8 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
       }),
     });
     const runs = Object.fromEntries(Object.entries(result.runs).map(([id, record]) => {
-      if (wait && !legacy && !values.full) return [id, compactRunReceipt(record, stalls.get(id))];
-      return [id, { ...(wait ? fullRunReceipt(record) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
+      if (wait && !legacy && !values.full && !values.raw) return [id, compactRunReceipt(record, stalls.get(id))];
+      return [id, { ...(wait ? fullRunReceipt(record, { raw: legacy || values.raw }) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
     }));
     const records = Object.values(runs);
     const single = !values['run-ids'] && records.length === 1;

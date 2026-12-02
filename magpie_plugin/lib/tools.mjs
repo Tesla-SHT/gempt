@@ -18,6 +18,7 @@ import { findCodexCli } from './app-server-manager.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { detectAvailableRunners, getRunner, nativeSessionId, resolveRunnerId } from '../../core/runners/registry.mjs';
 import { listActiveRoster, runDirectory, saveRun } from '../../core/runs.mjs';
+import { readHostFreshRatio } from '../../core/host-fresh.mjs';
 import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
@@ -941,7 +942,14 @@ export function createExecutionTools({
           });
         }
 
-        const limits = runtime.cfg?.limits || {};
+        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
+        const limits = { ...runtime.cfg?.limits };
+        if (fileList.length && limits.max_total_context_bytes == null && WORKLOAD.profiles[workSplit].target_band[1] < 100) {
+          const guardAttachments = workSplit === 'assist' || (hostId && readHostFreshRatio(hostId, {
+            sessionsDir: resolvedSessionsDir, brainDir: env.GEMPT_AGY_BRAIN_DIR, configPath: runtime.configPath, profile: workSplit,
+          }).status === 'over_target');
+          if (guardAttachments) limits.max_total_context_bytes = 24 * 1024;
+        }
         const { blocks, warnings } = readContextFiles([...fileList].sort(), validatedCwd, limits);
 
         const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
@@ -1005,7 +1013,6 @@ export function createExecutionTools({
         const turn = priorTurns.filter((message) => message.role === 'assistant').length + 1;
         const cwd = validatedCwd || priorSession?.cwd || '';
         const title = normalizeTitle(args.title, goal, cwd);
-        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
         saveSession(resolvedSessionsDir, {
           ...(priorSession || {}),
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), cwd) : title),

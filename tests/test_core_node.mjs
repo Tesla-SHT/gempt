@@ -26,7 +26,7 @@ import { runLiveOperation, runSummary, workspaceRun } from '../core/live-service
 import { handleTool, TOOLS } from '../core/mcp-server.mjs';
 import { buildWaitCommand, compactRunReceipt, dispatchRun, interruptRun, isRecentUnconfirmedRun, listActiveRoster, readRun,
   reconcileRunState, replyToolCall, runDirectory, runWithinRoot, saveRun, steerRun, waitForRun, waitForRuns } from '../core/runs.mjs';
-import { waitForBoard } from '../core/wait.mjs';
+import { fullRunReceipt, waitForBoard } from '../core/wait.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { DEFAULT_LOCK_STALE_MS, isValidSessionId, lockStaleMsForBudget, parseToolArguments, validateSessionId, withLock } from '../core/state.mjs';
 import { linkTarget, listArguments, streamRenderKey, timelineMessages } from '../mcp_app/live-state.js';
@@ -3077,6 +3077,24 @@ test('wait receipts preserve full text, changes, commands and failed verificatio
   assert.equal(receipt.result.verification.checks[0].output_tail, text);
 });
 
+test('fullRunReceipt summarizes only streaming stdout and retains the raw record', () => {
+  const command = { command: 'check', exit_code: 1, output: 'é😀', phase: 'testing' };
+  const partial = { command: 'build', exit_code: null, output: 'partial', output_bytes: 1234 };
+  const commands = [command, partial, null, { command: 'queued' }];
+  const record = { result: { text: 'done', commands }, failed_commands: [command],
+    progress: { last_message: 'checked', recent_commands: commands } };
+  const expected = structuredClone(record);
+  const receipt = fullRunReceipt(record);
+  assert.deepEqual(receipt.result, expected.result);
+  assert.deepEqual(receipt.failed_commands, expected.failed_commands);
+  assert.deepEqual(receipt.progress, { last_message: 'checked', recent_commands: [
+    { command: 'check', exit_code: 1, phase: 'testing', output_bytes: 6 },
+    { command: 'build', exit_code: null, output_bytes: 1234 }, null, { command: 'queued' },
+  ] });
+  assert.deepEqual(fullRunReceipt(record, { raw: true }), expected);
+  assert.deepEqual(record, expected);
+});
+
 test('compact waits and single-run status bound terminal output and preserve the full run', async t => {
   const fixtureData = fixture(t);
   const id = 'd'.repeat(32);
@@ -3122,7 +3140,11 @@ test('compact waits and single-run status bound terminal output and preserve the
   assert.deepEqual(slim.touched_files, ['other']);
   assert.equal(slim.files_total, 2);
   assert.deepEqual(full.result.commands, commands);
-  assert.deepEqual(full.progress.recent_commands, commands);
+  assert.deepEqual(full.progress.recent_commands, commands.map(({ command, exit_code, output }) =>
+    ({ command, exit_code, output_bytes: Buffer.byteLength(output) })));
+  const raw = jsonProcess(process.execPath, [...args, '--raw', id], options);
+  assert.deepEqual(raw.progress.recent_commands, commands);
+  assert.deepEqual({ ...raw, progress: full.progress }, full);
 });
 
 test('gpt_run validates wait_sec, prefers explicit waits and returns immediately in background', async t => {

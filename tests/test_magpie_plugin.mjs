@@ -3999,6 +3999,47 @@ test('recovery lock held by a live PID survives an old mtime', async (t) => {
   assert.equal(readFileSync(lock, 'utf8'), '2147483647 stale-manager');
 });
 
+test('public ask guards total attachment bytes in assist and over-target conversations', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'gempt-ask-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gateway = await startMockMagpie();
+  t.after(() => gateway.close());
+  const cwd = join(root, 'repo'), configPath = join(root, 'config', 'config.json'), sessionsDir = join(root, 'sessions');
+  mkdirSync(cwd);
+  mkdirSync(dirname(configPath));
+  const ask = createGemptTools({ configPath, sessionsDir }).ask;
+  const setMode = (work_split, max_total_context_bytes) => writeFileSync(configPath, JSON.stringify({ version: 1,
+    magpie: { base_url: gateway.url }, tiers: { sonnet: { consult_model: 'codex/gpt-6.2-sol' } },
+    routing_policy: { work_split }, limits: { max_total_context_bytes } }));
+  const first = 'a'.repeat(20 * 1024), second = 'b'.repeat(20 * 1024);
+  writeFileSync(join(cwd, 'first'), first);
+  writeFileSync(join(cwd, 'second'), second);
+  const question = host_conversation_id => ask.execute({ goal: 'Review', cwd, tier: 'sonnet', host_conversation_id,
+    file_paths: ['first', 'second'] });
+  async function checkBudget(host, capped) {
+    const { warnings } = await question(host);
+    const input = gateway.requests.at(-1).body.input[0].content;
+    assert.ok(input.includes(first));
+    assert.equal(input.includes(second), !capped);
+    if (capped) {
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /second: truncated at 4096 bytes of 20480 total bytes/);
+    } else assert.deepEqual(warnings, []);
+  }
+  setMode('assist');
+  await checkBudget('assist-host', true);
+  setMode('assist', 40 * 1024);
+  await checkBudget('assist-host', false);
+  writeFileSync(join(sessionsDir, 'consult-seed.json'), JSON.stringify({ mode: 'consult', turn_details: {
+    1: { host_conversation_id: 'heavy-host', served_model: 'codex/gpt-6.2-sol', usage: { input_tokens: 25000 } },
+  } }));
+  setMode('balanced');
+  await checkBudget('heavy-host', true);
+  await checkBudget('other-host', false);
+  setMode('delegate');
+  await checkBudget('heavy-host', false);
+});
+
 test('public ask preserves large responses, complete files and native output budgets', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'gempt-ask-limits-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
