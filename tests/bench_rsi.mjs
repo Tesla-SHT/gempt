@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -94,7 +95,7 @@ async function benchmark() {
     };
     const paths = { transcriptPath, sessionsDir, configPath };
     const ratio = profile => readHostFreshRatio(host, { ...paths, profile });
-    return { cwd, ...paths, mode, hook, run, ratio };
+    return { cwd, ...paths, mode, hook, run, ratio, handle };
   }
   function oracle(fix) {
     let gemini = 0, gpt = 0;
@@ -119,12 +120,12 @@ async function benchmark() {
     return { gpt, gemini };
   }
   const modes = { balanced: [50, 45, 55], assist: [15, 10, 20], delegate: [80, 80, 100] };
-  const scenarios = ['balanced_explore_heavy', 'balanced_gpt_heavy', 'assist_burst_consult', 'delegate_large_receipt',
+  const roundTwoScenarios = ['balanced_explore_heavy', 'balanced_gpt_heavy', 'assist_burst_consult', 'delegate_large_receipt',
     'mode_switch_assist_to_delegate', 'mode_switch_delegate_to_assist'];
   const maes = [], errors = [], violations = [], recoveries = [], shares = {};
   let deadlocks = 0;
   try {
-    for (const name of scenarios) {
+    for (const name of [...roundTwoScenarios, 'balanced_large_reads']) {
       const fix = await fixture(name);
       const consult = createExecutionTools(fix).consult;
       const files = ['parser.js', 'printer.js', 'tests.js'];
@@ -140,7 +141,17 @@ async function benchmark() {
         const note = await fix.hook(turn);
         const allowed = async (tool, args, bypass) => (await fix.hook(turn, tool, args, bypass)).decision === 'allow';
         let local = 1000, work = 0;
-        if (profile === 'balanced') {
+        if (name === 'balanced_large_reads') {
+          for (const file of ['parser', 'printer']) {
+            const path = join(fix.cwd, `${file}-${turn}.js`);
+            const line = `// ${file} review fixture for turn ${turn}\n`;
+            fs.writeFileSync(path, line.repeat(Math.ceil(26000 / line.length)).slice(0, 26000));
+            const direct = await allowed('read_file', { path });
+            const cost = tokenCost(fs.readFileSync(path));
+            if (direct) local += cost;
+            else work += cost;
+          }
+        } else if (profile === 'balanced') {
           const eager = name === 'balanced_gpt_heavy';
           const routeLocal = !eager || JSON.stringify(note).includes('over_target');
           for (const tool of ['read_file', 'read_file', 'read_file', 'run_command', 'run_command']) {
@@ -164,7 +175,8 @@ async function benchmark() {
           work = 20000;
         }
         if (work) {
-          if (profile !== 'assist' && !await allowed('gpt_run', { access: 'change' })) deadlocks++;
+          const access = name === 'balanced_large_reads' ? 'inspect' : 'change';
+          if (profile !== 'assist' && !await allowed('gpt_run', { access })) deadlocks++;
           else {
             const record = name === 'delegate_large_receipt' ? large : { state: 'finished', host_conversation_id: host, model,
               result: { text: 'Completed review.', usage: { input_tokens: work - 300, output_tokens: 300 } } };
@@ -228,10 +240,119 @@ async function benchmark() {
     const receipt = fullRunReceipt(large);
     const signal = ['failed_commands', 'changed_files', 'error', 'pending_tool_call', 'result'].every(key => isDeepStrictEqual(receipt[key], large[key]))
       && receipt.progress.last_message === large.progress.last_message;
+    const small = await fixture('balanced_small_reads');
+    small.mode('balanced');
+    fs.writeFileSync(join(small.cwd, 'small.js'), 'export default 42;\n');
+    fs.appendFileSync(small.transcriptPath, planner(28000));
+    small.run('2'.repeat(32), { state: 'finished', host_conversation_id: host, model,
+      result: { usage: { input_tokens: 19700, output_tokens: 300 } } });
+    await small.hook(1);
+    assert.equal((await small.hook(1, 'read_file', { path: 'small.js', offset: 0, limit: 1 })).decision, 'allow',
+      'balanced small targeted read deadlocked');
+
+    const overhead = await fixture('plugin_overhead');
+    overhead.mode('balanced');
+    const start = await overhead.handle({ hookEventName: 'SessionStart', conversationId: host, cwd: overhead.cwd,
+      workspacePaths: [overhead.cwd], transcriptPath: overhead.transcriptPath });
+    assert(start.injectSteps?.length, 'expected first SessionStart injection');
+    const { TOOLS } = await import('../core/tool-schemas.mjs');
+    assertSchemaContract(TOOLS);
+    const polling = await measureWaits(overhead, round);
     return { mean_mae_pp: round(mean(maes)), mean_band_error_pp: round(mean(errors)), band_violation_rate: round(mean(violations)),
+      r2_6scenario_band_error_pp: round(mean(errors.slice(0, roundTwoScenarios.length))),
+      balanced_large_reads_share_pct: round(shares.balanced_large_reads),
       mode_switch_recovery_turns: mean(recoveries), delegate_large_receipt_share_pct: round(shares.delegate_large_receipt),
       assist_burst_share_pct: round(shares.assist_burst_consult), deadlock_count: deadlocks,
       fresh_ratio_p50_ms: round(times[19]), fresh_ratio_p95_ms: round(times[37]), fs_ops_per_turn: counts.ops / 40,
-      bytes_read_per_turn: counts.bytes / 40, exact_parity: parity, full_receipt_bytes: Buffer.byteLength(JSON.stringify(receipt)), receipt_signal_retained: signal };
+      bytes_read_per_turn: counts.bytes / 40, exact_parity: parity, full_receipt_bytes: Buffer.byteLength(JSON.stringify(receipt)), receipt_signal_retained: signal,
+      mcp_schema_bytes: Buffer.byteLength(JSON.stringify(TOOLS)), session_start_bytes: Buffer.byteLength(JSON.stringify(start)),
+      schema_contract_intact: true, ...polling };
   } finally { gateway.close(); }
+}
+
+function assertSchemaContract(tools) {
+  const string = { type: 'string' }, boolean = { type: 'boolean' };
+  const strings = { type: 'array', items: string };
+  const choice = (values, fallback) => ({ type: 'string', enum: values.split(' '),
+    ...(fallback === undefined ? {} : { default: fallback }) });
+  const cli = choice('auto codex opencode claude gemini pi cursor kimi grok kilo copilot qoder');
+  const gemini_family = choice('hydrogen neon carbon');
+  const access = choice('change inspect', 'change');
+  const timeout_sec = { type: ['number', 'null'], minimum: 0 };
+  const launcher = { ui: { resourceUri: 'ui://gempt/launcher.html' } };
+  const object = (properties, additionalProperties = false) => ({ type: 'object', properties, additionalProperties });
+  const expected = [
+    { name: 'gpt_run', _meta: launcher, inputSchema: { ...object({ goal: string, cwd: string, gemini_family,
+      host_conversation_id: string, access, workspace: choice('inherit share', 'inherit'), cli, session_id: string,
+      title: string, tier: string, timeout_sec, wait_sec: { type: 'number', minimum: 0, maximum: 10 }, background: boolean }), required: ['goal'] } },
+    { name: 'gpt_ask', inputSchema: { ...object({ goal: string, max_output_tokens: { type: ['integer', 'null'], minimum: 1 },
+      file_paths: strings, cwd: string, gemini_family, host_conversation_id: string, tier: choice('chore sonnet opus fable'), session_id: string }), required: ['goal'] } },
+    { name: 'gpt_ctl', inputSchema: object({ action: choice('status steer interrupt reply restart_server', 'status'), force: boolean,
+      full: { ...boolean, default: false }, run_id: { ...string, pattern: '^[0-9a-f]{32}$' }, message: string,
+      call_id: string, host_conversation_id: string, scope: choice('session all', 'session') }) },
+    { name: 'gpt_swarm', _meta: launcher, inputSchema: object({ action: choice('title plan add status model models kill channel', 'status'),
+      all: boolean, swarm_id: string, host_conversation_id: string, cwd: string, gemini_family, title: string, name: string,
+      op: choice('create archive subscribe unsubscribe list'), channel: string, channels: strings, targets: strings, topic: string,
+      role: choice('worker narrator monitor'), fork: string, brief: string, cli, model: string, tier: string, access,
+      workspace: choice('inherit share branch', 'inherit'), n: { type: 'integer', minimum: 1, maximum: 32 }, tasks: {},
+      goal: object({ title: string, line: string }), threads: { type: 'array', items: object({ id: string, title: string, goal: string, tasks: strings }, true) },
+      reason: string, timeout_sec }) },
+    { name: 'gpt_board', inputSchema: object({ action: choice('post read wait roster', 'read'), swarm_id: string,
+      host_conversation_id: string, cwd: string, channel: string, status: boolean, request_id: string, from: string,
+      kind: choice('message brief question summary system error'), text: string, since: { type: 'integer', minimum: 0 },
+      seqs: { type: 'array', items: { type: 'integer' } }, limit: { type: 'integer', minimum: 1, maximum: 500 },
+      mentions_only: { ...boolean, default: true }, reply_to_seq: { type: 'integer' } }) },
+  ];
+  const hints = { gpt_run: ['WaitMsBeforeAsync=500', 'share', '--full', 'gempt-wait'],
+    gpt_ask: ['chore'], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait'] };
+  const contract = tools.map(({ name, description, inputSchema, ...rest }) => {
+    for (const hint of hints[name] ?? []) assert(description.includes(hint), `${name} description missing ${hint}`);
+    const schema = JSON.parse(JSON.stringify(inputSchema, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value));
+    return { name, inputSchema: schema, ...rest };
+  });
+  assert.deepEqual(contract, expected);
+}
+
+async function measureWaits(fix, round) {
+  const { ensureSwarm, postBoardMessage } = await import('../core/swarm-bus.mjs');
+  const { waitForBoard } = await import('../core/wait.mjs');
+  const { waitForRuns } = await import('../core/runs.mjs');
+  const { StatementSync } = await import('node:sqlite');
+  const swarmId = 'rsi-poll', { sessionsDir } = fix;
+  await ensureSwarm({ swarmId, cwd: fix.cwd, sessionsDir });
+  let boardIdlePolls = 0, postedAt, boardLatency;
+  const get = StatementSync.prototype.get;
+  StatementSync.prototype.get = function (...params) {
+    const row = get.apply(this, params);
+    if (postedAt === undefined && params[0] === swarmId && Object.hasOwn(row ?? {}, 'head')) boardIdlePolls++;
+    return row;
+  };
+  try {
+    const waiter = waitForBoard(swarmId, { sessionsDir, timeoutMs: 4000 });
+    const [board, post] = await Promise.all([waiter.then(snapshot => ({ snapshot, at: performance.now() })),
+      sleep(1500).then(async () => {
+        const message = await postBoardMessage(swarmId, { from: 'human', text: '@coordinator wake' }, { sessionsDir });
+        postedAt = performance.now();
+        return message;
+      })]);
+    assert(board.snapshot.messages.some(message => message.seq === post.seq));
+    assert(boardIdlePolls > 0, 'board head probe was not observed');
+    boardLatency = board.at - postedAt;
+  } finally { StatementSync.prototype.get = get; }
+
+  const id = '1'.repeat(32);
+  fix.run(id, { state: 'running', pid: process.pid });
+  let runIdlePolls = 0, finishedAt;
+  const waiter = waitForRuns(id, { sessionsDir, timeoutSec: 4, shouldReturn: ({ active }) => {
+    if (active.includes(id)) runIdlePolls++;
+    return false;
+  } });
+  const [run] = await Promise.all([waiter.then(snapshot => ({ snapshot, at: performance.now() })), sleep(1500).then(() => {
+    fix.run(id, { state: 'finished' });
+    finishedAt = performance.now();
+  })]);
+  assert.equal(run.snapshot.runs[id].state, 'finished');
+  assert(runIdlePolls > 0, 'running state was not observed');
+  return { board_idle_polls: boardIdlePolls, board_wakeup_latency_ms: round(boardLatency),
+    run_idle_polls: runIdlePolls, run_wakeup_latency_ms: round(run.at - finishedAt) };
 }
