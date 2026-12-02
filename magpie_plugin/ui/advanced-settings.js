@@ -198,7 +198,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     const settings = editedSettings();
     if (!Object.keys(settings).length) return;
     void perform(async () => {
-      await transport.saveSettings(settings);
+      await transport.saveSettings({ ...settings, scope: 'global' });
       resetDraft();
       if (settings.magpie || settings.routing_policy) refreshGateway?.();
       await refresh();

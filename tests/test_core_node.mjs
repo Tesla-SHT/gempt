@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import { installAgy, resolveNodeExecutable, stagePluginBundle, syncInPlace, validatePluginBundle } from '../core/agy-install.mjs';
-import { buildTierView, GEMPT_VERSION, setEffortSettings } from '../core/config.mjs';
+import { hookStatePath, buildTierView, GEMPT_VERSION, setEffortSettings } from '../core/config.mjs';
 import { assertSafeOutDir } from '../scripts/build-agy-plugin.mjs';
 import { contextPath, readHostContext, updateHostContext } from '../core/host-context.mjs';
 import { handleSwarmAction, handleBoardAction } from '../core/swarm-engine.mjs';
@@ -308,7 +308,7 @@ test('hook activates and clears the parallel bypass for each explicit user turn'
   writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'balanced', concurrency: 'solo' } }));
   const invoke = (lastUserInput, fields) => jsonProcess(process.execPath, [hookPath], { env: f.env,
     input: JSON.stringify({ conversationId: 'parallel:turn', lastUserInput, ...fields }) });
-  const statePath = join(dirname(f.configPath), 'hook-state', 'parallel_turn.json');
+  const statePath = hookStatePath(f.configPath, 'parallel:turn');
   const bypassState = () => JSON.parse(readFileSync(statePath)).parallel_bypass;
   const keyOf = (input) => createHash('sha1').update(input).digest('hex').slice(0, 16);
   const invocation = { hookEventName: 'PreInvocation', invocationNum: 0 };
@@ -1064,10 +1064,15 @@ test('packaged native sidecar serves shared assets and authenticates scoped APIs
     assert.equal((await write('reset-settings', { keep_gateway: true })).keep_gateway, true);
     assert.equal((await write('probe-gateway', {})).reachable, true);
     assert.equal((await write('tier', { tier: 'opus' })).ok, true);
-    assert.equal((await call('settings', { body: { codex_timeout_sec: 900 }, settingsKey })).status, 200);
+    assert.equal((await call('settings', { body: { scope: 'global', codex_timeout_sec: 900 }, settingsKey })).status, 200);
     const saved = JSON.parse(readFileSync(f.configPath, 'utf8'));
     assert.equal(saved.codex.timeout_sec, 900);
-    assert.equal(saved.routing_policy.default_tier, 'opus');
+    assert.equal(saved.conversation_bindings[active].overrides.routing_policy.default_tier, 'opus');
+    assert.equal((await call('settings', { conversationId: 'other-conversation', settingsKey,
+      body: { scope: 'conversation', work_split: 'delegate' } })).status, 409);
+    assert.equal((await call('settings', { settingsKey,
+      body: { scope: 'conversation', codex_timeout_sec: 800 } })).status, 400);
+    assert.equal(readFileSync(f.configPath, 'utf8'), JSON.stringify(saved, null, 2) + '\n');
 
     state(f, id, { state: 'waiting_gemini', host_conversation_id: active, pid: process.pid,
       codex_thread_id: 'sidecar-thread', turn_id: 'sidecar-turn',

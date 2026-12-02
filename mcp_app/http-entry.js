@@ -31,7 +31,7 @@ function createTimeoutSignal(ms, parentSignal) {
 function mountSidecar() {
   const bridge = window.sidecar;
   const params = new URLSearchParams(location.search);
-  const conversationId = bridge?.conversationId || params.get("conversationId");
+  const conversation = () => bridge?.conversationId || new URLSearchParams(location.search).get("conversationId");
   const token = params.get("token");
   const settingsKey = document.documentElement.dataset.settingsKey;
   const opaque = self.origin === "null";
@@ -57,7 +57,7 @@ function mountSidecar() {
         headers: opaque ? { "Content-Type": "text/plain" } : {
           "Content-Type": "application/json", ...(!bridge?.fetch && token ? { "X-Sidecar-Token": token } : {}),
         },
-        body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId,
+        body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId: conversation(),
           settingsKey: body === undefined ? undefined : settingsKey,
           workspaceUris: (path.startsWith("./api/live/") || path.startsWith("./api/swarm/")) ? workspaceUris : undefined }),
       });
@@ -65,6 +65,7 @@ function mountSidecar() {
       cleanup();
     }
   });
+  transport.conversation = conversation;
   transport.installPage = document.documentElement.dataset.installPage;
   transport.controlsReadOnly = transport.settingsReadOnly = !settingsKey;
   transport.appServerObserveOnly = true;

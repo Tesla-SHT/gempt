@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import { changeProfile, hasRuntimeConfig, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from '../core/config.mjs';
+import { updateHostContext } from '../core/host-context.mjs';
+import { dispatchRun, waitForRun } from '../core/runs.mjs';
+import { createScopeSelection } from '../magpie_plugin/ui/form.js';
+import { handleTool } from '../core/mcp-server.mjs';
+import { handleSwarmAction } from '../core/swarm-engine.mjs';
+import { initSubscriptionConfig, readRoutingSummary, resetSettings, updateSettings } from '../magpie_plugin/lib/backend.mjs';
+import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
+import { createExecutionTools } from '../magpie_plugin/lib/tools.mjs';
+
+const a = 'same-prefix-'.repeat(9) + 'a';
+const b = 'same-prefix-'.repeat(9) + 'b';
+
+function fixture(t, data = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'gempt-profiles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'workspace');
+  const settings = join(root, 'settings');
+  mkdirSync(cwd);
+  mkdirSync(settings);
+  const configPath = join(settings, 'config.json');
+  const sessionsDir = join(root, 'sessions');
+  const magpieConfigDir = join(root, 'magpie');
+  writeFileSync(configPath, JSON.stringify(data));
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: magpieConfigDir };
+  return { configPath, sessionsDir, magpieConfigDir, cwd, env, read: () => JSON.parse(readFileSync(configPath)) };
+}
+
+async function gateway(t) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/models') {
+      return res.end(JSON.stringify({ data: ['codex/gpt-6.2-sol', 'codex/gpt-6.2-astra'].map(id => ({ id })) }));
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(body);
+    res.end(JSON.stringify({ id: 'resp-test', status: 'completed', model: body.model, output_text: 'ok' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return { url: 'http://127.0.0.1:' + server.address().port, requests };
+}
+
+test('effective policy merges only approved leaves, keeps full conversation IDs and tracks each source', () => {
+  const raw = {
+    magpie: { api_key: 'global' }, codex: { default_sandbox: 'read-only' }, ui: { language: 'en' },
+    execution: { default_cli: 'codex', cli_paths: { codex: '/trusted' } },
+    routing_policy: { failover_mode: 'paired', default_tier: 'opus', pairings: { carbon: 'group/global' } },
+    tiers: { sonnet: { consult_model: 'group/global' } },
+    profiles: { fast: { label: 'Fast', routing_policy: { concurrency: 'solo', work_split: 'assist', pairings: { neon: 'group/preset' } },
+      tiers: { sonnet: { consult_model: 'ignored', reasoning_effort: 'low' } }, execution: { default_cli: 'gemini', cli_paths: { codex: '/other' } } } },
+    conversation_bindings: {
+      [a]: { profile: 'fast', overrides: { routing_policy: { failover_mode: 'ignored', concurrency: 'parallel', mcp_effort: 'high' },
+        magpie: { api_key: 'ignored' }, codex: { default_sandbox: 'ignored' }, ui: { language: 'ignored' } } },
+      [b]: { profile: 'missing', overrides: { execution: { default_cli: 'bogus' }, routing_policy: { mcp_effort: 'ultra' } } },
+    },
+  };
+  const copy = structuredClone(raw);
+  const cfg = resolveEffectiveConfig(raw, a);
+  assert.deepEqual(raw, copy);
+  assert.deepEqual(cfg.routing_policy, { ...raw.routing_policy, pairings: { carbon: 'group/global', neon: 'group/preset' },
+    work_split: 'assist', concurrency: 'parallel', mcp_effort: 'high' });
+  assert.deepEqual(cfg.execution, { ...raw.execution, default_cli: 'gemini' });
+  assert.deepEqual(cfg.tiers.sonnet, { consult_model: 'group/global', reasoning_effort: 'low' });
+  for (const key of ['magpie', 'codex', 'ui']) assert.deepEqual(cfg[key], raw[key]);
+  assert.equal(cfg.scope_meta.profile, 'fast');
+  assert.equal(cfg.scope_meta.has_overrides, true);
+  assert.equal(cfg.scope_meta.sources['routing_policy.concurrency'], 'conversation');
+  assert.equal(cfg.scope_meta.sources['routing_policy.pairings.neon'], 'profile');
+  assert.equal(cfg.scope_meta.sources['routing_policy.pairings.carbon'], 'global');
+  assert.equal(Object.keys(cfg.scope_meta.sources).length, 12);
+  for (const host of [null, '', b, '__proto__', 'constructor']) {
+    const plain = resolveEffectiveConfig(raw, host);
+    assert.deepEqual(plain.execution, raw.execution);
+    assert.deepEqual(plain.scope_meta.profile, null);
+    assert.equal(plain.scope_meta.has_overrides, false);
+  }
+  assert.equal(hasRuntimeConfig({ ui: raw.ui, profiles: raw.profiles, conversation_bindings: raw.conversation_bindings }), false);
+  assert.equal(sessionPolicyHost({}, { host_conversation_id: a, policy_conversation_id: null }), null);
+  assert.equal(sessionPolicyHost({}, { host_conversation_id: a }), a);
+  assert.equal(sessionPolicyHost({ host_conversation_id: b }, { host_conversation_id: a }), b);
+});
+
+test('concurrent writers in separate processes preserve disjoint leaves and independent conversations', async t => {
+  const f = fixture(t);
+  const writer = `import { updateSettings } from ${JSON.stringify(new URL('../magpie_plugin/lib/backend.mjs', import.meta.url).href)};
+    const [configPath, conversationId, json] = process.argv.slice(1);
+    const result = await updateSettings(JSON.parse(json), { configPath, conversationId });
+    if (!result.ok) throw Error(result.error);`;
+  const policies = [
+    [a, { work_split: 'assist', concurrency: 'solo', pairing: { family: 'neon', model: 'group/a' } }],
+    [b, { work_split: 'delegate', concurrency: 'parallel', pairing: { family: 'neon', model: 'group/b' } }],
+    [a, { tier: 'sonnet', tier_effort: 'low', default_cli: 'codex' }],
+    [b, { tier: 'sonnet', tier_effort: 'high', default_cli: 'gemini' }],
+    ['__proto__', { concurrency: 'solo' }],
+  ];
+  await Promise.all(policies.map(([id, changes]) => promisify(execFile)(process.execPath,
+    ['--input-type=module', '-e', writer, f.configPath, id, JSON.stringify(changes)])));
+  for (const [host, values] of [[a, ['assist', 'solo', 'group/a', 'low', 'codex']], [b, ['delegate', 'parallel', 'group/b', 'high', 'gemini']]]) {
+    const cfg = resolveEffectiveConfig(f.read(), host);
+    assert.deepEqual([cfg.routing_policy.work_split, cfg.routing_policy.concurrency, cfg.routing_policy.pairings.neon,
+      cfg.tiers.sonnet.reasoning_effort, cfg.execution.default_cli], values);
+  }
+  assert.equal(f.read().conversation_bindings.__proto__.overrides.routing_policy.concurrency, 'solo');
+  assert.equal(hasRuntimeConfig(f.read()), false);
+  assert.equal(readRoutingSummary(f).routing.concurrency, 'auto');
+});
+
+test('preset lifecycle, reset and gateway initialization preserve unrelated bindings and global-only keys', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url, api_key: 'local' } });
+  const options = { ...f, conversationId: a, scope: 'conversation' };
+  assert.equal((await updateSettings({ work_split: 'delegate', default_cli: 'codex' }, options)).ok, true);
+  const saved = changeProfile({ action: 'save', label: 'Fast' }, options);
+  const action = (name, opts, extra) => changeProfile({ action: name, id: saved.id, ...extra }, opts);
+  assert.deepEqual(Object.keys(f.read().profiles[saved.id]).sort(), ['execution', 'label', 'routing_policy', 'tiers']);
+  for (const host of [a, b]) assert.equal(action('apply', { ...options, conversationId: host }).ok, true);
+  assert.equal((await updateSettings({ concurrency: 'solo' }, options)).ok, true);
+  assert.equal((await updateSettings({ concurrency: 'auto' }, options)).ok, true);
+  assert.equal(resolveEffectiveConfig(f.read(), a).scope_meta.has_overrides, false);
+  assert.equal((await updateSettings({ mcp_effort: 'high' }, options)).ok, true);
+  assert.equal(action('rename', options, { label: 'New label' }).ok, true);
+  assert.equal(f.read().conversation_bindings[a].profile, saved.id);
+  assert.equal(f.read().profiles[saved.id].label, 'New label');
+  assert.equal(action('apply', { ...f, scope: 'global' }).ok, true);
+  assert.equal(f.read().routing_policy.work_split, 'delegate');
+  assert.equal(f.read().magpie.api_key, 'local');
+  assert.equal((await initSubscriptionConfig(f)).ok, true);
+  assert.equal(resetSettings({}, f).ok, true);
+  assert.equal(f.read().conversation_bindings[b].profile, saved.id);
+  assert.equal(action('delete', options).ok, true);
+  assert.equal(Object.hasOwn(f.read().conversation_bindings, b), false);
+  assert.deepEqual(f.read().conversation_bindings[a].overrides.routing_policy, { mcp_effort: 'high' });
+  assert.equal(action('apply', options).status, 400);
+  assert.equal(action('reset', options).ok, true);
+  assert.deepEqual(policySnapshot(resolveEffectiveConfig(f.read(), a)), policySnapshot(f.read()));
+});
+
+test('page endpoints and the sidecar API expose scoped summaries without leaking global credentials', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url, api_key: 'local' } });
+  const api = (path, body, options = {}) => dispatchPageApi({ method: body ? 'POST' : 'GET',
+    url: new URL(path, 'http://localhost'), readBody: () => body, sidecarWriteAuthorized: true }, { ...f, ...options });
+  const bound = { conversationId: a, sidecarJson: true };
+  assert.equal((await api('/api/settings', { work_split: 'assist', mcp_effort: 'low' }, bound)).status, 200);
+  assert.equal((await api('/api/tier', { tier: 'fable' }, bound)).status, 200);
+  assert.equal((await api('/api/settings', { codex: { default_sandbox: 'read-only' } }, bound)).status, 400);
+  assert.equal((await api('/api/settings', { conversationId: b, scope: 'conversation', concurrency: 'parallel' }, bound)).status, 400);
+  assert.equal((await api('/api/profiles', { scope: 'conversation', action: 'save', label: 'X' }, { sidecarJson: true })).status, 400);
+  assert.equal((await api('/api/settings', { routing_policy: { pairings: { carbon: 'group/review' } },
+    tiers: { sonnet: { reasoning_effort: 'medium' } }, execution: { default_cli: 'gemini' } }, bound)).status, 200);
+  assert.equal((await api('/api/settings', { routing_policy: { work_split: 'delegate', excluded_models: [] } }, bound)).status, 400);
+  assert.equal((await api('/api/settings', { execution: { cli_paths: {} } }, bound)).status, 400);
+  const save = await api('/api/profiles', { action: 'save', label: 'Advisor' }, bound);
+  assert.ok(save.body.id);
+  for (const endpoint of ['state', 'overview', 'token-ratio', 'summary']) {
+    const { body } = await api('/api/' + endpoint, null, bound);
+    assert.equal(body.effective_policy.routing_policy.work_split, 'assist');
+    assert.equal(body.effective_policy.routing_policy.default_tier, 'fable');
+    assert.equal(body.scope_meta.sources['routing_policy.mcp_effort'], 'conversation');
+    assert.equal(body.can_scope_conversation, true);
+    assert.deepEqual(body.profiles, [{ label: 'Advisor', id: save.body.id }]);
+    assert.equal(body.effective_policy.magpie, undefined);
+    const global = await api('/api/' + endpoint + '?scope=global', null, bound);
+    assert.equal(global.body.effective_policy.routing_policy.work_split, 'balanced');
+  }
+  assert.equal((await api('/api/summary?conversationId=' + a)).body.scope, 'conversation');
+  assert.equal((await api('/api/summary')).body.can_scope_conversation, false);
+  assert.equal((await api('/api/summary?scope=conversation')).status, 400);
+  assert.equal((await api('/api/summary?conversationId=' + a, null, { sidecarJson: true })).body.can_scope_conversation, false);
+});
+
+test('hook banners, MCP gates and persisted Swarm owners consume the same scoped limits and runner', async t => {
+  const f = fixture(t, { routing_policy: { work_split: 'assist' }, conversation_bindings: {
+    [a]: { overrides: { routing_policy: { work_split: 'delegate', concurrency: 'solo' }, execution: { default_cli: 'gemini' } } },
+    [b]: { overrides: { routing_policy: { work_split: 'balanced', concurrency: 'parallel' } } },
+  } });
+  const hook = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
+  for (const [conversationId, pattern] of [[a, /active: delegate \(concurrency=solo/], [b, /active: balanced \(concurrency=parallel/]]) {
+    const output = execFileSync(process.execPath, [hook], { env: f.env, input: JSON.stringify({
+      conversationId, workspacePaths: [f.cwd], hookEventName: 'SessionStart' }), encoding: 'utf8' });
+    const banner = JSON.parse(output).injectSteps[0].systemMessage.systemMessage;
+    assert.match(banner, pattern);
+    assert.ok(banner.includes('host_conversation_id=' + JSON.stringify(conversationId)));
+  }
+  await assert.rejects(handleTool('gpt_run', { goal: 'no reliable host', cwd: f.cwd }, f.env), /GemPT Assist/);
+  const ctl = await handleTool('gpt_ctl', { action: 'status', host_conversation_id: b }, f.env);
+  assert.equal(JSON.parse(ctl.content[0].text).concurrency, 'parallel');
+  const spawned = [];
+  const options = { ...f, dispatchRunImpl: async args => { spawned.push(args); return { run_id: args.run_id }; } };
+  const add = (id, name, host) => handleSwarmAction({ action: 'add', swarm_id: id, host_conversation_id: host, cwd: f.cwd, name, brief: name }, options);
+  await add('one', 'first', a);
+  assert.equal(spawned[0].cli, 'gemini');
+  await assert.rejects(add('one', 'second', b), /concurrency=solo/);
+  assert.equal((await handleSwarmAction({ action: 'models', swarm_id: 'one' }, options)).default_cli, 'gemini');
+  await add('two', 'first', b);
+  await add('two', 'second', b);
+  assert.equal(spawned.at(-1).cli, 'auto');
+});
+
+test('native and MCP consult use explicit or persisted conversation, sharing cwd never selects another policy', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url },
+    routing_policy: { pairings: { neon: 'group/global' }, mcp_effort: 'medium' },
+    conversation_bindings: {
+      [a]: { overrides: { routing_policy: { pairings: { neon: 'group/first' }, mcp_effort: 'high' } } },
+      [b]: { overrides: { routing_policy: { pairings: { neon: 'group/second' }, mcp_effort: 'low' } } },
+    } });
+  await updateHostContext(b, [f.cwd], { configPath: f.configPath, geminiFamily: 'neon' });
+  const native = createExecutionTools(f).consult;
+  const args = { goal: 'review', gemini_family: 'neon', cwd: f.cwd };
+  const [first, second] = await Promise.all([a, b].map(host => native.execute({ ...args, host_conversation_id: host })));
+  assert.equal(first.served_model, 'group/first');
+  assert.equal(second.served_model, 'group/second');
+  assert.equal((await native.execute(args)).served_model, 'group/global');
+  const ask = async extra => JSON.parse((await handleTool('gpt_ask', { ...args, ...extra }, f.env)).content[0].text);
+  assert.equal((await ask({ session_id: first.session_id })).model, 'group/first');
+  const unbound = await ask({});
+  assert.equal(unbound.model, 'group/global');
+  assert.equal((await ask({ session_id: unbound.session_id })).model, 'group/global');
+  assert.equal((await ask({ host_conversation_id: b })).model, 'group/second');
+  assert.deepEqual(new Set(gw.requests.map(req => req.model + '/' + req.reasoning.effort)),
+    new Set(['group/first/high', 'group/second/low', 'group/global/medium']));
+});
+
+test('old polls cannot restore previous scope or a different conversation in the same scope', async () => {
+  let host = a;
+  const selection = createScopeSelection(() => host);
+  let rendered;
+  const render = async promise => {
+    const rev = selection.revision;
+    const next = await promise;
+    if (selection.isCurrent(rev)) {
+      selection.accept(next.scope);
+      rendered = next.value;
+    }
+  };
+  const old = Promise.withResolvers();
+  const pending = render(old.promise);
+  selection.select('global');
+  await render(Promise.resolve({ scope: 'global', value: 'global settings' }));
+  old.resolve({ scope: 'conversation', value: 'first thread' });
+  await pending;
+  assert.equal(selection.value, 'global');
+  assert.equal(rendered, 'global settings');
+  const revision = selection.revision;
+  host = b;
+  assert.equal(selection.isCurrent(revision), false);
+  assert.equal(selection.syncConversation(), true);
+  assert.equal(selection.value, undefined);
+  await render(Promise.resolve({ scope: 'conversation', value: 'second thread' }));
+  assert.equal(selection.syncConversation(), false);
+  assert.equal(rendered, 'second thread');
+});
+
+test('detached worker keeps dispatch-time policy and the legacy native entry enforces scoped work split', async t => {
+  const f = fixture(t);
+  const cli = join(f.cwd, 'fixture.mjs');
+  writeFileSync(cli, `#!/usr/bin/env node
+    const model = process.argv[process.argv.indexOf('--model') + 1];
+    console.log(JSON.stringify({type: 'init', session_id: 'fixture-session'}));
+    console.log(JSON.stringify({type: 'result', status: 'success', response: 'selected model ' + model}));
+  `, { mode: 0o755 });
+  writeFileSync(f.configPath, JSON.stringify({ version: 1, execution: { default_cli: 'codex', cli_paths: { gemini: cli } },
+    routing_policy: { work_split: 'assist', pairings: { neon: 'group/global' } },
+    conversation_bindings: {
+      [a]: { overrides: { execution: { default_cli: 'gemini' }, routing_policy: {
+        work_split: 'balanced', pairings: { neon: 'group/scoped' }, mcp_effort: 'high' } } },
+      [b]: { overrides: { routing_policy: { work_split: 'gemini' } } },
+    },
+  }));
+  const native = createExecutionTools({ ...f, options: { exec: true } });
+  await assert.rejects(native.exec.execute({ goal: 'blocked', cwd: f.cwd, host_conversation_id: b }), /GemPT OFF/);
+  await assert.rejects(native.consult.execute({ goal: 'blocked', host_conversation_id: b }), /GemPT OFF/);
+  const run = await dispatchRun({ goal: 'show route', cwd: f.cwd, access: 'inspect', background: true,
+    host_conversation_id: a, gemini_family: 'neon' }, f);
+  assert.ok((await updateSettings({ default_cli: 'codex', mcp_effort: 'low', pairing: { family: 'neon', model: 'group/later' } },
+    { ...f, conversationId: a })).ok);
+  const done = await waitForRun(run.run_id, { ...f, timeoutSec: 15 });
+  assert.equal(done.state, 'finished', done.error);
+  assert.equal(done.result.cli, 'gemini');
+  assert.equal(done.result.model, 'group/scoped');
+  assert.equal(done.result.reasoning_effort, 'high');
+  assert.match(done.result.text, /selected model group\/scoped/);
+});

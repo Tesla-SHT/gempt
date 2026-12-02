@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -49,7 +49,7 @@ export function getExecutionConfig(cfg) {
   return { default_cli, cli_paths };
 }
 
-export const hasRuntimeConfig = (cfg) => Boolean(cfg && Object.keys(cfg).some((key) => key !== 'ui'));
+export const hasRuntimeConfig = (cfg) => Boolean(cfg && Object.keys(cfg).some((key) => !['ui', 'profiles', 'conversation_bindings', 'scope_meta'].includes(key)));
 export const getUiLanguage = (cfg) => UI_LANGUAGES.includes(cfg?.ui?.language) ? cfg.ui.language : 'auto';
 
 
@@ -398,6 +398,186 @@ export function editConcurrency({ data }, value) {
 
 export function setConcurrency(value, { configPath } = {}) {
   return withConfigTransaction(configPath, (loaded) => editConcurrency(loaded, value));
+}
+
+// Every path here is a policy leaf. Never merge arbitrary nested configuration
+// from a preset into the runtime (in particular gateway, CLI paths or sandbox).
+const policyFields = [
+  ['routing_policy.work_split', DEFAULT_WORK_SPLIT, value => normalizeWorkSplit(value) !== null],
+  ['routing_policy.concurrency', DEFAULT_CONCURRENCY, isConcurrency],
+  ['routing_policy.default_tier', 'sonnet', value => TIER_ORDER.includes(value)],
+  ['routing_policy.auto_effort', false, value => typeof value === 'boolean'],
+  ['routing_policy.mcp_effort', DEFAULT_MCP_EFFORT, value => VALID_EFFORTS.includes(value) && value !== 'ultra'],
+  ...Object.entries(WORKLOAD.pairings).map(([family, fallback]) =>
+    [`routing_policy.pairings.${family}`, fallback, value => isPairingModelId(value)]),
+  ...TIER_ORDER.map(tier => [`tiers.${tier}.reasoning_effort`, DEFAULT_TIERS[tier].reasoning_effort,
+    value => VALID_EFFORTS.includes(value) && value !== 'ultra']),
+  ['execution.default_cli', 'auto', value => CLI_CHOICES.includes(value)],
+];
+
+const own = (object, key) => object != null && Object.hasOwn(object, key) ? object[key] : undefined;
+const policyValue = (obj, path) => path.split('.').reduce(own, obj);
+function setPolicyValue(obj, path, value) {
+  const keys = path.split('.');
+  const copy = { ...obj };
+  let dest = copy;
+  for (const key of keys.slice(0, -1)) dest = dest[key] = { ...dest[key] };
+  dest[keys.at(-1)] = value;
+  return copy;
+}
+
+export function hookStatePath(configPath, conversationId) {
+  // Keep existing safe filenames. Distinguish long IDs, punctuation and case on all filesystems.
+  const safe = /^[a-z0-9._-]{1,80}$/.test(conversationId) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/.test(conversationId);
+  const key = safe ? conversationId : '~' + createHash('sha256').update(conversationId).digest('hex');
+  return join(dirname(configPath), 'hook-state', key + '.json');
+}
+
+export function sessionPolicyHost(args, session) {
+  return args.host_conversation_id?.trim() || (session && Object.hasOwn(session, 'policy_conversation_id')
+    ? session.policy_conversation_id : session?.host_conversation_id) || null;
+}
+
+export function resolveEffectiveConfig(rawCfg, hostConversationId) {
+  const binding = hostConversationId && own(rawCfg?.conversation_bindings, hostConversationId);
+  const profile = binding?.profile && own(rawCfg?.profiles, binding.profile);
+  let cfg = { ...rawCfg };
+  const sources = {};
+  let hasOverrides = false;
+  for (const [path, , valid] of policyFields) {
+    sources[path] = 'global';
+    for (const [source, layer] of [['profile', profile], ['conversation', binding?.overrides]]) {
+      const value = policyValue(layer, path);
+      if (!valid(value)) continue;
+      cfg = setPolicyValue(cfg, path, value);
+      sources[path] = source;
+      if (source === 'conversation') hasOverrides = true;
+    }
+  }
+  return { ...cfg, scope_meta: { profile: profile ? binding.profile : null, has_overrides: hasOverrides, sources } };
+}
+
+// Structured settings use the same whitelist as stored presets. Reject the
+// entire patch when a section mixes global-only fields with permitted ones.
+export function editPolicySection({ data }, section, patch) {
+  let next = data;
+  function apply(path, value) {
+    const field = policyFields.find(([name]) => name === path);
+    if (field) {
+      if (!field[2](value)) return false;
+      if (path.startsWith('tiers.')) {
+        const checked = editEffortSettings({ data: next }, { tier: path.split('.')[1], tierEffort: value });
+        if (!checked.next) return false;
+      }
+      next = setPolicyValue(next, path, value);
+      return true;
+    }
+    if (!policyFields.some(([name]) => name.startsWith(path + '.')) || !value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Object.entries(value).every(([key, entry]) => !key.includes('.') && apply(path + '.' + key, entry));
+  }
+  return apply(section, patch) ? { next } : { ok: false, status: 400, error: 'Invalid conversation setting in ' + section + '.' };
+}
+
+// Detached workers keep dispatch-time policy while resolving credentials and gateway settings locally.
+export function withDispatchPolicy(config, policy) {
+  if (!policy) return config;
+  let result = config;
+  for (const [path, , valid] of policyFields) {
+    const value = policyValue(policy, path);
+    if (valid(value)) result = setPolicyValue(result, path, value);
+  }
+  return result;
+}
+
+export function policySnapshot(cfg) {
+  let policy = {};
+  const normalized = {
+    'routing_policy.work_split': getWorkSplit(cfg),
+    'routing_policy.default_tier': normalizeDefaultTier(cfg?.routing_policy?.default_tier) || 'sonnet',
+    'routing_policy.mcp_effort': getMcpEffort(cfg?.routing_policy),
+    'execution.default_cli': getExecutionConfig(cfg).default_cli,
+  };
+  for (const [path, fallback, valid] of policyFields) {
+    const value = normalized[path] ?? policyValue(cfg, path);
+    policy = setPolicyValue(policy, path, valid(value) ? value : fallback);
+  }
+  return policy;
+}
+
+// Store only the leaves changed by the validated edit. A fresh global change
+// must continue to flow to all other leaves of this conversation.
+export function editConversationPolicy(data, hostId, edit) {
+  if (!hostId) return { ok: false, status: 400, error: 'Conversation is not bound.' };
+  const effective = resolveEffectiveConfig(data, hostId);
+  const result = edit(effective);
+  if (!result.next) return result;
+  let bindings = { ...data.conversation_bindings };
+  const prior = own(bindings, hostId);
+  const inherited = policySnapshot(resolveEffectiveConfig({
+    ...data, conversation_bindings: { [hostId]: { profile: prior?.profile } },
+  }, hostId));
+  const edited = policySnapshot(result.next);
+  let overrides = {};
+  for (const [path] of policyFields) {
+    const value = policyValue(edited, path);
+    if (value !== policyValue(inherited, path)) overrides = setPolicyValue(overrides, path, value);
+  }
+  if (Object.keys(overrides).length || prior?.profile) {
+    bindings = { ...bindings, [hostId]: { ...(prior?.profile ? { profile: prior.profile } : {}), overrides, updated_at: new Date().toISOString() } };
+  } else delete bindings[hostId];
+  return { next: { ...data, conversation_bindings: bindings }, response: result.response };
+}
+
+export function changeProfile(body, { configPath, conversationId, scope } = {}) {
+  const target = scope ?? (conversationId ? 'conversation' : 'global');
+  const host = target === 'conversation' ? conversationId : null;
+  if (!body || !['conversation', 'global'].includes(target) || (target === 'conversation' && !host)) return { ok: false, status: 400, error: 'Invalid profile operation.' };
+  return withConfigTransaction(configPath, ({ data }) => {
+    const profiles = { ...data.profiles };
+    let bindings = { ...data.conversation_bindings };
+    const { action, id } = body;
+    const label = typeof body.label === 'string' && body.label.trim();
+    const profile = typeof id === 'string' && own(profiles, id);
+    const invalid = error => ({ ok: false, status: 400, error });
+    if (['save', 'rename'].includes(action) && (!label || label.length > 100)) return invalid('Invalid profile name.');
+    if (['rename', 'delete', 'apply'].includes(action) && !profile) return invalid('Unknown profile.');
+    let next = data;
+    switch (action) {
+      case 'save': {
+        const newId = randomUUID();
+        profiles[newId] = { label, ...policySnapshot(resolveEffectiveConfig(data, host)) };
+        return { next: { ...data, profiles }, response: { ok: true, status: 200, id: newId } };
+      }
+      case 'rename':
+        profiles[id] = { ...profile, label };
+        break;
+      case 'delete':
+        delete profiles[id];
+        for (const [key, binding] of Object.entries(bindings)) {
+          if (binding?.profile !== id) continue;
+          const { profile: removed, ...rest } = binding;
+          if (Object.keys(rest.overrides || {}).length) bindings[key] = rest;
+          else delete bindings[key];
+        }
+        break;
+      case 'apply':
+        if (host) {
+          bindings = { ...bindings, [host]: { profile: id, updated_at: new Date().toISOString() } };
+        } else {
+          for (const [path, , valid] of policyFields) {
+            const value = policyValue(profile, path);
+            if (valid(value)) next = setPolicyValue(next, path, value);
+          }
+        }
+        break;
+      case 'reset':
+        if (!host) return invalid('Conversation is not bound.');
+        delete bindings[host];
+        break;
+      default: return invalid('Invalid profile operation.');
+    }
+    return { next: { ...next, profiles, conversation_bindings: bindings } };
+  }, { create: true });
 }
 
 export function setDefaultSandbox(sandbox, { configPath } = {}) {

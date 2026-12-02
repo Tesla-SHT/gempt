@@ -39,11 +39,11 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
   }
 
   return {
-    getState: (options) => request('overview', options),
-    getSummary: () => request('summary'),
+    getState: ({ scope, ...options } = {}) => request('overview' + (scope ? '?' + new URLSearchParams({ scope }) : ''), options),
+    getSummary: ({ scope, ...options } = {}) => request('summary' + (scope ? '?' + new URLSearchParams({ scope }) : ''), options),
     getMagpieStatus: (force) => request(`magpie-status${force ? '?force=1' : ''}`),
     getRunState: (options) => request('active-runs', options),
-    getRatio: (range, options) => request(`token-ratio?${new URLSearchParams({ range })}`, options),
+    getRatio: (range, { scope, ...options } = {}) => request(`token-ratio?${new URLSearchParams(scope ? { range, scope } : { range })}`, options),
     live(operation, args, options) {
       if (operation === 'runs' || operation === 'stream') {
         return request(`live/${operation}?${new URLSearchParams(args)}`, options);
@@ -61,6 +61,7 @@ export function createHttpTransport(apiKey, fetchPage = fetch) {
       }
       return request(`swarm/${operation}`, { ...options, body: args });
     },
+    changeProfile: body => request('profiles', { body, confirmSettings: true }),
     saveSettings(settings) {
       return request('settings', { body: settings, confirmSettings: true });
     },

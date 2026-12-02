@@ -402,6 +402,29 @@
             </div>
           </div>
 
+          <section class="policy-bar" aria-label="设置作用域">
+            <div class="execution-choice">
+              <label class="control-legend" for="policy-scope">设置作用域</label>
+              <select id="policy-scope" disabled><option value="conversation">此对话</option><option value="global">全局默认</option></select>
+              <span id="policy-status" class="inline-state-badge" aria-live="polite"></span>
+              <button type="button" class="pill-copy-btn" id="policy-reset" hidden>恢复跟随全局</button>
+            </div>
+            <div class="execution-choice">
+              <label class="control-legend" for="policy-profile">预设</label>
+              <select id="policy-profile" disabled></select>
+              <button type="button" class="pill-copy-btn" id="profile-apply" disabled>应用预设</button>
+              <button type="button" class="pill-copy-btn" id="profile-save" disabled>保存为预设</button>
+              <button type="button" class="pill-copy-btn" id="profile-rename" disabled>重命名</button>
+              <button type="button" class="pill-copy-btn" id="profile-delete" disabled>删除预设</button>
+            </div>
+            <form id="profile-editor" class="execution-choice" hidden>
+              <label id="profile-label" for="profile-name">预设名称</label>
+              <input id="profile-name" maxlength="100" required>
+              <button class="pill-copy-btn" id="profile-submit" type="submit">确认</button>
+              <button class="pill-copy-btn" id="profile-cancel" type="button">取消</button>
+            </form>
+          </section>
+
           <section id="work-controls" class="work-controls" tabindex="-1" aria-labelledby="work-label">
             <fieldset class="control-fieldset">
               <legend id="work-label" class="control-legend">工作分工</legend>
@@ -456,7 +479,7 @@
           </section>
           <div class="route-controls">
             <fieldset id="sandbox-control-group" class="control-fieldset">
-              <legend class="control-legend">Codex 执行权限</legend>
+              <legend class="control-legend">Codex 执行权限（全局）</legend>
               <div class="seg-control">
                 <span class="seg-option">
                   <input id="sbx-readonly" class="seg-radio sr-only" type="radio" name="default_sandbox" value="read-only">

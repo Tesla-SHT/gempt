@@ -1,3 +1,4 @@
+import { createScopeSelection, mountProfileBar } from './form.js';
 import { mountAdvancedSettings } from './advanced-settings.js';
 import { tr, locale, localizedFormat, errorText } from './i18n.js';
 
@@ -27,6 +28,45 @@ export function mountConsole(root, transport, {
   const scrollTarget = root;
   let visible = false;
   const pendingSettings = new Set();
+  const selection = createScopeSelection(() => transport.conversation?.());
+  let scopeReady = false;
+  const profileBar = mountProfileBar($, { tr, readOnly: settingsReadOnly,
+    changeScope(next) {
+      selection.select(next);
+      invalidatePolicy();
+      stateFetch?.abort();
+      ratioFetch?.abort();
+      void refreshState({ replace: true });
+      void refreshRatio();
+    },
+    async changeProfile(data) {
+      const revision = selection.revision;
+      if (!scopeReady || !selection.isCurrent(revision)) { void refreshState({ replace: true }); return; }
+      try {
+        const result = await transport.changeProfile({ ...data, scope: selection.value });
+        if (!selection.isCurrent(revision)) return;
+        await refreshState({ replace: true });
+        if (!selection.isCurrent(revision)) return;
+        void refreshRatio();
+        showToast(tr('策略已保存'));
+        return result;
+      } catch (error) {
+        if (selection.isCurrent(revision)) showToast(tr('设置失败: {0}', errorText(error.message)), 'error');
+      }
+    },
+  });
+  function invalidatePolicy() {
+    scopeReady = false;
+    profileBar.reset();
+    if (latestState) renderControls(latestState);
+  }
+
+  function syncConversation() {
+    if (!selection.syncConversation()) return;
+    invalidatePolicy();
+    stateFetch?.abort();
+    ratioFetch?.abort();
+  }
   let installingAgy = false;
   const advanced = mountAdvancedSettings($, { transport, showToast, onLanguage, refreshGateway,
     refresh: () => refreshState({ replace: true }), init: activateSubscriptionConfig });
@@ -308,7 +348,7 @@ export function mountConsole(root, transport, {
         select.replaceChildren(...choices.map(([label, value]) => new Option(label, value)));
       }
       select.value = current;
-      select.disabled = settingsReadOnly || choices.length < 2 || pendingSettings.has(select.name);
+      select.disabled = settingsReadOnly || !scopeReady || choices.length < 2 || pendingSettings.has(select.name);
     }
     $('pairing-hint').textContent = models.length
       ? tr('从 Magpie 选择下属模型。Swarm 跟随协调者的配对。')
@@ -402,10 +442,11 @@ export function mountConsole(root, transport, {
   }
 
   function settingDisabled(state, name) {
-    return settingsReadOnly || !state.configured || pendingSettings.has(name);
+    return settingsReadOnly || !scopeReady || !state.configured || pendingSettings.has(name);
   }
 
   function renderControls(state) {
+    if (scopeReady) profileBar.render(state);
     renderWorkSplit(state);
     renderConcurrency(state);
 
@@ -716,26 +757,30 @@ export function mountConsole(root, transport, {
   }
 
   async function refreshState({ replace = false } = {}) {
+    syncConversation();
+    const revision = selection.revision;
     if (!visible || activeTab !== 'overview' || (stateFetch && !replace)) return;
     stateFetch?.abort();
     const abort = stateFetch = new AbortController();
     const previousGatewayStatus = gatewayStatus;
     const { signal, cleanup } = createTimeoutSignal(POLL_MS, abort.signal);
     try {
-      let data = await transport.getState({ signal });
-      if (abort.signal.aborted) return;
+      let data = await transport.getState({ signal, scope: selection.value });
+      if (abort.signal.aborted || !selection.isCurrent(revision)) return;
       if (!data?.magpie) throw new Error(tr('状态响应格式无效'));
       if (gatewayStatus?.magpie.url === data.magpie.url
           && (gatewayStatus !== previousGatewayStatus || data.magpie.reachable === null)) {
         data = { ...data, ...gatewayStatus };
       }
+      selection.accept(data.scope);
+      scopeReady = true;
       renderState(data);
       renderLiveOverview(data);
       if (data.magpie.reachable) stateSyncedAt = Date.now();
       stateRefreshError = '';
       renderSyncStatus();
     } catch (err) {
-      if (!abort.signal.aborted) {
+      if (!abort.signal.aborted && selection.isCurrent(revision)) {
         stateRefreshError = err.name === 'TimeoutError' ? '连接超时' : err.message;
         renderSyncStatus();
       }
@@ -753,11 +798,12 @@ export function mountConsole(root, transport, {
     if (!visible || activeTab !== 'overview') return;
     ratioFetch?.abort();
     const abort = ratioFetch = new AbortController();
+    const revision = selection.revision;
     try {
-      const ratio = await transport.getRatio(ratioRange, { signal: abort.signal });
-      if (!abort.signal.aborted) renderTokenRatio(ratio);
+      const ratio = await transport.getRatio(ratioRange, { signal: abort.signal, scope: selection.value });
+      if (!abort.signal.aborted && selection.isCurrent(revision)) renderTokenRatio(ratio);
     } catch {
-      if (!abort.signal.aborted) {
+      if (!abort.signal.aborted && selection.isCurrent(revision)) {
         $('token-ratio-card').hidden = false;
         $('token-ratio-title').textContent = tr(RATIO_RANGE_TITLES[ratioRange]);
         $('token-ratio-badge').textContent = tr('读取失败');
@@ -799,12 +845,16 @@ export function mountConsole(root, transport, {
 
   async function updateSetting(groupName, payload, previousValue, successText, action) {
     if (settingsReadOnly || pendingSettings.has(groupName)) return;
+    const revision = selection.revision;
+    if (!scopeReady || !selection.isCurrent(revision)) { void refreshState({ replace: true }); return; }
+    payload = { ...payload, scope: groupName === 'default_sandbox' ? 'global' : selection.value };
     const controls = [...root.querySelectorAll(`[name="${groupName}"]`)];
     pendingSettings.add(groupName);
     for (const control of controls) control.disabled = true;
     syncHasFallbackClasses();
     try {
       const state = await (action ? transport.runAction(action, payload) : transport.saveSettings(payload));
+      if (!selection.isCurrent(revision)) return;
       if (state?.magpie && visible && activeTab === 'overview') {
         renderState(state);
         renderLiveOverview(state);
@@ -814,6 +864,7 @@ export function mountConsole(root, transport, {
       if (groupName === 'work_split') void refreshRatio();
       showToast(successText);
     } catch (err) {
+      if (!selection.isCurrent(revision)) return;
       for (const control of controls) {
         if (control.type === 'radio') control.checked = control.value === String(previousValue);
         else control.value = previousValue;
@@ -2655,7 +2706,8 @@ export function mountConsole(root, transport, {
     renderSyncStatus();
   }
 
-  return { setTab, refresh, patchGatewayStatus, renderLanguage };
+  return { setTab, refresh, patchGatewayStatus, renderLanguage,
+    refreshConversation() { syncConversation(); void refreshState({ replace: true }); void refreshRatio(); } };
 }
 
 const preferences = new Map();

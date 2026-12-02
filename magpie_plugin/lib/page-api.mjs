@@ -1,3 +1,4 @@
+import { changeProfile } from '../../core/config.mjs';
 import { RATIO_RANGES } from './token-ratio.mjs';
 import {
   getDispatchActivity,
@@ -78,6 +79,18 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     const data = await runSwarmOperation(swarmOp, args, options);
     return swarmOp === 'frame' && data.bytes ? reply(200, data.bytes, data.mime) : reply(200, data);
   }
+  const policyRoute = ['/api/summary', '/api/overview', '/api/state', '/api/token-ratio', '/api/settings', '/api/tier', '/api/profiles'].includes(pathname);
+  function requestedScope(value) {
+    if (value == null) return options.conversationId ? 'conversation' : 'global';
+    if (value === 'global' || (value === 'conversation' && options.conversationId)) return value;
+    return null;
+  }
+  if (policyRoute && method === 'GET') {
+    if (!options.sidecarJson && !options.conversationId) options = { ...options, conversationId: url.searchParams.get('conversationId') || null };
+    const scope = requestedScope(url.searchParams.get('scope'));
+    if (!scope) return reply(400, { error: 'Invalid or unbound settings scope.' });
+    options = { ...options, scope };
+  }
   if (method === 'GET') {
     if (pathname === '/api/summary') return reply(200, readRoutingSummary(options));
     if (pathname === '/api/magpie-status') {
@@ -129,7 +142,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
       appServer,
       ratioRange,
       probeTimeoutMs,
-      env: options.env,
+      env: options.env, conversationId: options.conversationId, scope: options.scope,
     });
     return reply(200, state);
   }
@@ -137,18 +150,26 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     const result = await initSubscriptionConfig({ configPath, probeTimeoutMs });
     return reply(result.status, result);
   }
-  if (method === 'POST' && pathname === '/api/tier') {
-    const body = await readBody();
-    const result = setDefaultTier(body?.tier, { configPath });
-    return reply(result.status, result);
-  }
   if (method === 'POST' && (pathname === '/api/probe-gateway' || pathname === '/api/reset-settings')) {
     const body = await readBody();
     const result = pathname === '/api/probe-gateway' ? await probeGatewaySettings(body, options) : resetSettings(body, options);
     return reply(result.status, result);
   }
-  if (method === 'POST' && pathname === '/api/settings') {
-    const result = await updateSettings(await readBody(), { configPath, probeTimeoutMs });
+  if (method === 'POST' && ['/api/tier', '/api/settings', '/api/profiles'].includes(pathname)) {
+    const body = await readBody();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400, { error: 'Invalid settings.' });
+    const { scope: requested, conversationId, ...settings } = body;
+    if (conversationId != null && (typeof conversationId !== 'string' || options.sidecarJson && options.conversationId !== conversationId)) {
+      return reply(400, { error: 'Invalid conversation binding.' });
+    }
+    if (!options.sidecarJson && !options.conversationId) options = { ...options, conversationId };
+    const scope = requestedScope(requested);
+    if (!scope) return reply(400, { error: 'Invalid or unbound settings scope.' });
+    const target = { configPath, probeTimeoutMs, conversationId: options.conversationId, scope };
+    let result;
+    if (pathname === '/api/profiles') result = changeProfile(settings, target);
+    else if (pathname === '/api/tier' && scope === 'global') result = setDefaultTier(settings.tier, target);
+    else result = await updateSettings(pathname === '/api/tier' ? { default_tier: settings.tier } : settings, target);
     return reply(result.status, result);
   }
   return reply(404, { error: 'not found' });

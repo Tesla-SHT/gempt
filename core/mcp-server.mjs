@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit } from './config.mjs';
+import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
@@ -51,7 +51,7 @@ async function control(args, options) {
     const run = await refreshRun(record, options);
     (ACTIVE_STATES.has(run.state) ? active : recent).push({ id: run.run_id, st: run.state, t: run.title });
   }
-  return textResult({ split: routing.profile, label: routing.label, active, recent });
+  return textResult({ split: routing.profile, label: routing.label, concurrency: routing.concurrency, active, recent });
 }
 
 export async function handleTool(name, args, env = process.env, overrides = {}, callCtx) {
@@ -60,13 +60,17 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
     root: env.GEMPT_WORKSPACE_ROOT?.trim() ? resolvePath(env.GEMPT_WORKSPACE_ROOT.trim()) : null, env,
     magpieConfigDir: env.MAGPIE_CONFIG_DIR, ...overrides,
   };
-  const workSplit = getWorkSplit(readJsonSafe(options.configPath));
+  const prior = args.session_id && ['gpt_run', 'gpt_ask'].includes(name)
+    ? readJsonSafe(join(options.sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
+  const policyHost = sessionPolicyHost(args, prior);
+  const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
+  const workSplit = getWorkSplit(cfg);
   const policyCheck = checkWorkSplitDispatch(workSplit, name, args);
-  if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+  if (name !== 'gpt_swarm' && !policyCheck.allowed) throw new Error(policyCheck.reason);
   if (name === 'gpt_ctl') return control(args, options);
   if (name === 'gpt_swarm') {
     const data = await handleSwarmAction(args, {
-      ...options,
+      ...options, enforceWorkSplit: true,
       agent: typeof callCtx?.agent === 'string' ? callCtx.agent : undefined,
     });
     const action = String(args.action || 'status').trim();
@@ -95,15 +99,14 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   const sessionId = String(args.session_id || '').trim();
   if (name === 'gpt_ask') {
     const context = readHostContext(options.configPath, cwd);
-    const hostId = args.host_conversation_id || context.conversation_id;
-    const family = args.gemini_family || context.gemini_family;
+    const hostId = args.host_conversation_id || prior?.host_conversation_id || context.conversation_id;
+    const family = args.gemini_family || (!policyHost || policyHost === context.conversation_id ? context.gemini_family : undefined);
     const { createExecutionTools } = await import('../magpie_plugin/lib/tools.mjs');
     const consult = createExecutionTools({ ...options,
-      hostCwdBound: Boolean(context.recorded_at_ms && hostId === context.conversation_id) }).consult;
+      policyConversationId: policyHost, hostCwdBound: Boolean(context.recorded_at_ms && hostId === context.conversation_id) }).consult;
     if (!cwd && args.file_paths != null) throw new Error('cwd is required when providing file_paths.');
     const execute = () => consult.execute({ goal, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
       session_id: sessionId, gemini_family: family, mcp: true, host_conversation_id: hostId }, callCtx);
-    const cfg = readJsonSafe(options.configPath);
     const consultBudgetSec = configuredConsultTimeoutSec(cfg?.limits);
     const res = sessionId
       ? await withLock(join(options.sessionsDir, `${validateSessionId(sessionId)}.node.lock`), execute,

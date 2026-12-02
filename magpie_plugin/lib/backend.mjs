@@ -11,7 +11,7 @@ import { resolveNodeExecutable } from '../../core/node-executable.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
   buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
-  getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
+  resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
   isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
@@ -179,13 +179,29 @@ function cachedProbe(path, url, config) {
   return entry?.url === url && entry.id === gatewayIdentity(config, url).id ? entry.result : undefined;
 }
 
-export function readRoutingSummary({ configPath } = {}) {
+function pagePolicy(raw, conversationId, scope) {
+  const host = scope === 'global' ? null : conversationId;
+  const config = resolveEffectiveConfig(raw, host);
+  const profiles = Object.entries(raw?.profiles || {})
+    .filter(([, profile]) => typeof profile?.label === 'string')
+    .map(([id, { label }]) => ({ id, label }));
+  return { config, fields: { scope: host ? 'conversation' : 'global', scope_meta: config.scope_meta,
+    can_scope_conversation: Boolean(conversationId), profiles, effective_policy: policySnapshot(config) } };
+}
+
+function savedScopes(data) {
+  return Object.fromEntries(['profiles', 'conversation_bindings'].filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]]));
+}
+
+export function readRoutingSummary({ configPath, conversationId, scope } = {}) {
   const { path, config, url } = gateway(configPath);
-  const profile = getWorkSplit(config);
+  const policy = pagePolicy(config, conversationId, scope);
+  const profile = getWorkSplit(policy.config);
   const result = cachedProbe(path, url, config);
   return {
     ui: { language: getUiLanguage(config) },
-    routing: { profile, label: WORKLOAD.profiles[profile].label },
+    ...policy.fields,
+    routing: { profile, label: WORKLOAD.profiles[profile].label, concurrency: getConcurrency(policy.config) },
     magpie: { reachable: result?.reachable ?? null, url, error: result?.error || '' },
   };
 }
@@ -233,9 +249,10 @@ export async function readPageMagpieStatus(options = {}) {
   return { ...magpie, ui: { language: getUiLanguage(config) }, overview: overviewGatewayFields(magpie, config) };
 }
 
-export function readRatio({ range = '24h', configPath, sessionsDir, magpieConfigDir, env } = {}) {
+export async function readRatio({ range = '24h', configPath, sessionsDir, magpieConfigDir, env, conversationId, scope } = {}) {
   const { path, config } = gateway(configPath);
-  return resolveBudgetAsync(getWorkSplit(config), {
+  const policy = pagePolicy(config, conversationId, scope);
+  const ratio = await resolveBudgetAsync(getWorkSplit(policy.config), {
     range, configPath: path, sessionsDir, magpieConfigDir,
     env: {
       GEMPT_AGY_BRAIN_DIR: env?.GEMPT_AGY_BRAIN_DIR ?? process.env.GEMPT_AGY_BRAIN_DIR,
@@ -244,6 +261,7 @@ export function readRatio({ range = '24h', configPath, sessionsDir, magpieConfig
       MAGPIE_CONFIG_DIR: env?.MAGPIE_CONFIG_DIR ?? process.env.MAGPIE_CONFIG_DIR,
     },
   });
+  return { ...policy.fields, ...ratio, settings_scope: policy.fields.scope };
 }
 
 export function readRunState({ appServer, sessionsDir, activeRuns } = {}) {
@@ -278,12 +296,13 @@ export function readOverview(options = {}) {
   return readState({ ...options, overview: true });
 }
 
-export async function readState({ configPath, sessionsDir, magpieConfigDir, antigravityPluginDir, agyBinDir, execEnabled, mcpToolsEnabled, appServer, ratioRange = '24h', probeTimeoutMs = 2000, overview = false, env = process.env } = {}) {
+export async function readState({ configPath, conversationId, scope, sessionsDir, magpieConfigDir, antigravityPluginDir, agyBinDir, execEnabled, mcpToolsEnabled, appServer, ratioRange = '24h', probeTimeoutMs = 2000, overview = false, env = process.env } = {}) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
   const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
-  const rawCfg = readJsonSafe(resolvedConfigPath);
-  const configured = hasRuntimeConfig(rawCfg);
+  const raw = readJsonSafe(resolvedConfigPath);
+  const configured = hasRuntimeConfig(raw);
+  const { config: rawCfg, fields } = pagePolicy(raw, conversationId, scope);
 
   const policy = rawCfg?.routing_policy || {};
   const defaultTier = normalizeDefaultTier(policy.default_tier) || 'sonnet';
@@ -304,7 +323,7 @@ export async function readState({ configPath, sessionsDir, magpieConfigDir, anti
   const tiersObj = rawCfg?.tiers || {};
   const tiers = TIER_ORDER.map((id) => buildTierView(
     id,
-    configured ? tiersObj[id] : undefined,
+    tiersObj[id],
     defaultTier,
     !configured && recommended?.tiers?.[id] ? recommended.tiers[id] : DEFAULT_TIERS[id],
   ));
@@ -335,7 +354,7 @@ export async function readState({ configPath, sessionsDir, magpieConfigDir, anti
   const { recentSessions, recentRuns, activityTotals, activeRuns } = snapshot;
   const workSplit = getWorkSplit(rawCfg);
   const tokenRatio = overview ? null : await readRatio({
-    range: ratioRange,
+    range: ratioRange, conversationId, scope,
     configPath: resolvedConfigPath,
     sessionsDir: resolvedSessionsDir,
     magpieConfigDir: resolvedMagpieDir,
@@ -343,6 +362,7 @@ export async function readState({ configPath, sessionsDir, magpieConfigDir, anti
 
   return {
     ...readRunState({ appServer, activeRuns }),
+    ...fields,
     features: { ...FEATURES },
     configured,
     config_path: resolvedConfigPath,
@@ -444,6 +464,7 @@ export async function initSubscriptionConfig({ configPath, probeTimeoutMs = 2000
     : [];
 
   const next = {
+    ...savedScopes(existing),
     version: 1,
     magpie: {
       base_url: baseUrl,
@@ -516,11 +537,15 @@ export function setFailoverMode(mode, options) {
   return updateSettings({ failover_mode: mode }, options);
 }
 
-export async function updateSettings(settings, { configPath, probeTimeoutMs = 2000, candidate, probe } = {}) {
+export async function updateSettings(settings, { configPath, scope, conversationId, probeTimeoutMs = 2000, candidate, probe } = {}) {
+  if (scope != null && !['global', 'conversation'].includes(scope)) return { ok: false, status: 400, error: 'Invalid settings scope.' };
+  const scoped = scope === 'conversation' || (!scope && Boolean(conversationId));
+  const policySections = ['routing_policy', 'execution', 'tiers'];
   const advancedEdits = Object.fromEntries(['magpie', 'routing_policy', 'utility', 'codex', 'execution', 'limits', 'ui'].map((section) =>
     [section, (loaded, value) => editAdvancedSettings(loaded, section, value, defaultGatewayFromEnv())]));
   const edits = {
     ...advancedEdits,
+    ...(scoped ? Object.fromEntries(policySections.map(section => [section, (loaded, value) => editPolicySection(loaded, section, value)])) : {}),
     default_cli: (loaded, value) => {
       const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
       if (!CLI_CHOICES.includes(normalized)) {
@@ -544,6 +569,12 @@ export async function updateSettings(settings, { configPath, probeTimeoutMs = 20
       }
       return editPairing(loaded, value.family, value.model);
     },
+    default_tier: (loaded, value) => {
+      const tier = normalizeDefaultTier(value);
+      if (!tier) return { ok: false, status: 400, error: 'Invalid default tier.' };
+      return { next: { ...loaded.data, routing_policy: { ...loaded.data.routing_policy, default_tier: tier } },
+        response: { ok: true, status: 200, default_tier: tier, config_path: loaded.path } };
+    },
     work_split: editWorkSplit,
     concurrency: editConcurrency,
   };
@@ -553,6 +584,9 @@ export async function updateSettings(settings, { configPath, probeTimeoutMs = 20
       keys.some((key) => !Object.hasOwn(edits, key) && key !== 'failover_mode' && !effortKeys.includes(key)) ||
       (keys.includes('tier') && !keys.includes('tier_effort') && !keys.includes('auto_effort'))) {
     return { ok: false, status: 400, error: 'Invalid settings.' };
+  }
+  if (scoped && (!conversationId || keys.some(key => !['default_tier', 'work_split', 'concurrency', 'pairing', 'default_cli', ...effortKeys, ...policySections].includes(key)))) {
+    return { ok: false, status: 400, error: 'This setting requires global scope.' };
   }
   const create = keys.every((key) => key === 'pairing' || Object.hasOwn(advancedEdits, key));
   const hasMode = keys.includes('failover_mode');
@@ -605,6 +639,9 @@ export async function updateSettings(settings, { configPath, probeTimeoutMs = 20
     if (candidate) return { ok: true, config: draft.data };
     return { next: draft.data, response: hasMode || hasEffort || keys.includes('default_sandbox') ? response : undefined };
   };
+
+  if (scoped) return withConfigTransaction(configPath, ({ data, path }) =>
+    editConversationPolicy(data, conversationId, effective => plan({ data: effective, path })), { create: true });
 
   for (;;) {
     const result = candidate ? plan({ data: candidate, path: resolveConfigPath(configPath) })
@@ -771,7 +808,7 @@ export function resetSettings(body, { configPath } = {}) {
   if (!defaults) return { ok: false, status: 500, error: 'GemPT default config is unavailable.' };
   const keepGateway = body.keep_gateway ?? true;
   return withConfigTransaction(configPath, ({ data, path }) => ({
-    next: { ...defaults, ...(keepGateway ? { magpie: { ...defaults.magpie, base_url: defaultGatewayFromEnv(), ...data.magpie } } : {}) },
+    next: { ...defaults, ...savedScopes(data), ...(keepGateway ? { magpie: { ...defaults.magpie, base_url: defaultGatewayFromEnv(), ...data.magpie } } : {}) },
     response: { ok: true, status: 200, config_path: path, keep_gateway: keepGateway },
   }), { create: true });
 }

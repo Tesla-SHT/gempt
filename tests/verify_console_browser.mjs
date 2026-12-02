@@ -410,6 +410,76 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     assert.equal(JSON.parse(readFileSync(configPath)).codex.timeout_sec_customized, true);
   }
 
+  if (process.argv.includes('--scope-profiles')) {
+    const change = (id, value) => evaluate(`const field = $(${JSON.stringify(id)});
+      if (field.disabled) throw new Error('Disabled: ' + field.id);
+      field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('change', { bubbles: true }));`);
+    const state = () => JSON.parse(readFileSync(configPath));
+    const ui = query => until(() => evaluate('return ' + query), query);
+    const setTier = async tier => {
+      await ui("!$('default-tier').disabled");
+      await change('default-tier', tier);
+      await ui("$('default-tier').value === " + JSON.stringify(tier) + " && !$('default-tier').disabled");
+    };
+    // Delay an already-buffered response even if the caller aborts its request.
+    await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+      const realFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const response = await realFetch(input, init);
+        if (!window.delayGlobal || !init?.body?.includes('./api/overview?scope=global')) return response;
+        window.delayGlobal = false;
+        const buffered = new Response(await response.text(), {status: response.status, headers: response.headers});
+        await new Promise(resolve => { window.releaseGlobal = resolve; });
+        return buffered;
+      };` });
+    for (const width of [390, 1440]) {
+      await open(url + '/native-host?opaque', width, 900, true);
+      await click('tab-overview');
+      await ui("!$('policy-scope').disabled && $('policy-scope').value === 'conversation'");
+      await setTier('opus');
+      await until(() => state().conversation_bindings?.[host]?.overrides?.routing_policy?.default_tier === 'opus', 'scoped tier');
+      await ui("!$('policy-reset').hidden");
+      await click('profile-save');
+      await fill('profile-name', 'Scoped profile');
+      await click('profile-submit');
+      await ui("!$('profile-apply').disabled && $('profile-editor').hidden");
+      await click('profile-apply');
+      await ui("$('policy-status').textContent === '使用预设' && !$('profile-rename').disabled");
+      const id = state().conversation_bindings[host].profile;
+      await click('profile-rename');
+      await fill('profile-name', 'Scoped profile v2');
+      await click('profile-submit');
+      await ui("$('policy-profile').selectedOptions[0]?.textContent === 'Scoped profile v2' && $('profile-editor').hidden");
+      assert.equal(state().profiles[id].label, 'Scoped profile v2');
+      await evaluate("$('policy-scope').scrollIntoView({block: 'center'});");
+      await shot('scope-profiles-' + width);
+      await evaluate('window.delayGlobal = true;');
+      await change('policy-scope', 'global');
+      await ui("typeof window.releaseGlobal === 'function'");
+      await change('policy-scope', 'conversation');
+      await ui("!$('profile-apply').disabled && $('default-tier').value === 'opus'");
+      await evaluate("window.releaseGlobal();");
+      await sleep(100);
+      assert.equal(await evaluate("return $('default-tier').value + '/' + $('policy-scope').value;"), 'opus/conversation');
+      await change('policy-scope', 'global');
+      await ui("!$('default-tier').disabled && $('default-tier').value === 'sonnet' && $('policy-status').hidden");
+      await change('policy-scope', 'conversation');
+      await ui("!$('profile-delete').disabled && $('default-tier').value === 'opus'");
+      await setTier('fable');
+      await ui("$('policy-status').textContent === '已自定义覆盖'");
+      await click('profile-delete');
+      await click('profile-submit');
+      await ui("$('policy-profile').disabled && $('profile-editor').hidden");
+      assert.equal(state().profiles[id], undefined);
+      await click('policy-reset');
+      await ui("$('policy-reset').hidden && $('policy-status').textContent === '跟随全局' && $('default-tier').value === 'sonnet'");
+      assert.equal(state().conversation_bindings[host], undefined);
+    }
+    assert.deepEqual(errors, []);
+    console.log('Chrome OK · profile lifecycle, out-of-order scope changes, 390px and 1440px');
+    return;
+  }
+
   if (process.argv.includes('--routing-settings')) {
     const pairing = 'document.querySelector(\'[name="pair-hydrogen"]\')';
     const ready = () => evaluate("return !$('view-console').hidden && !$('default-tier').disabled;");
@@ -453,9 +523,9 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     assert.equal(await evaluate("return $('settings-read-only').hidden;"), true);
     let sidecarWriteStart = sidecarRequests.length;
     await change("$('default-tier')", 'sonnet');
-    await until(() => policy().default_tier === 'sonnet', 'opaque sidebar tier saved');
+    await until(() => JSON.parse(readFileSync(configPath)).conversation_bindings?.[host]?.overrides?.routing_policy?.default_tier === 'sonnet', 'opaque sidebar tier saved');
     await click('eff-high');
-    await until(() => policy().mcp_effort === 'high', 'opaque sidebar effort saved');
+    await until(() => JSON.parse(readFileSync(configPath)).conversation_bindings?.[host]?.overrides?.routing_policy?.mcp_effort === 'high', 'opaque sidebar effort saved');
     const opaquePosts = sidecarRequests.slice(sidecarWriteStart).filter(({ path, status }) => path.startsWith('/api?') && status === 200);
     assert.ok(opaquePosts.length >= 2);
     for (const { browserHeaders, upstreamHost } of opaquePosts) {
@@ -474,7 +544,7 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     await until(ready, 'proxied sidebar routing controls');
     sidecarWriteStart = sidecarRequests.length;
     await change("$('default-tier')", 'opus');
-    await until(() => policy().default_tier === 'opus', 'sidebar tier saved through a gateway that preserves Origin');
+    await until(() => JSON.parse(readFileSync(configPath)).conversation_bindings?.[host]?.overrides?.routing_policy?.default_tier === undefined, 'sidebar inherits the global tier through a gateway that preserves Origin');
     const bridged = sidecarRequests.slice(sidecarWriteStart).find(({ path, status }) => path === '/api' && status === 200);
     assert.equal(bridged.authenticated, true);
     assert.equal(bridged.upstreamOrigin, url);

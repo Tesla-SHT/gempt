@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { isValidSessionId, resolvePath, withinPath } from './state.mjs';
 import { removeBranchWorkspace, removeShareWorktree } from './worktrees.mjs';
 import { detectAvailableRunners, nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
@@ -7,7 +7,7 @@ import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig } from './config.mjs';
+import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
@@ -36,7 +36,7 @@ function resolveEngineContext(args = {}, options = {}) {
   const hostCtx = readHostContext(configPath, cwd);
   const hostConversationId = (typeof args.host_conversation_id === 'string' && args.host_conversation_id.trim())
     || hostCtx.conversation_id || null;
-  const geminiFamily = args.gemini_family || hostCtx.gemini_family || undefined;
+  const geminiFamily = args.gemini_family || (hostConversationId === hostCtx.conversation_id ? hostCtx.gemini_family : undefined);
   return {
     env,
     configPath,
@@ -515,6 +515,14 @@ export async function handleSwarmAction(args = {}, options = {}) {
   const ctx = resolveEngineContext(args, options);
   const swarmId = await resolveActionSwarmId(args.swarm_id, ctx, options.actor);
 
+  const persisted = args.swarm_id && await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
+  const policyHost = persisted?.swarm?.host_conversation_id || args.host_conversation_id?.trim() || null;
+  if (persisted?.swarm?.host_conversation_id) ctx.hostConversationId = policyHost;
+  const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), policyHost);
+  if (options.enforceWorkSplit) {
+    const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args);
+    if (!gate.allowed) throw new Error(gate.reason);
+  }
   const actor = options.actor || args.actor || 'coordinator';
   const storage = { sessionsDir: ctx.sessionsDir, workerTurn: options.workerTurn, ...(actor === 'coordinator' ? { cwd: ctx.cwd, hostConversationId: ctx.hostConversationId } : {}) };
   let parent;
@@ -525,7 +533,6 @@ export async function handleSwarmAction(args = {}, options = {}) {
     if (parent.role === 'narrator' && !['status', 'models'].includes(action)) throw new Error('Narrator is read-only.');
   }
   if (action === 'models') {
-    const cfg = readJsonSafe(ctx.configPath) || {};
     const detected = detectAvailableRunners(cfg, ctx.env);
     const tiers = TIER_ORDER.map((id) => buildTierView(id, cfg.tiers?.[id], cfg.routing_policy?.default_tier || 'sonnet'));
     const models = new Map();
@@ -626,7 +633,6 @@ export async function handleSwarmAction(args = {}, options = {}) {
       throw new Error(`workspace='${workspace}' is not allowed with read-only access ('inspect'); use workspace='inherit'.`);
     }
     const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
-    const cfg = readJsonSafe(ctx.configPath) || {};
     const policy = getConcurrencyPolicy(cfg);
     const defaultCli = getExecutionConfig(cfg).default_cli;
     const cli = String(args.cli || forkWorker?.cli || parent?.cli || defaultCli || 'auto').trim().toLowerCase() || 'auto';
@@ -681,9 +687,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
       forkContext = [source?.brief || source?.task_summary, !memory.length && lastReply, ...memory.map((m) => `#${m.seq} ${m.text}`),
         `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
     }
-    const conversation = typeof ctx.hostConversationId === 'string'
-      && ctx.hostConversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
-    const bypass = conversation && readJsonSafe(join(dirname(ctx.configPath), 'hook-state', `${conversation}.json`))?.parallel_bypass;
+    const bypass = policyHost && readJsonSafe(hookStatePath(ctx.configPath, policyHost))?.parallel_bypass;
     const parallelOverride = bypass?.active === true && typeof bypass.at === 'number' && Date.now() / 1000 - bypass.at <= 900;
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
     const briefs = await addWorkerBriefs(swarmId, specs.map((spec, index) => ({
@@ -733,6 +737,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
           swarm_agent: spec.name,
           expected_report: `Post your final result via board_post mentioning @${owner} with [done] prefix, listing changed files and verification results.`,
         }, {
+          policyConversationId: policyHost,
           swarmFork: args.fork ? { source: forkSource, parentRunId: forkWorker?.run_id, parentWorker: args.fork,
             prompt: buildWorkerInstructions({ ...instructions, nativeParent: args.fork }) } : undefined,
           configPath: ctx.configPath,

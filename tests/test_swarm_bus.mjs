@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DEFAULT_CONCURRENCY, editConcurrency, getConcurrency, getConcurrencyPolicy, setConcurrency, setEffortSettings } from '../core/config.mjs';
+import { hookStatePath, DEFAULT_CONCURRENCY, editConcurrency, getConcurrency, getConcurrencyPolicy, setConcurrency, setEffortSettings } from '../core/config.mjs';
 import { resolvePath } from '../core/state.mjs';
 import { openDatabase } from '../core/sqlite.mjs';
 import {
@@ -252,12 +252,12 @@ test('parallel bypass applies to the host conversation until inactive or expired
   const conversation = { host_conversation_id: 'workspace/host:turns' };
   const stateDir = join(dir, 'hook-state');
   mkdirSync(stateDir);
-  const file = join(stateDir, 'workspace_host_turns.json');
+  const file = hookStatePath(join(dir, 'config.json'), conversation.host_conversation_id);
   const setBypass = (active, at = Date.now() / 1000) =>
     writeFileSync(file, JSON.stringify({ parallel_bypass: { active, at } }));
 
   setBypass(true);
-  await assert.rejects(add('other-conversation', { host_conversation_id: 'other-host', n: 2 }), /0 active, 2 requested, max 1/);
+  await assert.rejects(add('other-conversation', { swarm_id: 'other-swarm', host_conversation_id: 'other-host', n: 2 }), /0 active, 2 requested, max 1/);
   assert.equal((await add('worker', { ...conversation, n: 2 })).workers.length, 2);
   assert.equal((await add('helper', conversation, 'worker-1')).workers[0].added_by, 'worker-1');
   await assert.rejects(add('grandchild', conversation, 'helper'), /Helper depth limit \(1\) exceeded/);

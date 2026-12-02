@@ -22,7 +22,7 @@ import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
 import { TOOLS, outputTokensSchema, timeoutSchema } from '../../core/tool-schemas.mjs';
-import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getMcpEffort, getPairing, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
+import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getMcpEffort, getPairing, withDispatchPolicy, checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
 import { pickDelegatePlan } from '../../core/magpie.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, openSync, readFileSync, readSync, rmSync, statSync, closeSync } from 'node:fs';
@@ -527,7 +527,7 @@ function formatSummaryHeader({ mode, tier, model, effort, sessionId, elapsedSec,
   return `[${parts.join(' | ')}]`;
 }
 
-async function resolveRuntimeConfig({ configPath, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = {}) {
+async function resolveRuntimeConfig({ configPath, hostConversationId, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = {}) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   const rawCfg = readJsonSafe(resolvedConfigPath);
   const baseUrl = String(rawCfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
@@ -543,7 +543,7 @@ async function resolveRuntimeConfig({ configPath, tierForProbe, allowUtilityOnly
       configPath: resolvedConfigPath,
       baseUrl,
       apiKey,
-      cfg: rawCfg,
+      cfg: resolveEffectiveConfig(rawCfg, hostConversationId),
     };
   }
 
@@ -567,7 +567,8 @@ async function resolveRuntimeConfig({ configPath, tierForProbe, allowUtilityOnly
     baseUrl,
     apiKey,
     probe,
-    cfg: {
+    cfg: resolveEffectiveConfig({
+      ...rawCfg,
       version: 1,
       magpie: { base_url: baseUrl },
       codex: { default_sandbox: 'workspace-write', timeout_sec: DEFAULT_EXEC_TIMEOUT_SEC },
@@ -575,7 +576,7 @@ async function resolveRuntimeConfig({ configPath, tierForProbe, allowUtilityOnly
       tiers: synthTiers,
       utility: { ...DEFAULT_UTILITY, model: utilityModel },
       limits: {},
-    },
+    }, hostConversationId),
   };
 }
 
@@ -782,6 +783,7 @@ export function createExecutionTools({
   swarmFork,
   swarmWake,
   hostCwdBound,
+  policyConversationId, dispatchPolicy,
   env = process.env,
   probeTimeoutMs = 2000,
 } = {}) {
@@ -875,6 +877,7 @@ export function createExecutionTools({
       args: {
         type: 'object',
         properties: {
+          host_conversation_id: WORKLOAD.schema.properties.host_conversation_id,
           goal: { type: 'string', description: 'Clear statement of what the collaborator should solve, critique, summarize, or decide.' },
           gemini_family: WORKLOAD.schema.properties.gemini_family,
           tier: { type: 'string', enum: CONSULT_TIERS, description: 'Target tier (chore, sonnet, opus, fable). Omit for the current Gemini pairing or configured default tier.' },
@@ -904,13 +907,16 @@ export function createExecutionTools({
           }
         }
 
+        const policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
         const runtime = await resolveRuntimeConfig({
-          configPath,
+          configPath, hostConversationId: policyHost,
           tierForProbe: args?.tier ?? priorSession?.tier,
           allowUtilityOnly: true,
           probeTimeoutMs,
           env,
         });
+        const gate = checkWorkSplitDispatch(getWorkSplit(runtime.cfg), 'gpt_ask');
+        if (runtime.cfg.scope_meta.sources['routing_policy.work_split'] !== 'global' && !gate.allowed) throw new Error(gate.reason);
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, {
           allowChore: true, probeTimeoutMs,
         });
@@ -1002,7 +1008,7 @@ export function createExecutionTools({
         saveSession(resolvedSessionsDir, {
           ...(priorSession || {}),
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), cwd) : title),
-          host_conversation_id: hostId,
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
           host_cwd_bound: (hostCwdBound || (hostId === priorSession?.host_conversation_id
             && cwd === priorSession?.cwd && priorSession?.host_cwd_bound)) || undefined,
           paired_model: paired,
@@ -1106,24 +1112,12 @@ export function createExecutionTools({
           });
         }
 
-        const runtime = await resolveRuntimeConfig({
-          configPath,
-          tierForProbe: args?.tier,
-          allowUtilityOnly: false,
-          probeTimeoutMs,
-          env,
-        });
-
         if (worktreePath) normalizeWorkspaceCwd(sourceCwd, { configPath, magpieConfigDir: resolvedMagpieDir, env });
         const workdir = normalizeWorkspaceCwd(args?.cwd, {
           configPath,
           magpieConfigDir: resolvedMagpieDir,
           env: worktreePath ? {} : env,
         });
-
-        const hostDefaultSandbox = VALID_SANDBOXES.includes(runtime.cfg?.codex?.default_sandbox)
-          ? runtime.cfg.codex.default_sandbox
-          : 'workspace-write';
 
         let priorSession = null;
         if (args?.session_id) {
@@ -1155,9 +1149,24 @@ export function createExecutionTools({
           if ((!priorSession.cli || priorSession.cli === 'codex') && !nativeSessionId(priorSession)) {
             throw new Error(`Exec session '${args.session_id}' is missing codex_thread_id.`);
           }
-          if (priorSession.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
-            throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
-          }
+        }
+
+        const policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
+        const runtime = await resolveRuntimeConfig({
+          configPath, hostConversationId: policyHost,
+          tierForProbe: args?.tier,
+          allowUtilityOnly: false,
+          probeTimeoutMs,
+          env,
+        });
+
+        runtime.cfg = withDispatchPolicy(runtime.cfg, dispatchPolicy);
+        const hostDefaultSandbox = VALID_SANDBOXES.includes(runtime.cfg?.codex?.default_sandbox)
+          ? runtime.cfg.codex.default_sandbox
+          : 'workspace-write';
+
+        if (priorSession?.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
+          throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
         }
 
         const sandbox = args.access === 'inspect' ? 'read-only' : args.sandbox;
@@ -1204,7 +1213,7 @@ export function createExecutionTools({
           cfg: cfgForDetect,
           env,
         });
-        if (!resolvedRunner.ok && (!requestedCli || requestedCli === 'auto' || requestedCli === 'codex')) {
+        if (!resolvedRunner.ok && ['auto', 'codex'].includes(requestedCli || runtime.cfg.execution?.default_cli || 'auto')) {
           try {
             const appState = readAppServerState(configPath, env);
             if (appState?.status === 'running' && appState?.ws_url) {
@@ -1277,7 +1286,7 @@ export function createExecutionTools({
           ...(resolvedCli === 'codex' ? { codex_dynamic_board_tools:
             canResumeRunner ? priorHasDynamicBoardTools : explicitWorker } : {}),
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
-          host_conversation_id: hostId,
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
           paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: resolved.tier, model: targetModel,
           reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
@@ -1435,7 +1444,7 @@ export function createExecutionTools({
           session_id: sessionId,
           cli: resolvedCli,
           title,
-          host_conversation_id: hostId,
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
           turns: turn,
           timestamp,
           codex_thread_id: res.threadId,

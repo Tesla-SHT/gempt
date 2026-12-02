@@ -117,10 +117,10 @@ function workspaceRun(id, options) {
 export function scopedRunRecords(args, options) {
   const { root, workspaceRoots, conversationId, configPath, sessionsDir } = options;
   const roots = workspaceScope({ root, workspaceRoots });
-  const { routing } = readRoutingSummary({ configPath });
   const context = readHostContext(configPath, root);
   const active = conversationId === undefined ? context.conversation_id || null : conversationId;
   const bound = args.host_conversation_id || active || null;
+  const { routing } = readRoutingSummary({ configPath, conversationId: bound });
   const scope = args.scope ?? 'session';
   const sidecarConversation = scope === 'session' && bound === conversationId ? conversationId : null;
   const inScope = (record) => recordInWorkspace(record, roots) || recordBoundAcrossWorkspaces(record, sidecarConversation);

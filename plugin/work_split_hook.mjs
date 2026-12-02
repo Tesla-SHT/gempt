@@ -7,7 +7,7 @@ const [
   { WORKLOAD },
   { bindToolCwd, readHostContext, updateHostContext },
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
-  { checkWorkSplitDispatch, GEMPT_VERSION, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
+  { checkWorkSplitDispatch, GEMPT_VERSION, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
@@ -194,7 +194,7 @@ function hostSubagentSignal(conversation) {
 }
 
 function stateFilePath(conversation) {
-  return join(dirname(configPath), 'hook-state', `${conversation.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)}.json`);
+  return hookStatePath(configPath, conversation);
 }
 
 async function updateState(conversation, operation) {
@@ -222,9 +222,9 @@ function resetCounts(state, key) {
   state.turn_key = key;
 }
 
-async function healthy(family) {
+async function healthy(family, cfg) {
   const { resolveRunnerId } = await import(`${runtime}core/runners/registry.mjs`);
-  const cfg = readJsonSafe(configPath);
+
   const policy = cfg?.routing_policy;
   const pairing = policy?.pairings?.[family];
   const tier = cfg?.tiers?.[policy?.default_tier || 'sonnet'];
@@ -325,16 +325,17 @@ async function handle(payload) {
   if (hookEventName !== 'PreToolUse' || workspacePaths?.length) {
     await updateHostContext(conversationId, workspacePaths, { geminiFamily: family, configPath });
   }
-  const cfg = readJsonSafe(configPath);
+  const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
   const policy = cfg?.routing_policy;
   const ordinary = getWorkSplit(cfg);
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
-  const configuredConcurrency = policy?.concurrency;
-  const concurrency = typeof configuredConcurrency === 'string'
-    && Object.hasOwn(WORKLOAD.concurrency_profiles ?? concurrencyBanners, configuredConcurrency) ? configuredConcurrency : 'auto';
+  const concurrency = getConcurrency(cfg);
   const concurrencyHint = concurrencyBanners[concurrency] ?? concurrencyBanners.auto;
-  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}` : '';
+  const scoped = Boolean(cfg.scope_meta.profile || cfg.scope_meta.has_overrides);
+  const bindingHint = scoped ? ' Include host_conversation_id=' + JSON.stringify(conversationId)
+    + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
+  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
   let isWorker = workerSignal(payload);
   let existing;
   if (text(conversationId)) {
@@ -414,7 +415,7 @@ async function handle(payload) {
     const target = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath'].map((key) => text(input[key])).find(Boolean) || '';
     const cwd = text(payload.cwd) || text(workspacePaths?.[0]) || (extname(target) ? dirname(target) : target) || '.';
     if (['edit_file', 'write_file'].includes(name)) {
-      if (!sourceWrite(target, input) || !(await healthy(family))) return allow;
+      if (!sourceWrite(target, input) || !(await healthy(family, cfg))) return allow;
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Source edit (${target}) routed to GemPT execution. `
         + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
     }
@@ -446,7 +447,7 @@ async function handle(payload) {
     } else if (targets.length && targets.every((path) => exemptPath(path) || outside(path))) {
       return allow;
     }
-    if (!(await healthy(family))) return allow;
+    if (!(await healthy(family, cfg))) return allow;
     const limit = 0;
     const counter = exploring ? 'explore_count' : 'cmd_count';
     const count = await updateState(conversationId, (state) => {
@@ -464,7 +465,7 @@ async function handle(payload) {
     return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
       + `For repo work, use gpt_swarm or gpt_run (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint} ${hint}` };
   }
-  const routingKey = execEnabled ? `${ordinary}:${concurrency}` : ordinary;
+  const routingKey = (execEnabled ? `${ordinary}:${concurrency}` : ordinary) + (scoped ? ':scoped' : '');
   const rememberRouting = (state) => {
     if (state.routing_key === routingKey) return false;
     state.routing_key = routingKey;
@@ -476,7 +477,7 @@ async function handle(payload) {
     if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
     if (ordinary === 'assist') {
       return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads; gpt_ask only${family ? `, family=${family}` : ''}).\n`
-        + assistBanner)] };
+        + assistBanner + bindingHint)] };
     }
     return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''}).\n`
       + guidance)] };
@@ -508,8 +509,8 @@ async function handle(payload) {
         result.push(step(offBanner));
       } else if (ordinary === 'assist' && !bypass) {
         rememberRouting(state);
-        result.push(step(`[GemPT Assist] ${assistBanner}`));
-      } else if (execEnabled && !bypass && await healthy(family)) {
+        result.push(step(`[GemPT Assist] ${assistBanner}${bindingHint}`));
+      } else if (execEnabled && !bypass && await healthy(family, cfg)) {
         rememberRouting(state);
         result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
       }

@@ -228,7 +228,7 @@ export function mountLive({ transport, sidecar }) {
     $("language-toggle").disabled = true;
     setLanguage(preference);
     try {
-      await transport.saveSettings({ ui: { language: preference } });
+      await transport.saveSettings({ ui: { language: preference }, scope: 'global' });
       toast(tr("语言设置已保存"));
     } catch (error) {
       setLanguage(previous);
@@ -1095,6 +1095,7 @@ export function mountLive({ transport, sidecar }) {
     document.documentElement.dataset.sidecar = "";
     let hasWorkspace = false;
     sidecar.onWorkspaceChange((uris) => {
+      sharedConsole?.refreshConversation();
       const first = !hasWorkspace;
       hasWorkspace = true;
       // The initial request can already be in flight. Apply a late workspace

@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { getExecutionConfig, getMcpEffort } from './config.mjs';
+import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getMcpEffort, hasRuntimeConfig, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
@@ -586,7 +586,7 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
 
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
-  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, swarmFork, swarmWake,
+  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, swarmFork, swarmWake, policyConversationId,
 } = {}) {
   if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
   const workspace = args.workspace || 'inherit';
@@ -606,6 +606,8 @@ export async function dispatchRun(args, {
   const sessionId = args.session_id ? validateSessionId(args.session_id) : `exec-${randomUUID()}`;
   let hostContext;
   let hostId;
+  let policyHost;
+  let dispatchPolicy;
   const deadline = waitSec == null ? Infinity : performance.now() + waitSec * 1000;
   mkdirSync(join(sessions, 'runs'), { recursive: true });
   try {
@@ -647,6 +649,14 @@ export async function dispatchRun(args, {
         }
       }
       const prior = args.session_id && readJsonSafe(join(sessions, `${sessionId}.json`));
+      policyHost = policyConversationId === undefined ? sessionPolicyHost(args, prior) : policyConversationId;
+      const raw = readJsonSafe(config);
+      const cfg = resolveEffectiveConfig(raw, policyHost);
+      if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
+      if (legacyNative && cfg.scope_meta.sources['routing_policy.work_split'] !== 'global') {
+        const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_run');
+        if (!gate.allowed) throw new Error(gate.reason);
+      }
       if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
         sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
         cwd = resolvePath(prior.cwd || prior.worktree_path);
@@ -665,13 +675,12 @@ export async function dispatchRun(args, {
         if (requestedContext.recorded_at_ms || !hostContext.conversation_id) hostContext = requestedContext;
       }
       hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || hostContext.conversation_id || null;
-      const cfg = readJsonSafe(config);
       const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
       record = {
         source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
         worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
         title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
-        host_conversation_id: hostId, session_id: sessionId, config_path: config, progress: null,
+        host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
         ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
         verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
         ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
@@ -713,12 +722,12 @@ export async function dispatchRun(args, {
     throw error;
   }
   const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true },
-    probeTimeoutMs, swarmFork, swarmWake, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd,
+    probeTimeoutMs, swarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd,
     ...(args.swarm_id ? { swarmId: String(args.swarm_id) } : {}),
     ...(args.swarm_agent ? { swarmAgent: String(args.swarm_agent) } : {}) };
   const request = { ...args, cwd, session_id: args.session_id ? sessionId : undefined,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
-    host_conversation_id: hostId, gemini_family: args.gemini_family || hostContext.gemini_family };
+    host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
   const launchEnv = { ...env };
   if (args.swarm_id) {
     launchEnv.GEMPT_SWARM_ID = String(args.swarm_id);

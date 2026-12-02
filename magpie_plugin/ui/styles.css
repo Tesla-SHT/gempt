@@ -803,6 +803,10 @@ button.status-chip:focus-visible {
 }
 
 
+.policy-bar { display: grid; gap: 8px; padding: 12px 0; min-width: 0; }
+.policy-bar [hidden] { display: none; }
+.policy-bar input, #policy-profile { min-width: 0; max-width: min(100%, 20em); }
+.policy-bar .execution-choice { row-gap: 6px; }
 .work-controls { display: grid; gap: 15px; border-top: 1px solid var(--gp-border); padding: 14px 0; min-width: 0; }
 .work-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .work-option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 2px 6px; border: 1px solid var(--gp-border); border-radius: 7px; padding: 7px; cursor: pointer; }
