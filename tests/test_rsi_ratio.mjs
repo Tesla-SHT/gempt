@@ -89,6 +89,44 @@ test('balanced reads and commands follow exact thresholds, with warmup and bypas
   }
 });
 
+test('under-target balanced reads can retry a byte denial with a targeted range', async t => {
+  const fix = await fixture(t, 'balanced');
+  fix.tokens(8000, 12000);
+  const path = 'source.js';
+  writeFileSync(join(fix.cwd, path), Buffer.alloc(26000));
+  const result = await fix.event(1, { toolCall: { name: 'read_file', args: { path } } });
+  assert.equal(result.decision, 'deny');
+  assert.match(result.reason, /12288.*gpt_ask\(file_paths\).*gpt_run/);
+  assert.equal(await fix.tool(1, 'read_file', { path, offset: 0, limit: 15 }), 'allow');
+  assert.equal(await fix.tool(1, 'read_file', { path, offset: 15, limit: 1 }), 'deny');
+  assert.equal(await fix.tool(1, 'gpt_ask', { file_paths: [path] }), 'allow');
+  assert.equal(await fix.tool(1, 'gpt_run', { access: 'inspect' }), 'allow');
+});
+
+test('balanced byte budget resets each turn and preserves reads strictly below 4 KiB', async t => {
+  const fix = await fixture(t, 'balanced');
+  fix.tokens(10000, 10000);
+  const path = 'source.js';
+  writeFileSync(join(fix.cwd, path), Buffer.alloc(32 * 1024));
+  for (const turn of [1, 2]) {
+    assert.equal(await fix.tool(turn, 'view_file', { AbsolutePath: path }), 'allow');
+    assert.equal(await fix.tool(turn, 'read_file', { path, start_byte: 0, end_byte: 4095 }), 'deny');
+    assert.equal(await fix.tool(turn, 'read_file', { path, byte_offset: 0, byte_limit: 4095 }), 'allow');
+    assert.equal(await fix.tool(turn, 'read_file', { path, StartLine: 1, EndLine: 1 }), 'deny');
+  }
+});
+
+test('over-target balanced reads reserve the relaxed byte budget atomically', async t => {
+  const fix = await fixture(t, 'balanced');
+  const path = 'source.js';
+  writeFileSync(join(fix.cwd, path), Buffer.alloc(25 * 1024));
+  fix.tokens(12000, 8000);
+  const results = await Promise.all([fix.tool(1, 'Read', { file_path: path }), fix.tool(1, 'Read', { file_path: path })]);
+  assert.deepEqual(results.sort(), ['allow', 'deny']);
+  assert.equal(await fix.tool(1, 'read_file', { path, byte_offset: 2048, byte_limit: 25 * 1024 }), 'allow');
+  assert.equal(await fix.tool(1, 'read_file', { path, offset: 0, limit: 64 }), 'deny');
+});
+
 test('assist preserves first and chore consults while throttling repeated non-chore calls', async t => {
   const fix = await fixture(t, 'assist');
   const inspect = { access: 'inspect', workspace: 'inherit' };

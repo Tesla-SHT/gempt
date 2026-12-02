@@ -22,6 +22,9 @@ const [
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
 const readTools = new Set('read_file view_file view_file_outline view_code_item grep_search list_dir find_by_name'.split(' '));
+const directReadLimit = 32 * 1024;
+const balancedReadBudgets = { under_target: 12 * 1024, over_target: 48 * 1024 };
+const estimatedBytesPerLine = 64;
 const assetExts = new Set('png jpg jpeg webp gif bmp ico svg avif heic tif tiff mp4 mov webm mkv avi wav mp3 ogg flac m4a pdf'.split(' '));
 const docExts = new Set('md mdx txt rst adoc'.split(' '));
 const configExts = new Set('json toml yaml yml ini cfg conf env'.split(' '));
@@ -130,21 +133,28 @@ function delegateSegments(command) {
   return [...segments, segment.trim()];
 }
 
-function narrowRead(input) {
-  const ranges = [['StartLine', 'EndLine'], ['start_line', 'end_line'], ['offset', 'limit']]
+function readRange(input) {
+  const ranges = [['StartLine', 'EndLine'], ['start_line', 'end_line'], ['offset', 'limit'],
+    ['StartByte', 'EndByte'], ['start_byte', 'end_byte'], ['byte_offset', 'byte_limit']]
     .filter(([start, end]) => start in input || end in input);
-  return ranges.length === 1 && ranges.every(([start, end]) => {
-    const first = input[start], last = input[end];
-    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return false;
-    return start === 'offset' ? first >= 0 && last > 0 && last <= 200 : first >= 1 && last >= first && last - first < 200;
-  });
+  if (ranges.length !== 1) return null;
+  const [[start, end]] = ranges;
+  const first = input[start], last = input[end];
+  const bytes = /byte/i.test(start);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 0) return null;
+  const count = end.endsWith('limit') ? last : last - first + 1;
+  if (count <= 0 || (!bytes && start !== 'offset' && first === 0)) return null;
+  return bytes ? { offset: first, bytes: count, narrow: count <= directReadLimit }
+    : { offset: 0, bytes: count * estimatedBytesPerLine, narrow: count <= 200 };
 }
 
-function largeRead(path, cwd) {
+function estimateReadBytes(path, cwd, range) {
   try {
     const stat = statSync(resolve(cwd, path));
-    return stat.isFile() && stat.size > 32768;
-  } catch { return false; }
+    if (!stat.isFile()) return 0;
+    if (stat.size > directReadLimit && !range?.narrow) return Infinity;
+    return range ? Math.min(range.bytes, Math.max(0, stat.size - range.offset)) : stat.size;
+  } catch { return 0; }
 }
 
 function exemptWorkspacePath(target, roots, cwd) {
@@ -298,6 +308,7 @@ function updateTurn(state, payload, event, promptHash) {
     state.turn_steps = steps ?? null;
     state.prompt_hash = promptHash;
     state.explore_count = 0;
+    state.read_bytes = 0;
     state.cmd_count = 0;
     state.inspect_run_count = 0;
     state.non_chore_ask_count = 0;
@@ -446,6 +457,7 @@ export async function handle(payload) {
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
   const ordinary = getWorkSplit(cfg);
   let quotas = WORKLOAD.profiles[ordinary].quotas;
+  let readBudget = directReadLimit;
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
   const concurrency = getConcurrency(cfg);
@@ -471,6 +483,7 @@ export async function handle(payload) {
       const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
       if (bypass) state.fresh_bypass_turn = key;
       quotas = turnQuotas(control, state.fresh_bypass_turn === key);
+      if (state.fresh_bypass_turn !== key) readBudget = balancedReadBudgets[control.status] ?? directReadLimit;
     }
     if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
       state.parallel_bypass = { active, turn_key: promptHash, at: now() };
@@ -556,11 +569,6 @@ export async function handle(payload) {
       .map((key) => text(input[key])).filter(Boolean);
     if (name !== 'run_command' && targets.length && targets.every(exempt)) return allow;
     const cwd = readCwd || (targets[0] && dirname(targets[0])) || '.';
-    if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name) && !narrowRead(input)
-        && targets.some(path => !exempt(path) && largeRead(path, readCwd || '.'))) {
-      if (!await healthy(family, cfg)) return unhealthy;
-      return { decision: 'deny', reason: 'File exceeds the 32 KiB balanced direct-read limit. Request a narrow line range (<=200 lines) or use gpt_ask(file_paths) / gpt_run.' };
-    }
     const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);
     const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
@@ -577,6 +585,14 @@ export async function handle(payload) {
     }
     if (!charges.explore_count && !charges.cmd_count) return allow;
     if (!await healthy(family, cfg)) return unhealthy;
+    let readBytes = 0;
+    if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name)) {
+      const range = readRange(input);
+      for (const path of new Set(targets)) {
+        if (!exempt(path)) readBytes += estimateReadBytes(path, readCwd || '.', range);
+      }
+      if (readBytes === Infinity) return { decision: 'deny', reason: 'File exceeds the 32 KiB balanced direct-read limit. Request a narrow line range (<=200 lines) or use gpt_ask(file_paths) / gpt_run.' };
+    }
     const exceeded = await updateState(conversationId, (state) => {
       const limits = { explore_count: quotas.workspace_reads, cmd_count: quotas.non_metadata_commands };
       for (const [counter, charge] of Object.entries(charges)) {
@@ -587,12 +603,18 @@ export async function handle(payload) {
           return { counter, count, limit };
         }
       }
+      const totalReadBytes = (state.read_bytes || 0) + readBytes;
+      if (readBytes >= 4 * 1024 && totalReadBytes > readBudget) {
+        return { counter: 'read_bytes', count: totalReadBytes, limit: readBudget };
+      }
+      if (readBytes) state.read_bytes = totalReadBytes;
       for (const [counter, charge] of Object.entries(charges)) state[counter] = (state[counter] || 0) + charge;
       state.updated_at = now();
       return null;
     });
     if (!exceeded) return allow;
     const { counter, count, limit } = exceeded;
+    if (counter === 'read_bytes') return { decision: 'deny', reason: `[GemPT Balanced] This read would use ${count} bytes this turn (budget ${limit}). Request a smaller range or use gpt_ask(file_paths) / gpt_run.` };
     const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
