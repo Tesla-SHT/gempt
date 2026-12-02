@@ -41,6 +41,7 @@ import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/
 import { runAppServer } from '../magpie_plugin/lib/app-server-run.mjs';
 import { createRunJournal } from '../core/runners/journal.mjs';
 import { turnEvidence } from '../core/run-journal.mjs';
+import { readWarmContext, saveWarmContext } from '../core/warm-context.mjs';
 
 const execFileAsync = promisify(execFile);
 const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
@@ -1706,6 +1707,86 @@ test('external linked worktree runs retain workspace visibility while file links
   }
 });
 
+test('warm context persists repo-relative evidence and scopes it by host, cwd, HEAD and unchanged files', (t) => {
+  const fixtureData = fixture(t);
+  const cwd = initRepo(fixtureData.cwd);
+  const { sessionsDir } = fixtureData;
+  mkdirSync(sessionsDir);
+  const scope = { hostId: 'host-a', cwd, sessionsDir };
+  const file = join(cwd, 'readme.txt');
+  const fixedTime = 1700000000;
+  utimesSync(file, fixedTime, fixedTime);
+  const evidence = { text: 'The tracked value is incorrect.', commands: [
+    { command: "/bin/bash -lc 'nl -ba readme.txt'", exit_code: 0 },
+    { command: 'node --test', exit_code: 1 }, { command: 'npm test', exit_code: null },
+  ] };
+  saveWarmContext(scope, evidence);
+  const card = readWarmContext(scope);
+  assert.match(card, /project\/readme\.txt/);
+  assert.match(card, /Test \(exit 1\): node --test/);
+  assert.match(card, /The tracked value is incorrect/);
+  assert.doesNotMatch(card, /npm test/);
+  assert.equal(readWarmContext({ ...scope, hostId: 'host-b' }), '');
+  assert.equal(readWarmContext({ ...scope, cwd: fixtureData.cwd }), '');
+  const inside = join(fixtureData.cwd, 'sessions');
+  mkdirSync(inside);
+  saveWarmContext({ ...scope, sessionsDir: inside }, evidence);
+  assert.deepEqual(readdirSync(inside), []);
+  utimesSync(file, fixedTime + 1, fixedTime + 1);
+  assert.equal(readWarmContext(scope), '');
+  utimesSync(file, fixedTime, fixedTime);
+  assert.equal(readWarmContext(scope), card);
+  writeFileSync(file, 'changed\n');
+  utimesSync(file, fixedTime, fixedTime);
+  assert.equal(readWarmContext(scope), '');
+  saveWarmContext(scope, evidence);
+  assert.ok(readWarmContext(scope));
+  git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'advance HEAD');
+  assert.equal(readWarmContext(scope), '');
+});
+
+test('warm context captures structured reads from the completed turn and edits through script file APIs', (t) => {
+  const { cwd, sessionsDir, root } = fixture(t);
+  const subdir = initRepo(cwd);
+  writeFileSync(join(cwd, 'edited.txt'), 'updated');
+  writeFileSync(join(cwd, 'unrelated.txt'), 'unrelated');
+  const scope = { hostId: 'host-c', cwd, sessionsDir };
+  const journalFile = join(root, 'events.jsonl');
+  const event = (threadId, workingDir, path) => JSON.stringify({ method: 'item/completed', params: { threadId, turnId: 'turn-1',
+    item: { type: 'commandExecution', exitCode: 0, cwd: workingDir, commandActions: [{ type: 'read', path }] } } });
+  writeFileSync(journalFile, `${event('other-thread', cwd, 'unrelated.txt')}\n${event('thread-1', subdir, 'readme.txt')}\n`);
+  saveWarmContext(scope, { journalFile, threadId: 'thread-1', turnId: 'turn-1',
+    commands: [{ command: `python3 -c "from pathlib import Path; Path('edited.txt').write_text('updated')"`, exit_code: 0 }] });
+  const card = readWarmContext(scope);
+  assert.match(card, /project\/readme\.txt/);
+  assert.match(card, /edited\.txt/);
+  assert.doesNotMatch(card, /unrelated\.txt/);
+  rmSync(join(cwd, 'edited.txt'));
+  assert.equal(readWarmContext(scope), '');
+});
+
+test('warm context bounds serialized UTF-8 bytes and tolerates a damaged checkpoint', (t) => {
+  const { cwd, sessionsDir } = fixture(t);
+  initRepo(cwd);
+  mkdirSync(sessionsDir);
+  const paths = Array.from({ length: 45 }, (_, index) => `file-${index}-é.txt`);
+  for (const name of paths) writeFileSync(join(cwd, name), 'test');
+  const scope = { hostId: 'host-b', cwd, sessionsDir };
+  saveWarmContext(scope, { text: '📌\u0001'.repeat(5000), paths,
+    commands: Array.from({ length: 30 }, (_, index) => ({ command: `node --test test-${index}.js`, exit_code: 0 })) });
+  const directory = join(sessionsDir, 'warm-context');
+  const files = readdirSync(directory);
+  assert.equal(files.length, 1);
+  const checkpoint = join(directory, files[0]);
+  assert.ok(statSync(checkpoint).size <= 1500);
+  const card = readWarmContext(scope);
+  assert.match(card, /📌/);
+  assert.match(card, /file-0-é\.txt/);
+  assert.match(card, /Test \(exit 0\): node --test test-29\.js/);
+  writeFileSync(checkpoint, '{');
+  assert.equal(readWarmContext(scope), '');
+});
+
 test('background dispatch reuses a shared worktree and resumes the inspection thread with writable access', async (t) => {
   const f = fixture(t);
   const subdir = initRepo(f.cwd);
@@ -1736,7 +1817,18 @@ test('background dispatch reuses a shared worktree and resumes the inspection th
     [method, params.sandbox]), [['thread/start', 'read-only'], ['thread/resume', 'workspace-write']]);
   const input = packets.filter(({ method }) => method === 'turn/start').at(-1).params;
   assert.deepEqual(input.sandboxPolicy, { type: 'workspaceWrite' });
-  assert.doesNotMatch(input.input[0].text, /Carryover|Prior finding: verify the result/);
+  assert.doesNotMatch(input.input[0].text, /Warm Context Card|Carryover|Prior finding: verify the result/);
+  assert.match(input.input[0].text, /Never probe for editing tools/);
+  assert.doesNotMatch(packets.find(({ method }) => method === 'turn/start').params.input[0].text, /Warm Context Card/);
+  assert.doesNotMatch(session.turns.at(-2).content, /Warm Context Card/);
+
+  const cold = await dispatchRun({ goal: 'Use the prior finding', cwd: subdir, host_conversation_id: 'host-main',
+    fresh: true, access: 'change' }, { ...f, waitSec: 5 });
+  assert.equal(cold.state, 'finished', cold.error);
+  assert.notEqual(cold.codex_thread_id, upgraded.codex_thread_id);
+  const coldPrompt = packets.findLast(({ method }) => method === 'turn/start').params.input[0].text;
+  assert.match(coldPrompt, /## Warm Context Card[\s\S]*Prior finding: verify the result/);
+  assert.match(coldPrompt, /Never probe for editing tools/);
 
   const sharedFirst = await dispatchRun({ goal: 'Edit in shared worktree', cwd: subdir, workspace: 'share',
     background: true }, f);
@@ -1747,6 +1839,7 @@ test('background dispatch reuses a shared worktree and resumes the inspection th
     session_id: sharedDone.session_id, workspace: 'inherit', background: true }, f);
   assert.equal(sharedSecond.worktree_path, sharedFirst.worktree_path);
   assert.equal((await waitForRun(sharedSecond.run_id, { ...f, timeoutSec: 5 })).state, 'finished');
+  assert.doesNotMatch(packets.findLast(({ method }) => method === 'turn/start').params.input[0].text, /Warm Context Card/);
 
   const priorId = 'exec-python-example';
   writeFileSync(join(f.sessionsDir, `${priorId}.json`), JSON.stringify({ mode: 'exec', session_id: priorId,

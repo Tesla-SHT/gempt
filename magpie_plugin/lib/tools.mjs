@@ -19,6 +19,7 @@ import { TurnInterrupted } from './app-server-run.mjs';
 import { detectAvailableRunners, getRunner, nativeSessionId, resolveRunnerId } from '../../core/runners/registry.mjs';
 import { listActiveRoster, runDirectory, saveRun } from '../../core/runs.mjs';
 import { readHostFreshRatio } from '../../core/host-fresh.mjs';
+import { readWarmContext, saveWarmContext } from '../../core/warm-context.mjs';
 import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
@@ -252,11 +253,13 @@ function buildExecPrompt({
   constraints = '',
   verification = '',
   expectedReport = '',
+  writable = false,
   isResume = false,
 }) {
   const sections = [];
   if (!isResume) sections.push(EXEC_SYSTEM_HEADER);
   sections.push(`## Goal\n${String(goal || '').trim()}`);
+  if (writable) sections.push('For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.');
   if (String(context || '').trim()) sections.push(`## Context\n${String(context).trim()}`);
   if (String(constraints || '').trim()) sections.push(`## Hard Constraints\n${String(constraints).trim()}`);
   if (fileBlocks.length) {
@@ -1258,21 +1261,25 @@ export function createExecutionTools({
           && priorSession.runtime_capabilities?.resume !== false && resumeId);
         const previousRunId = resolvedCli === 'gemini' && canResumeRunner
           ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
+        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
+        const warmScope = { hostId, cwd: workdir, sessionsDir: resolvedSessionsDir };
         const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
-          verification: args.verification, expectedReport: args.expected_report };
+          verification: args.verification, expectedReport: args.expected_report, writable: effectiveSandbox !== 'read-only' };
         let turnContent;
         function promptForTurn(resume) {
           // Persist each turn's own input. Replaying a prompt that already contains the
           // transcript would duplicate the entire history on every session fallback.
           turnContent = resume && swarmWake ? goal : buildExecPrompt({ ...promptFields, isResume: resume });
-          if (resume || !priorTurns.length) return turnContent;
+          if (resume) return turnContent;
+          const card = readWarmContext(warmScope);
+          if (!priorTurns.length) return [turnContent, card].filter(Boolean).join('\n\n');
           const history = priorTurns.flatMap((entry) => {
             if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
             return [entry?.goal, entry?.reply ?? entry?.text].filter((text) => typeof text === 'string');
           });
           const heading = sandboxUpgraded ? 'Carryover from the prior read-only Codex thread (for context):'
             : 'Carryover from the prior execution thread (for context):';
-          return buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), args.context]
+          return buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
             .filter(Boolean).join('\n\n') });
         }
         const prompt = promptForTurn(canResumeRunner);
@@ -1288,7 +1295,6 @@ export function createExecutionTools({
         const sessionId = priorSession?.session_id || newExecSession;
         const agent = callingAgent(callCtx) || priorSession?.agent || '';
         const title = normalizeTitle(args.title, goal, workdir);
-        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
         const boardId = args.swarm_id || swarmId || env?.GEMPT_SWARM_ID || null;
         const boardAgent = args.swarm_agent || swarmAgent || env?.GEMPT_AGENT_NAME || null;
         const explicitWorker = Boolean(boardId && boardAgent);
@@ -1429,6 +1435,10 @@ export function createExecutionTools({
             },
           },
         });
+
+        saveWarmContext(warmScope, { text: res.text, commands: res.commands,
+          journalFile: join(dirname(execRunFile), 'events.jsonl'), threadId: res.threadId, turnId: res.turnId,
+          paths: [...blocks.map(block => block.path), ...(record.progress?.touched_files || [])] });
 
         const summary = formatSummaryHeader({
           mode: 'exec',
