@@ -2263,6 +2263,43 @@ test('native snapshot aliases resolve a conversation and preserve sparse cursor,
   assert.equal((await http('/api/swarm', { swarm_id: 'unrelated', conversationId: 'untrusted' })).empty, true);
 });
 
+test('steer and warm wake inline short posts and reference previews without crossing unread gaps', async t => {
+  const sessionsDir = makeTmp(t), swarmId = 'inline';
+  const prompts = [];
+  const opts = { sessionsDir, configPath: join(sessionsDir, 'config.json'),
+    steerRunImpl: async (_id, prompt) => prompts.push(prompt),
+    dispatchRunImpl: async args => { prompts.push(args.goal); return { run_id: args.run_id }; },
+  };
+  await ensureSwarm({ swarmId, cwd: sessionsDir, sessionsDir });
+  await upsertWorker(swarmId, { name: 'worker', state: 'working', run_id: 'a'.repeat(32) }, opts);
+  const post = text => postBoardMessage(swarmId, { text }, opts);
+  const lastRead = async () => (await getWorker(swarmId, 'worker', opts)).last_read_seq;
+  const body = '@worker ' + '😀'.repeat(373);
+  assert.equal(Buffer.byteLength(body), 1500);
+  const first = await post(body), second = await post(body), excess = await post('@worker batch overflow');
+  assert.equal((await routeBoardDeliveries(swarmId, opts))[0].mode, 'steer');
+  const steer = prompts.pop();
+  assert.equal(steer.split(body).length - 1, 2);
+  assert.ok(steer.includes(`Fully inlined #${first.seq}, #${second.seq}`));
+  assert.ok(steer.includes(`board_read(seqs=[${excess.seq}])`));
+  assert.doesNotMatch(steer, /Other unread posts/);
+  assert.equal(await lastRead(), second.seq);
+  await readBoardMessages(swarmId, { ...opts, viewer: 'worker', seqs: [excess.seq] });
+  const gap = await post('Earlier visible update');
+  const long = await post(body + '!');
+  const short = await post('@worker [handoff] 中文结论');
+  await updateWorker(swarmId, 'worker', { state: 'waiting' }, opts);
+  assert.equal((await routeBoardDeliveries(swarmId, opts))[0].mode, 'wake');
+  const wake = prompts.pop();
+  assert.ok(wake.includes(short.text) && !wake.includes(long.text));
+  assert.ok(wake.includes(`board_read(seqs=[${long.seq}])`));
+  assert.ok(wake.includes(`Other unread posts: board_read(seqs=[${gap.seq}])`));
+  assert.equal(await lastRead(), excess.seq);
+  const fetched = await readBoardMessages(swarmId, { ...opts, viewer: 'worker', seqs: [long.seq] });
+  assert.equal(fetched[0].text, long.text);
+  assert.equal(await lastRead(), excess.seq);
+});
+
 test('board_read channel override and a blocked board_wait preserve the global read cursor', async (t) => {
   const sessionsDir = makeTmp(t), opts = { sessionsDir };
   await ensureSwarm({ swarmId: 'cursor', sessionsDir });
@@ -2463,7 +2500,8 @@ test('models tools expose installed-runner metadata and desired model switches a
     outcome: { state: 'finished' }, ...opts });
   worker = await getWorker('models', 'alice', opts);
   assert.equal(worker.applied_model, 'new');
-  assert.match(launches.at(-1).goal, /\[board\] The latest message is #/);
+  assert.match(launches.at(-1).goal, /Fully inlined/);
+  assert.doesNotMatch(launches.at(-1).goal, /Other unread posts/);
   await updateWorker('models', 'alice', { state: 'stopped' }, opts);
   const queued = await handleSwarmAction({ action: 'model', swarm_id: 'models', name: 'alice', model: 'third' }, opts);
   assert.equal(queued.pending, true);

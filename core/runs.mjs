@@ -16,6 +16,7 @@ import { atomicJson, resolvePath, validateSessionId, withLock, withLockSync, wit
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { saveRun, turnEvidence } from './run-journal.mjs';
+import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { resolveImplicitSwarmId, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
@@ -29,6 +30,7 @@ export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
 export { EXEC_TIMEOUT_MIN_SEC, EXEC_TIMEOUT_MAX_SEC, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 export const UNCONFIRMED_HOLD_MS = 30 * 60 * 1000;
 const STARTUP_GRACE_MS = 60_000;
+const RECEIPT_BYTES = 6144;
 const pending = (state) => state === 'queued' || state === 'running';
 const workerPath = fileURLToPath(new URL('../magpie_plugin/lib/exec-worker.mjs', import.meta.url));
 const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
@@ -511,6 +513,110 @@ export function buildReplyCommand(runId, callId) {
   return `gempt reply-tool ${runId} ${callId} "<answer>"`;
 }
 
+export function replyFields(record) {
+  const replies = pendingToolCalls(record).map(({ call_id }) => ({
+    call_id, reply_command: buildReplyCommand(record.run_id, call_id),
+  }));
+  return replies.length ? { reply_command: replies[0].reply_command,
+    ...(replies.length > 1 ? { reply_commands: replies } : {}) } : {};
+}
+
+export function changedFiles(record) {
+  const status = record.after?.status?.trim();
+  return status && status !== record.before?.status?.trim()
+    ? status.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : record.changed_files;
+}
+
+function fitString(text, bytes, tail = false) {
+  if (typeof text !== 'string') return undefined;
+  if (bytes <= 0) return '';
+  if (text.length <= bytes && Buffer.byteLength(JSON.stringify(text)) - 2 <= bytes) return text;
+  const chars = Array.from(tail ? text.slice(-bytes) : text.slice(0, bytes));
+  if (tail) chars.reverse();
+  let count = 0;
+  for (const char of chars) {
+    bytes -= Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (bytes < 0 || /^[\uD800-\uDFFF]$/u.test(char)) break;
+    count++;
+  }
+  const kept = chars.slice(0, count);
+  return (tail ? kept.reverse() : kept).join('');
+}
+
+function failedCommands(commands) {
+  return commands.filter(entry => Number.isInteger(entry?.exit_code) && entry.exit_code !== 0)
+    .slice(0, 3).map(entry => ({ command: fitString(entry.command, 160), exit_code: entry.exit_code,
+      output_tail: fitString(entry.output_tail || entry.output, 240, true) }));
+}
+
+export function compactRunReceipt(record, stall) {
+  const result = record.result || {}, progress = record.progress || {};
+  const receipt = { ...stall };
+  for (const key of ['run_id', 'session_id', 'state', 'cli', 'model', 'tier', 'sandbox', 'cwd', 'worktree_path',
+    'elapsed_sec', 'created_at', 'finished_at', 'waiting_since']) {
+    const value = record[key] ?? result[key];
+    if (value != null && value !== '' && !(key === 'waiting_since' && receipt.finished_at)) {
+      receipt[key] = typeof value === 'string' ? fitString(value, 384) : value;
+    }
+  }
+  receipt.full_command = `gempt-wait --full ${record.run_id}`;
+  const paths = new Set();
+  for (const [key, files] of [['changed_files', changedFiles(record) ?? result.changed_files],
+    ['touched_files', progress.touched_files ?? result.touched_files]]) {
+    for (const file of files || []) {
+      if (typeof file !== 'string' || !file) continue;
+      const path = key === 'changed_files' ? file.replace(/^[MADRCUT?!]{1,2} +/, '') : file;
+      if (paths.has(path)) continue;
+      paths.add(path);
+      if (paths.size <= 12) (receipt[key] ??= []).push(fitString(file, 120));
+    }
+  }
+  if (paths.size) receipt.files_total = paths.size;
+  const commands = Array.isArray(result.commands) ? result.commands : progress.recent_commands || [];
+  receipt.command_count = commands.length;
+  const failures = failedCommands(commands);
+  if (failures.length) receipt.failed_commands = failures;
+  const verification = result.verification;
+  if (verification) {
+    const checks = failedCommands(verification.checks || []).map(check => {
+      const duplicate = failures.some(entry => entry.command === check.command && entry.exit_code === check.exit_code
+        && entry.output_tail === check.output_tail);
+      return duplicate ? { command: check.command, exit_code: check.exit_code } : check;
+    });
+    receipt.verification = { status: fitString(verification.status, 64),
+      summary: fitString(verification.summary ?? (typeof verification === 'string' ? verification : undefined), 300),
+      ...(checks.length ? { checks } : {}) };
+  }
+  const rawUsage = result.usage ?? progress.token_usage;
+  if (rawUsage) {
+    const usage = normalizeUsage(rawUsage);
+    if (Object.keys(usage).length) receipt.usage = { ...usage,
+      cache_hit_ratio: cacheHitRatio(usage) ?? (Number.isFinite(rawUsage.cache_hit_ratio) ? rawUsage.cache_hit_ratio : undefined) };
+  }
+  const warnings = result.warnings ?? record.warnings;
+  if (warnings?.length) receipt.warnings = (Array.isArray(warnings) ? warnings : [warnings]).slice(0, 3).map(w => fitString(String(w), 120));
+  if (record.error) receipt.error = fitString(String(record.error), 400);
+  if (record.state === 'waiting_gemini') Object.assign(receipt, {
+    pending_tool_call: record.pending_tool_call ?? pendingToolCalls(record)[0], ...replyFields(record),
+  });
+  const text = result.text || progress.last_message || '';
+  receipt.text = '';
+  const size = () => Buffer.byteLength(JSON.stringify(receipt));
+  if (text.length <= RECEIPT_BYTES && size() + Buffer.byteLength(JSON.stringify(text)) - 2 <= RECEIPT_BYTES) {
+    receipt.text = text;
+    return receipt;
+  }
+  receipt.truncated = true;
+  for (const key of ['touched_files', 'changed_files', 'warnings']) {
+    if (size() <= RECEIPT_BYTES) break;
+    delete receipt[key];
+  }
+  if (size() > RECEIPT_BYTES && receipt.verification) delete receipt.verification.checks;
+  if (size() > RECEIPT_BYTES) delete receipt.failed_commands;
+  receipt.text = fitString(text, RECEIPT_BYTES - size());
+  return receipt;
+}
+
 export function replyToolCall(runId, callId, answer, { success = true, sessionsDir } = {}) {
   const path = toolReplyPath(runDirectory(runId, sessionsDir), callId);
   if (typeof answer !== 'string' || typeof success !== 'boolean') {
@@ -597,7 +703,7 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
 
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
-  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, swarmFork, swarmWake, policyConversationId,
+  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, policyConversationId,
 } = {}) {
   if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
   const workspace = args.workspace || 'inherit';
@@ -798,7 +904,7 @@ export async function dispatchRun(args, {
   }
   if (args.background === true) return record;
   const result = await waitForRun(id, { sessionsDir: sessions, timeoutSec: Math.max(0, deadline - performance.now()) / 1000 });
-  if (legacyNative || ACTIVE_STATES.has(result.state) || result.state === 'interrupted') return result;
+  if (returnRecord || legacyNative || ACTIVE_STATES.has(result.state) || result.state === 'interrupted') return result;
   if (!result.result) throw new Error(`${id}: ${result.error || result.state}`);
   return { ...result.result, run_id: id, state: 'finished', access: result.access, work_split: result.work_split,
     execution_timeout_sec: result.execution_timeout_sec, deadline: result.deadline };

@@ -15,7 +15,7 @@ export const outputTokensSchema = { type: ['integer', 'null'], minimum: 1,
 
 export const TOOLS = [
   tool('gpt_run',
-    "Run a coding CLI (codex, opencode, claude, gemini, etc.) in cwd using the current Gemini pairing. Returns run_id, session_id, and wait_command (`gempt-wait <run_id>`). Execute wait_command via run_command(WaitMsBeforeAsync=500) for zero-poll wakeup; pass workspace='share' for parallel repo edits and session_id to resume.",
+    "Run a coding CLI in cwd with the current Gemini pairing. Returns run_id, session_id and wait_command. Execute it via run_command(WaitMsBeforeAsync=500) for a compact receipt. Use `gempt-wait --full <run_id>` for details. Optional wait_sec can return a terminal receipt inline. Pass workspace='share' for parallel edits and session_id to resume.",
     {
       goal: { type: 'string', description: 'Task objective, constraints, and verification criteria.' },
       cwd: { type: 'string', description: 'Target workspace directory. Required when the host provides no workspace root.' },
@@ -31,6 +31,7 @@ export const TOOLS = [
       title: { type: 'string', description: 'Optional short title for GemPT.' },
       tier: { type: 'string', description: 'Optional explicit Codex tier.' },
       timeout_sec: timeoutSchema,
+      wait_sec: { type: 'number', minimum: 0, maximum: 10, description: 'Seconds to wait inline. Overrides GEMPT_GPT_RUN_SYNC_SEC (default 0). background=true returns immediately.' },
       background: { type: 'boolean' },
     }, ['goal']),
   tool('gpt_ask',

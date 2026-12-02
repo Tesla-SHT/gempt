@@ -24,7 +24,7 @@ import { handleSwarmAction, handleBoardAction } from '../core/swarm-engine.mjs';
 import { ensureSwarm, getRunLineage, getWorker, postBoardMessage, readBoardMessages, upsertWorker } from '../core/swarm-bus.mjs';
 import { runLiveOperation, runSummary, workspaceRun } from '../core/live-service.mjs';
 import { handleTool, TOOLS } from '../core/mcp-server.mjs';
-import { buildWaitCommand, dispatchRun, interruptRun, isRecentUnconfirmedRun, listActiveRoster, readRun,
+import { buildWaitCommand, compactRunReceipt, dispatchRun, interruptRun, isRecentUnconfirmedRun, listActiveRoster, readRun,
   reconcileRunState, replyToolCall, runDirectory, runWithinRoot, saveRun, steerRun, waitForRun, waitForRuns } from '../core/runs.mjs';
 import { waitForBoard } from '../core/wait.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
@@ -218,8 +218,9 @@ test('Node hook emits entry banners and one user-only alert per context mileston
     } else {
       assert.match(banner, new RegExp(`active: ${expected} \\(concurrency=auto, family=neon\\)`));
       assert.doesNotMatch(banner, /single[-]track/);
-      assert.match(banner, /1–5 known files.*gpt_ask\(file_paths\).*0 or 1 worker.*2–3 workers/);
-      assert.match(banner, /workspace="share" -> verifier.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
+      assert.match(banner, /1–5 known files.*gpt_ask\(file_paths\).*read-only reviews.*large repos.*logs or ledgers.*file:line/);
+      assert.match(banner, /one worker through investigation, edits and tests.*2–3 workers only for independent parallel modules or a high-risk independent verifier/);
+      assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
       if (expected === 'delegate') {
         assert.match(banner, /0 workspace reads, writes, or non-metadata commands per turn/);
       } else {
@@ -266,7 +267,7 @@ test('hook combines work split and concurrency guidance and refreshes it when co
   const setPolicy = (work_split, concurrency) => writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split, concurrency } }));
   const guidance = {
     solo: /1 active GPT worker.*single gpt_swarm worker.*skip helper fan-out/,
-    auto: /0 or 1 worker.*2–3 workers.*scout -> fork.*verifier/,
+    auto: /one worker through investigation, edits and tests.*2–3 workers only.*independent verifier.*scout only for parallel forks/,
     parallel: /2–4 workers.*6 active GPT workers.*1-to-N gpt_swarm.*close the loop without waking Gemini/,
   };
   for (const [profile, boundary] of [
@@ -2992,11 +2993,17 @@ test('wait surfaces reply commands for a single run and returns early for pendin
   const f = fixture(t);
   const asking = 'a'.repeat(32), running = 'b'.repeat(32);
   const call = { tool: 'ask_gemini', call_id: 'ask_1', arguments: { question: 'Proceed?' } };
-  state(f, asking, { state: 'waiting_gemini', pending_tool_call: call });
+  call.arguments.question = '是否继续？😀'.repeat(500);
+  const second = { ...call, call_id: 'ask_2' };
+  state(f, asking, { state: 'waiting_gemini', pending_tool_call: call, pending_tool_calls: [call, second] });
   state(f, running, { state: 'running' });
   const wait = (...args) => jsonProcess(process.execPath, [cliPath, 'wait', ...args], { env: f.env, timeout: 2000 });
   const expected = `gempt reply-tool ${asking} ask_1 "<answer>"`;
-  assert.equal(wait(asking).reply_command, expected);
+  const receipt = wait(asking);
+  assert.deepEqual(receipt.pending_tool_call, call);
+  assert.equal(receipt.reply_command, expected);
+  assert.deepEqual(receipt.reply_commands, [call, second].map(({ call_id }) => ({ call_id,
+    reply_command: `gempt reply-tool ${asking} ${call_id} "<answer>"` })));
   for (const options of [[], ['--all']]) {
     const batch = wait(...options, `${asking},${running}`);
     assert.deepEqual(batch.ready, [asking]);
@@ -3014,7 +3021,7 @@ test('wait receipts preserve full text, changes, commands and failed verificatio
   state(f, id, { state: 'finished', goal: text, text, before: { status: '' }, after: { status: files.join('\n') },
     progress: { last_message: text, recent_commands: commands },
     result: { text, verification: { status: 'failed', checks: [{ command: 'verify', exit_code: 1, output: text }] } } });
-  const receipt = jsonProcess(process.execPath, [cliPath, 'wait', id], { env: f.env });
+  const receipt = jsonProcess(process.execPath, [cliPath, 'wait', '--full', id], { env: f.env });
   assert.deepEqual([receipt.text, receipt.goal, receipt.progress.last_message, receipt.result.text], Array(4).fill(text));
   assert.deepEqual(receipt.changed_files, files);
   assert.deepEqual(receipt.progress.recent_commands, commands);
@@ -3026,27 +3033,73 @@ test('compact waits remove both command output copies and preserve the full run'
   const id = 'd'.repeat(32);
   const output = '一行结果😀\n'.repeat(3000) + 'failed here';
   const commands = [{ command: 'npm test', exit_code: 1, output }, { command: 'ls', exit_code: 0, output }];
-  state(fixtureData, id, { state: 'finished', after: { status: 'M file' },
-    progress: { last_message: 'done', recent_commands: commands, touched_files: ['file'] },
-    result: { text: 'final', usage: { output_tokens: 25 }, commands, verification: { checks: commands } } });
+  const text = 'English 中文😀\n"\\'.repeat(1500);
+  state(fixtureData, id, { state: 'finished', after: { status: 'M file\nM file' }, goal: text,
+    progress: { last_message: 'progress', recent_commands: commands, touched_files: ['file', 'other', 'other'] },
+    result: { text, usage: { output_tokens: 25 }, commands, verification: { checks: commands } } });
   const args = [cliPath, 'wait'];
   const options = { env: fixtureData.env };
-  const slim = jsonProcess(process.execPath, [...args, '--compact', id], options);
-  const full = jsonProcess(process.execPath, [...args, id], options);
+  const slim = jsonProcess(process.execPath, [...args, id], options);
+  assert.deepEqual(slim, jsonProcess(process.execPath, [...args, '--compact', id], options));
+  const full = jsonProcess(process.execPath, [...args, '--full', id], options);
   assert.ok(Buffer.byteLength(JSON.stringify(slim)) < Buffer.byteLength(JSON.stringify(full)) / 4);
-  for (const entries of [slim.progress.recent_commands, slim.result.commands, slim.result.verification.checks]) {
-    assert.equal(entries.length, 2);
+  assert.ok(Buffer.byteLength(JSON.stringify(slim)) <= 6144);
+  assert.equal(slim.truncated, true);
+  assert.equal(slim.full_command, `gempt-wait --full ${id}`);
+  for (const entries of [slim.failed_commands, slim.verification.checks]) {
+    assert.equal(entries.length, 1);
     assert.equal(entries[0].output, undefined);
-    assert.ok(entries[0].output_tail.endsWith('failed here'));
-    assert.deepEqual(entries[1], { command: 'ls', exit_code: 0 });
   }
-  assert.equal(slim.result.text, 'final');
-  assert.deepEqual(slim.result.usage, full.result.usage);
+  assert.ok(slim.failed_commands[0].output_tail.endsWith('failed here'));
+  assert.equal(slim.verification.checks[0].output_tail, undefined);
+  assert.ok(slim.text.length && text.startsWith(slim.text) && slim.text.isWellFormed());
+  assert.deepEqual(slim.usage, full.result.usage);
+  assert.equal(slim.command_count, 2);
+  for (const key of ['goal', 'result', 'progress', 'runtime_capabilities']) assert.ok(!(key in slim));
   assert.deepEqual(slim.changed_files, ['M file']);
-  assert.deepEqual(slim.progress.touched_files, ['file']);
-  assert.equal(slim.progress.last_message, 'done');
+  assert.deepEqual(slim.touched_files, ['other']);
+  assert.equal(slim.files_total, 2);
   assert.deepEqual(full.result.commands, commands);
   assert.deepEqual(full.progress.recent_commands, commands);
+});
+
+test('gpt_run validates wait_sec, prefers explicit waits and returns immediately in background', async t => {
+  const data = fixture(t);
+  await appFixture(t, data);
+  const run = async (options, sync = '0') => JSON.parse((await handleTool('gpt_run', {
+    cli: 'codex', goal: 'Inspect the project', access: 'inspect', cwd: data.cwd, ...options,
+  }, { ...data.env, GEMPT_GPT_RUN_SYNC_SEC: sync })).content[0].text);
+  for (const value of [null, false, '1', -1, 10.01, Infinity, NaN]) await assert.rejects(run({ wait_sec: value }), /wait_sec/);
+  for (const [options, sync] of [[{ wait_sec: 9.5 }, '0'], [{}, '10']]) {
+    const done = await run(options, sync);
+    assert.equal(done.state, 'finished');
+    assert.match(done.text, /Prior finding/);
+    assert.equal(typeof done.command_count, 'number');
+    assert.equal(done.commands, undefined);
+  }
+  for (const options of [{ wait_sec: 0 }, { wait_sec: 10, background: true }]) {
+    const started = await run(options, '10');
+    assert.ok(started.wait_command);
+    assert.equal((await waitForRun(started.run_id, { ...data, timeoutSec: 10 })).state, 'finished');
+  }
+});
+
+test('compact progress receipts count unique paths before clipping and keep failure evidence', () => {
+  const paths = Array.from({ length: 50 }, (_, index) => `src/${index}/` + '测试😀'.repeat(100));
+  const receipt = compactRunReceipt({ run_id: 'a'.repeat(32), state: 'failed', worktree_path: null,
+    error: 'failed', progress: { last_message: 'last progress', touched_files: paths.concat(paths),
+      token_usage: { input_tokens: 100, cached_input_tokens: 95 }, recent_commands: [{ command: 'read', exit_code: null }] },
+    result: { warnings: [], verification: { status: 'failed', summary: 'one check failed',
+      checks: [{ command: 'verify', exit_code: 1, output: 'detail' }] } } });
+  assert.equal(receipt.files_total, 50);
+  assert.ok(receipt.touched_files.length > 0 && receipt.touched_files.length < receipt.files_total);
+  assert.ok(receipt.touched_files.every(path => path.isWellFormed() && Buffer.byteLength(path) <= 120));
+  assert.equal(receipt.text, 'last progress');
+  assert.equal(receipt.usage.cache_hit_ratio, 0.95);
+  assert.equal(receipt.verification.checks[0].output_tail, 'detail');
+  assert.equal(receipt.command_count, 1);
+  assert.equal(receipt.error, 'failed');
+  for (const key of ['failed_commands', 'warnings', 'worktree_path']) assert.ok(!(key in receipt));
 });
 
 test('assist reserves one inspect per host turn across concurrent dispatches and stamps receipts', async t => {

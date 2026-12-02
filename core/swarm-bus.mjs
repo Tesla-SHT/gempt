@@ -949,7 +949,7 @@ export async function parkWorker(swarmId, name, { since, mentionsOnly = true, ch
 }
 
 export async function readBoardMessages(swarmId, {
-  since, seqs, limit = 20, channel, viewer, includeControl = true, sessionsDir, db, workerTurn,
+  since, seqs, limit = 20, channel, viewer, includeControl = true, advanceCursor = true, sessionsDir, db, workerTurn,
 } = {}) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, (conn) => {
@@ -977,10 +977,16 @@ export async function readBoardMessages(swarmId, {
     if (history) {
       const { visible } = memberView(viewer, worker.role, worker.channels, rows, registryInDb(conn, id));
       const wanted = exact && new Set(seqs);
-      rows = rows.filter((m, i) => visible[i] && (includeControl || countsUnread(m)) && (!wanted || wanted.has(m.seq)));
+      rows = rows.filter((m, i) => visible[i] && (includeControl || countsUnread(m)));
+      if (wanted) {
+        const gap = rows.find(m => m.seq > worker.last_read_seq && m.from_agent !== viewer && countsUnread(m) && !wanted.has(m.seq));
+        rows = rows.filter(m => wanted.has(m.seq));
+        const through = rows.findLast(m => !gap || m.seq < gap.seq);
+        if (advanceCursor && through) withWorkerTurn(conn, id, workerTurn, () => advanceRead(conn, id, viewer, through.seq));
+      }
       if (!exact && max < Infinity) rows = after === null ? rows.slice(-max) : rows.slice(0, max);
     }
-    if (worker && !channel && rows.length) withWorkerTurn(conn, id, workerTurn, () => advanceRead(conn, id, viewer, rows.at(-1).seq));
+    if (advanceCursor && worker && !channel && !exact && rows.length) withWorkerTurn(conn, id, workerTurn, () => advanceRead(conn, id, viewer, rows.at(-1).seq));
     return rows;
   }, db);
 }
@@ -1111,7 +1117,7 @@ export function detectSystemAttention(swarm, roster, messages, channels, nowMs =
   return items;
 }
 
-export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, db } = {}) {
+export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, db, readThrough } = {}) {
   const id = validateSwarmId(swarmId);
   const target = String(targetAgent || '').trim().toLowerCase();
   if (!target) throw new Error('targetAgent is required.');
@@ -1133,6 +1139,7 @@ export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, d
       if (seq > maxSeq) maxSeq = seq;
     }
     if (maxSeq > 0) {
+      if (readThrough) advanceRead(conn, id, target, readThrough);
       conn.run(
         'UPDATE roster SET last_seq = MAX(COALESCE(last_seq, 0), ?), last_nudged_seq = MAX(last_nudged_seq, ?), updated_at = ? WHERE swarm_id = ? AND name = ?',
         maxSeq, maxSeq,

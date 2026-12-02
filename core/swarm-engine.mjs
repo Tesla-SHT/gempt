@@ -15,7 +15,7 @@ import {
 import {
   addWorkerBriefs, archiveChannel, createChannel, listChannels, subscribeChannels, parkWorker, QUOTA_ERROR,
   cleanKilledWorkspace, ensureSwarm, getBoardHead, getSwarmOverview, getWorker, killWorkerRecord, listRoster,
-  listUndeliveredForWorker, markDelivered, postBoardMessage, readBoardMessages, readWorkerTurnPosts, resolveSwarmId,
+  listUndeliveredForWorker, markDelivered, markRead, postBoardMessage, readBoardMessages, readWorkerTurnPosts, resolveSwarmId,
   setSwarmPlan, setSwarmTitle, updateWorker, validateWorkerName,
 } from './swarm-bus.mjs';
 
@@ -58,39 +58,30 @@ function resolveEngineContext(args = {}, options = {}) {
 }
 
 export function buildWorkerInstructions({ swarmId, workerName, brief, seq, registry = [], channels, role, forkContext, nativeParent, shardInstruction, owner = 'coordinator' }) {
-  const cliRead = '- If board tools are unavailable, the CLI uses the swarm and worker identity from your environment. Use `gempt board read` for posts (`--seqs N` for a doorbell) and `gempt board roster` for members.';
-  const cliWait = '- When idle, call board_wait or run `gempt board wait --since N` with the highest seq you actually read. The default wakes on mentions. Use `--no-mentions-only` to wake on visible posts. End your turn when the result contains `parked: true`.';
+  const cliRead = 'CLI fallback (identity from env): `gempt board read --seqs N`, `gempt board roster`.';
+  const cliWait = 'Idle: board_wait or `gempt board wait --since N` using the highest seq you actually read without gaps. Mentions wake by default; --no-mentions-only includes visible posts. End your turn on `parked: true`.';
   const reporting = [
-    `- Use \`board_post\` as the main channel for Swarm coordination and delivery. Before ending a completed assignment, you must post \`@${owner} [done] <concise summary>\`.`,
-    '- For a direct handoff, tag only the next actor and use `@peer [handoff] <next action>`. After a doorbell, call `board_read` with the referenced #seq in `seqs`.',
-    '- Handle routine companion edits within scope, including matching .h/.hpp files, local tests, and non-architectural edge cases. Record decisions in the final report.',
-    '- Use `ask_gemini` only for high-risk or destructive actions that need a decision, or a product or requirements ambiguity the repository cannot resolve.',
+    `Coordinate via board_post. Before finishing post @${owner} [done] <summary>. For @peer [handoff] <action>, tag only the next actor.`,
+    'Read referenced previews with board_read(seqs=[...]). Fully inlined posts need no reread.',
+    'Complete companion headers, tests and routine edge cases; report decisions. Reserve ask_gemini for risky/destructive decisions or unresolved requirements.',
     cliRead,
-    '- Use `gempt board post "TEXT"` to report. `gempt board ask "QUESTION"` asks the coordinator and parks you for a reply. Manage helpers with `gempt board swarm ACTION [--args-json JSON]`.',
+    '`gempt board post "TEXT"`; `gempt board ask "QUESTION"` parks for a reply; `gempt board swarm ACTION [--args-json JSON]` manages helpers.',
     cliWait,
   ];
   const protocol = [
     'Shared message board protocol:',
     ...reporting,
-    '- Use `board_read` to inspect recent messages or specific `#seq` posts, and `board_roster` to see teammates and states.',
-    '- To attach screenshots on the board, include lines formatted as: `Screenshot: /absolute/path/to/file.png | caption`.',
-    '- @name is a wakeup doorbell, never a CC. Label interim updates [progress].',
-    '- Refer to earlier posts by #seq. Keep posts short, ignore your own posts, and never greet or acknowledge ("ready", "acknowledged").',
-    '- Use board_swarm to add and manage your own helpers. Ownership is recorded in added_by. Kill your helpers when finished. Killing a parent leaves its helpers running.',
-    '- Never poll the board.',
-    '- Start your assigned slice immediately. Claim only unassigned work, and read the board before claiming it.',
-    '- Without since, board_read gives recent posts oldest first. Use the highest seq you actually read for incremental reads and waits. Passing the head when you have not read the posts can suppress a doorbell.',
-    '- A normal turn ending already parks you. board_wait is for idle time and ends your turn; do any board_post in the same turn first.',
-    '- A new helper sees its public brief. Use fork only for needed context, and give each helper its own scope and workspace.',
-    '- Leave model unspecified to inherit where possible. Model changes retain the logical session; use them for quota or user-directed changes.',
-    '- Use @all for decisions or interface changes the whole team needs. Unaddressed posts are visible next time a peer wakes.',
-
+    'Start your slice now. Read before claiming unassigned work. board_read defaults to recent posts oldest first; board_roster lists teammates/states. Never poll.',
+    '@name is a wakeup doorbell. Use @all for team decisions/interfaces; peers see unaddressed posts on wake. Keep [progress] short, cite #seq, skip greetings, acknowledgments and your own posts.',
+    'Screenshot: /absolute/path/to/file.png | caption',
+    'board_swarm helpers see their public brief. Give each a scope/workspace; fork only for needed context. Kill your helpers (added_by); killing parents leaves helpers running.',
+    'Inherit model by default; switch for quota/user requests in the same logical session. Post before waiting; ending a turn already parks you.',
   ];
   return [
     ...(role === 'narrator' ? [
-      'Narrator role: observe only. Use board_read and board_wait. Publish Overview data through board_publish_view (view object and optional html). Never post on the board or take on worker work. Use feedback_ack.through_seq and feedback_ack.text to acknowledge feedback in the view.',
+      'Narrator: observe only via board_read/board_wait. Never post or take worker tasks. Publish Overview via board_publish_view; acknowledge feedback with feedback_ack.through_seq and feedback_ack.text.',
       cliRead,
-      '- Inspect the swarm with `gempt board swarm status` or `gempt board swarm models`. Publish by piping {"view": {...}, "html": "..."} to `gempt board publish-view --args-json -`. The html field is optional.',
+      '`gempt board swarm status`, `gempt board swarm models`; pipe {"view":{...}, "html":"..."} (html optional) to `gempt board publish-view --args-json -`.',
       cliWait,
     ] : nativeParent ? [`Everything before this turn is @${nativeParent}'s context. Do not redo its work or answer its old requests.`] : protocol),
     '',
@@ -110,14 +101,40 @@ export function buildWorkerInstructions({ swarmId, workerName, brief, seq, regis
   ].join('\n');
 }
 
-async function withHeadNudge(goal, swarmId, worker, sessionsDir) {
-  const head = await getBoardHead(swarmId, { sessionsDir });
-  if (head <= worker.last_read_seq) return goal;
-  return goal + `\n\n[board] The latest message is #${head} (read through #${worker.last_read_seq}). Read any missed posts with board_read before parking.`;
+async function withHeadNudge(goal, swarmId, worker, sessionsDir, delivery = {}) {
+  const covered = new Set(delivery.inline), referenced = new Set(delivery.referenced);
+  const recent = await readBoardMessages(swarmId, { viewer: worker.name, since: worker.last_read_seq, sessionsDir,
+    advanceCursor: false, includeControl: false, limit: Infinity });
+  const unread = recent.filter(msg => msg.from_agent !== worker.name);
+  const firstGap = unread.findIndex(msg => !covered.has(msg.seq));
+  const through = firstGap < 0 ? unread.at(-1) : unread[firstGap - 1];
+  const missing = unread.filter(msg => !covered.has(msg.seq) && !referenced.has(msg.seq));
+  if (missing.length) goal += `\n\n[board] Other unread posts: board_read(seqs=[${missing.slice(0, 20).map(msg => msg.seq)}]) before parking.`;
+  return { goal, readThrough: through?.seq };
 }
 
 function formatBoardMessagesForWorker(messages) {
-  return messages.map((m) => `[Board #${m.seq} from @${m.from_agent} (${m.kind})]\n${m.text}`).join('\n\n');
+  const inline = [], referenced = [], lines = [];
+  let remaining = 3000;
+  for (const msg of messages) {
+    const bytes = Buffer.byteLength(msg.text);
+    const kind = msg.meta?.model_switch ? '' : ` (${msg.kind})`;
+    const header = `[Board #${msg.seq} from @${msg.from_agent}${kind}]`;
+    if (bytes <= 1500 && bytes <= remaining) {
+      remaining -= bytes;
+      inline.push(msg.seq);
+      lines.push(`${header}\n${msg.text}`);
+    } else {
+      referenced.push(msg.seq);
+      const prefix = Buffer.from(msg.text.slice(0, 96)).subarray(0, Math.min(96, remaining));
+      const preview = new TextDecoder().decode(prefix, { stream: true });
+      remaining -= Buffer.byteLength(preview);
+      lines.push(`${header} Preview: ${preview}…`);
+    }
+  }
+  if (inline.length) lines.push(`Fully inlined #${inline.join(', #')}; no board_read needed for these posts.`);
+  if (referenced.length) lines.push(`Fetch full posts with board_read(seqs=[${referenced.join(',')}]).`);
+  return { text: lines.join('\n\n'), inline, referenced };
 }
 
 function stripSummaryHeader(text) {
@@ -256,12 +273,13 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
             reason: 'This runner does not support mid-turn steer.' });
           continue;
         }
-        await ctx.steerRunImpl(worker.run_id, formatted, {
+        const { goal, readThrough } = await withHeadNudge(formatted.text, swarmId, worker, ctx.sessionsDir, formatted);
+        await ctx.steerRunImpl(worker.run_id, goal, {
           configPath: ctx.configPath,
           sessionsDir: ctx.sessionsDir,
           env: ctx.env,
         });
-        await markDelivered(swarmId, seqs, worker.name, { sessionsDir: ctx.sessionsDir });
+        await markDelivered(swarmId, seqs, worker.name, { sessionsDir: ctx.sessionsDir, readThrough });
         deliveries.push({ worker: worker.name, mode: 'steer', seqs, run_id: worker.run_id });
         continue;
       } catch (err) {
@@ -303,11 +321,8 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
       }
       const desired = worker.desired_runtime;
       const runtime = desired ?? worker;
-      const wakeGoal = [
-        formatBoardMessagesForWorker(remainingUnread),
-        '',
-        `Read the referenced #seqs with \`board_read\`. Reply via \`board_post\` (tag only the next actor for a handoff, or \`@${worker.added_by} [done] ...\` when finished).`,
-      ].join('\n');
+      const formatted = formatBoardMessagesForWorker(remainingUnread);
+      const wakeGoal = worker.role === 'narrator' ? formatted.text : `${formatted.text}\nReply via board_post to the next actor or @${worker.added_by} [done].`;
       const prevState = currentState;
       const runId = randomUUID().replaceAll('-', '');
       const claimed = await updateWorker(swarmId, worker.name, {
@@ -315,8 +330,9 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
       }, { sessionsDir: ctx.sessionsDir, expectedState: worker.state, expectedRun: worker.run_id });
       if (!claimed) continue;
       try {
+        const { goal, readThrough } = await withHeadNudge(wakeGoal, swarmId, worker, ctx.sessionsDir, formatted);
         const run = await ctx.dispatchRunImpl({
-          run_id: runId, goal: await withHeadNudge(wakeGoal, swarmId, worker, ctx.sessionsDir),
+          run_id: runId, goal,
           cwd: wakeCwd,
           timeout_sec: worker.timeout_sec,
           access: worker.access || 'change',
@@ -346,7 +362,7 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
             GEMPT_SESSIONS_DIR: ctx.sessionsDir,
           },
         });
-        await markDelivered(swarmId, seqs, worker.name, { sessionsDir: ctx.sessionsDir });
+        await markDelivered(swarmId, seqs, worker.name, { sessionsDir: ctx.sessionsDir, readThrough });
         await updateWorker(swarmId, worker.name, {
           run_id: run.run_id,
           session_id: run.session_id || worker.session_id,
@@ -722,8 +738,9 @@ export async function handleSwarmAction(args = {}, options = {}) {
         }
         const sourceCwd = ctx.cwd || forkWorker?.worktree_path || forkWorker?.source_cwd;
         const openingWorker = await getWorker(swarmId, spec.name, storage);
+        const { goal } = await withHeadNudge(buildWorkerInstructions({ ...instructions, forkContext }), swarmId, openingWorker, ctx.sessionsDir);
         const run = await ctx.dispatchRunImpl({
-          run_id: runIds[index], goal: await withHeadNudge(buildWorkerInstructions({ ...instructions, forkContext }), swarmId, openingWorker, ctx.sessionsDir),
+          run_id: runIds[index], goal,
           cwd: sourceCwd,
           access,
           workspace: workspace === 'branch' ? 'share' : workspace,
@@ -831,12 +848,14 @@ export async function handleSwarmAction(args = {}, options = {}) {
         text: `@${workerName} Switching runtime to ${nextModel || nextTier || nextCli}.${reason} Resume any unfinished work.`,
         meta: { model_switch: { model: nextModel, tier: nextTier, cli: nextCli } },
       }, { sessionsDir: ctx.sessionsDir });
+      const formatted = formatBoardMessagesForWorker([notice]);
+      const { goal, readThrough } = await withHeadNudge(formatted.text, swarmId, worker, ctx.sessionsDir, formatted);
       await markDelivered(swarmId, [notice.seq], workerName, { sessionsDir: ctx.sessionsDir });
       const resumeCwd = (worker.workspace === 'branch' ? worker.source_cwd : worker.worktree_path)
         || worker.source_cwd || overview.swarm.cwd || ctx.cwd;
       run = await ctx.dispatchRunImpl({
         run_id: runId,
-        goal: await withHeadNudge(`[Board #${notice.seq} from @${actor}]\n${notice.text}`, swarmId, worker, ctx.sessionsDir),
+        goal,
         cwd: resumeCwd,
         timeout_sec: worker.timeout_sec,
         access: worker.access || 'change',
@@ -865,6 +884,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
           GEMPT_SESSIONS_DIR: ctx.sessionsDir,
         },
       });
+      if (readThrough) await markRead(swarmId, workerName, readThrough, storage);
     } catch (err) {
       await updateWorker(swarmId, workerName, {
         state: worker.state,

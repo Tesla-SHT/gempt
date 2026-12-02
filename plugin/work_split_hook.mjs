@@ -166,14 +166,14 @@ function externalReadSegment(segment, outside) {
   return paths.length > 0 && paths.every((path) => path !== '-' && outside(path));
 }
 
-const reviewRoute = 'For review or analysis of 1–5 known files, use synchronous gpt_ask(file_paths) (fast, cached).';
+const reviewRoute = 'For 1–5 known files use synchronous gpt_ask(file_paths). Even for read-only reviews, send large repos, call chains across >2–3 files, long logs or ledgers to GPT. For unknown paths use one gpt_run(access="inspect", workspace="inherit"). Request compact findings with file:line references.';
 const waitHint = 'Run the returned gempt-wait command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600).';
 const milestones = [120, 200, 280];
 const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
-const assistBanner = 'Handle reads, edits, and commands directly in Gemini. Use gpt_ask(file_paths) for expert review or one read-only gpt_run per user turn with access="inspect" and workspace="inherit".';
+const assistBanner = `${reviewRoute} Reserve the one read-only gpt_run per user turn (access="inspect", workspace="inherit") for large-input exploration. Gemini leads implementation.`;
 const workSplitBanners = {
-  balanced: 'Gemini can make 2 workspace reads or searches and run 1 non-metadata command per user turn. Delegate source edits and engineering.',
-  delegate: 'Bundle workspace discovery, reads, writes, commands, and verification in end-to-end GPT runs. Gemini gets 0 workspace reads, writes, or non-metadata commands per turn. Use @peer [handoff] for follow-up.',
+  balanced: 'Use the 2 workspace reads/searches per turn only as a spot-check ceiling. Offload multi-file reads early. Gemini can run 1 non-metadata command. Delegate source edits and engineering to one worker through investigation, edits and tests by default.',
+  delegate: 'Default to one worker for discovery, edits and tests. Gemini gets 0 workspace reads, writes, or non-metadata commands per turn.',
 };
 const modeTags = {
   gemini: 'OFF',
@@ -183,7 +183,7 @@ const modeTags = {
 };
 const concurrencyBanners = {
   solo: 'Keep at most 1 active GPT worker. Use gpt_run or a single gpt_swarm worker and skip helper fan-out unless the user explicitly requests parallel workers for this turn.',
-  auto: 'Use 0 or 1 worker for localized work (gpt_run or one gpt_swarm worker). For parallelizable or high-risk work, use 2–3 workers (scout -> fork + workspace="share" -> verifier) with @peer [handoff] on gpt_board.',
+  auto: 'Default to one worker through investigation, edits and tests to reuse thread cache. Use 2–3 workers only for independent parallel modules or a high-risk independent verifier. Start a short scout only for parallel forks into multiple worktrees; use @peer [handoff] on gpt_board.',
   parallel: 'Proactively use 2–4 workers where work can run independently, up to 6 active GPT workers. Use 1-to-N gpt_swarm and @peer [handoff] on gpt_board to close the loop without waking Gemini.',
 };
 const now = () => Date.now() / 1000;
@@ -451,7 +451,7 @@ async function handle(payload) {
         state.inspect_run_count = count;
         return true;
       }, { requirePersistence: true });
-      if (!allowed) return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Use gpt_ask or continue in Gemini.` };
+      if (!allowed) return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Inspect allowance used. For 1–5 known files use synchronous gpt_ask(file_paths) for compact findings and line references.` };
     }
     if (gemptTools.has(toolName)) {
       const parentId = text(toolInput?.host_conversation_id);
@@ -528,7 +528,7 @@ async function handle(payload) {
     const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
-    const hint = exploring ? 'Use access="inspect" for exploration. (Say "自己查" to bypass.)'
+    const hint = exploring ? 'Workspace reads are a spot-check ceiling. (Say "自己查" to bypass.)'
       : 'Say "自己跑" or "自己查" to bypass.';
     return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
       + `For repo work, use gpt_swarm or gpt_run (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint} ${hint}` };

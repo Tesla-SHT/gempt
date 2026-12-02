@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { buildReplyCommand, pendingToolCalls, readRun, runDirectory, waitForRuns } from './runs.mjs';
+import { buildReplyCommand, changedFiles, compactRunReceipt, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
 import { visitJournal } from './run-journal.mjs';
@@ -14,19 +14,9 @@ import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 const HEARTBEAT_SEC = 30;
 const STALE_SEC = 0;
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
-export const waitUsage = (command) => `Usage: ${command} [--all] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
+export const waitUsage = (command) => `Usage: ${command} [--all] [--full] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
 export const STATUS_USAGE = 'Usage: gempt status [RUN_ID | --run-id RUN_ID | --run-ids RUN_ID[,RUN_ID...]] [--wait | --wait-all] [--heartbeat-sec N] [--stale-sec N] [--config PATH] [--json]';
-
-function replyFields(record) {
-  const replies = pendingToolCalls(record).map(({ call_id }) => ({
-    call_id, reply_command: buildReplyCommand(record.run_id, call_id),
-  }));
-  return replies.length ? {
-    reply_command: replies[0].reply_command,
-    ...(replies.length > 1 ? { reply_commands: replies } : {}),
-  } : {};
-}
 
 function timestamp(value) {
   if (typeof value === 'number') return value < 1e12 ? value * 1000 : value;
@@ -117,30 +107,13 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
   };
 }
 
-function compactCommands(commands) {
-  return commands.map(entry => {
-    if (!entry || typeof entry.output !== 'string') return entry;
-    const { output, ...summary } = entry;
-    if (entry.exit_code && output) summary.output_tail = output.slice(-1024);
-    return summary;
-  });
-}
-
-function waitReceipt(record, compact) {
+export function fullRunReceipt(record) {
   const { before, after, config_path, source, pid, ...receipt } = record;
-  if (after?.status?.trim() && after.status.trim() !== before?.status?.trim()) {
-    const files = after.status.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    receipt.changed_files = files;
-  }
+  const files = changedFiles(record);
+  if (files) receipt.changed_files = files;
   const verification = record.result?.verification;
-  if (compact && Array.isArray(record.progress?.recent_commands)) {
-    receipt.progress = { ...record.progress, recent_commands: compactCommands(record.progress.recent_commands) };
-  }
-  if (compact && Array.isArray(record.result?.commands)) {
-    receipt.result = { ...record.result, commands: compactCommands(record.result.commands) };
-  }
   if (Array.isArray(verification?.checks)) {
-    const checks = compact ? compactCommands(verification.checks) : verification.checks.map((check) => check.exit_code && check.output
+    const checks = verification.checks.map((check) => check.exit_code && check.output
       ? { ...check, output_tail: check.output } : check);
     receipt.result = { ...receipt.result, verification: { ...verification, checks } };
   }
@@ -289,6 +262,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
         wait: { type: 'boolean' }, 'wait-all': { type: 'boolean' } } : {
           all: { type: 'boolean' },
           compact: { type: 'boolean' },
+          full: { type: 'boolean' },
           board: { type: 'string' },
           since: { type: 'string' },
           channel: { type: 'string' },
@@ -340,8 +314,10 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
         return stalls.size > 0 || entries.some(([, record]) => pendingToolCalls(record).length > 0);
       }),
     });
-    const runs = Object.fromEntries(Object.entries(result.runs).map(([id, record]) =>
-      [id, { ...(wait ? waitReceipt(record, values.compact) : { ...record, ...replyFields(record) }), ...stalls.get(id) }]));
+    const runs = Object.fromEntries(Object.entries(result.runs).map(([id, record]) => {
+      if (wait && !legacy && !values.full) return [id, compactRunReceipt(record, stalls.get(id))];
+      return [id, { ...(wait ? fullRunReceipt(record) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
+    }));
     const records = Object.values(runs);
     const single = !values['run-ids'] && records.length === 1;
     console.log(JSON.stringify(single ? records[0] : { ...result, runs, ...stalls.values().next().value }));

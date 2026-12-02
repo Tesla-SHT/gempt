@@ -2363,6 +2363,8 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
     const host = { configPath: cfgPath, sessionsDir: sessDir, magpieConfigDir: magpieDir,
       env: { ...env, GEMPT_MAGPIE_TOOLS_EXEC: '0', GEMPT_GPT_RUN_SYNC_SEC: '0' } };
     const unified = createGemptTools(host);
+    assert.deepEqual([unified.run.args.properties.wait_sec.minimum, unified.run.args.properties.wait_sec.maximum], [0, 10]);
+    await assert.rejects(unified.run.execute({ goal: 'Inspect', access: 'inspect', wait_sec: 11 }), /wait_sec/);
     assert.deepEqual(Object.keys(unified).sort(), ['ask', 'board', 'ctl', 'run', 'swarm']);
     for (const { name, inputSchema } of TOOLS) {
       assert.deepEqual(unified[name.slice(4)].args, inputSchema);

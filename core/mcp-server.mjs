@@ -7,7 +7,7 @@ import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, get
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
-import { ACTIVE_STATES, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
+import { ACTIVE_STATES, buildWaitCommand, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
 import { isPlainObject, lockStaleMsForBudget, parseToolArguments, resolvePath, validateSessionId, withLock } from './state.mjs';
 import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './swarm-engine.mjs';
 import { getSwarmOverview } from './swarm-bus.mjs';
@@ -127,34 +127,35 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   }
   const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
   const syncBudget = Number(env.GEMPT_GPT_RUN_SYNC_SEC);
-  const waitSec = Number.isFinite(syncBudget) && syncBudget > 0 ? Math.min(syncBudget, 10) : 0;
+  if (Object.hasOwn(args, 'wait_sec') && (!Number.isFinite(args.wait_sec) || args.wait_sec < 0 || args.wait_sec > 10)) {
+    throw new Error('wait_sec must be a finite number between 0 and 10.');
+  }
+  const waitSec = args.wait_sec ?? (Number.isFinite(syncBudget) && syncBudget > 0 ? Math.min(syncBudget, 10) : 0);
   const res = await dispatchRun({ goal, cwd, access, workspace: args.workspace, title: args.title, tier: args.tier,
     ...(args.cli ? { cli: args.cli } : {}),
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: args.host_conversation_id, gemini_family: args.gemini_family, mcp: true, session_id: sessionId,
     background: args.background ?? waitSec === 0, sandbox: access === 'inspect' ? 'read-only' : undefined,
     expected_report: 'Report concisely: changed files, verification commands/results, and any remaining blockers. Omit verbose raw logs.',
-  }, { ...options, waitSec, agent: typeof callCtx?.agent === 'string' ? callCtx.agent : undefined });
+  }, { ...options, waitSec, returnRecord: true, agent: typeof callCtx?.agent === 'string' ? callCtx.agent : undefined });
   const launcherResult = (isError) => ({ isError, ...(!isError ? {
     structuredContent: launcherSummary({
       kind: 'run', action: 'start', title: res.title ?? normalizeTitle(args.title, goal, cwd),
       state: res.state, run_id: res.run_id, member_count: 1, auto_open_panel: true,
     }),
   } : {}) });
-  if (ACTIVE_STATES.has(res.state) || res.state === 'interrupted') {
+  if (ACTIVE_STATES.has(res.state)) {
     const wait = buildWaitCommand(res.run_id, options);
+    if (res.state === 'waiting_gemini') return textResult({ ...compactRunReceipt(res), wait_command: wait }, launcherResult(false));
     return textResult({ run_id: res.run_id, session_id: res.session_id, state: res.state, wait_command: wait,
       execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline,
       ...(res.cli ? { cli: res.cli } : {}),
-      text: res.state === 'waiting_gemini'
-        ? `Run ${res.run_id} is waiting for ask_gemini reply (use gpt_ctl action='reply').`
-        : `Run ${res.run_id} started. Execute \`${wait}\` via run_command(WaitMsBeforeAsync=500) for zero-poll wakeup.`,
+      text: `Run ${res.run_id} started. Execute \`${wait}\` via run_command(WaitMsBeforeAsync=500) for zero-poll wakeup.`,
       ...(res.worktree_path ? { worktree_path: res.worktree_path } : {}),
-    }, launcherResult(res.state === 'interrupted'));
+    }, launcherResult(false));
   }
-  const { run_id, session_id, cli, model, tier, reasoning_effort, worktree_path, verification, usage, text } = res;
-  return textResult({ run_id, session_id, ...(cli ? { cli } : {}), model, tier, reasoning_effort, worktree_path, verification, usage,
-    execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline, text }, launcherResult(['failed', 'unverified'].includes(verification?.status)));
+  const receipt = compactRunReceipt(res);
+  return textResult(receipt, launcherResult(res.state !== 'finished' || ['failed', 'unverified'].includes(receipt.verification?.status)));
 }
 
 const errorResponse = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { code, message, data } });
