@@ -25,7 +25,7 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ### 模式选择
 
-在 assist、balanced、delegate 下，即使只读，摸清大仓、跨 2–3 个以上文件追调用链、翻长日志/账本或做审查也优先交给 GPT。已知 1–5 个文件用同步 `gpt_ask(file_paths)`；未知范围用单个 `gpt_run(access="inspect", workspace="inherit")`，只回传紧凑结论与文件行号。数学推导、摘要或分类也可同步咨询。
+在 assist 下，摸清大仓、跨 2–3 个以上文件追调用链、翻长日志/账本或做纯只读审查时优先交给 GPT，使用单个 `gpt_run(access="inspect", workspace="inherit")`。在 balanced、delegate 下，可能编辑文件或运行测试/命令的任务直接使用 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。已知 1–5 个文件的纯只读审查用同步 `gpt_ask(file_paths)`，只回传紧凑结论与文件行号。数学推导、摘要或分类也可同步咨询。
 
 | 并发模式 | 活动工位上限 | `max_depth` | 派单方式 |
 | :--- | :--- | :--- | :--- |
@@ -37,7 +37,7 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 用 `gpt_ctl` 的 `status`、`steer`、`interrupt`、`reply` 控制现有任务，或在侧边栏查看执行流。[打开 GemPT](sidecar://gempt/gempt_live/)
 
-派单时按所需能力选 `access`。只读调查使用 `access="inspect"`（禁止配 `workspace="share"`）；多路并发写入同一 Git 仓库时使用 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 检出，工作区未提交改动不会随行）。
+派单时按所需能力选 `access`。只有预期不编辑文件、不运行测试的纯只读调查使用 `access="inspect"`（禁止配 `workspace="share"`）。balanced、delegate 下可能编辑文件或运行测试/命令的任务使用 `gpt_run(access="change", workspace="inherit")`，多路并发写入同一 Git 仓库时使用 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 检出，工作区未提交改动不会随行）。
 
 ### Coordinator 防误操作护栏
 
@@ -49,7 +49,7 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 - **关闭 GemPT（0%）**：阻止 GPT 咨询、新派单和工位唤醒。现有任务仍可查看、回复或中止。
 - **轻量协助（约 15%，10–20%）**：Gemini 自由读写和运行命令。每回合允许咨询和一次 `inspect` + `inherit`，优先用来压缩大仓阅读。
-- **协同分工（约 50%，45–55%）**：每回合两次读取、搜索或列目录是定点核对上限，无需用满。多文件阅读及搜仓尽早外包；Gemini 可运行一条非元数据命令，源码修改交给 GPT。
+- **协同分工（约 50%，45–55%）**：每回合两次读取、搜索或列目录是定点核对上限，无需用满。多文件阅读及搜仓尽早外包；可能编辑文件或运行测试/命令时，直接派 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。
 - **全权托管（80% 以上）**：GPT 接手工作区探查、所有写入（包括文档与配置）和非元数据命令。整包派发调查、实施、验收。比例以未缓存输入加输出计算，按需派单。
 - 在协同分工 / 全权托管下，用户明示 `自己改` / `自己查` / `自己跑` 时，本回合由 Gemini 直接处理。
 

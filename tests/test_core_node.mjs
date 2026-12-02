@@ -231,6 +231,8 @@ test('Node hook emits entry banners and one user-only alert per context mileston
       assert.match(banner, new RegExp(`active: ${expected} \\(concurrency=auto, family=neon\\)`));
       assert.doesNotMatch(banner, /single[-]track/);
       assert.match(banner, /1–5 known files.*gpt_ask\(file_paths\).*read-only reviews.*large repos.*logs or ledgers.*file:line/);
+      assert.match(banner, /balanced\/delegate tasks.*gpt_run\(access="change", workspace="inherit"\).*investigates, edits and verifies/);
+      assert.match(banner, /gpt_run\(access="inspect", workspace="inherit"\) only for purely read-only reviews or audits where no edits or test runs are expected/);
       assert.match(banner, /one worker through investigation, edits and tests.*2–3 workers only for independent parallel modules or a high-risk independent verifier/);
       assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
       if (expected === 'delegate') {
@@ -377,7 +379,8 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   set('balanced');
   assert.match(edit().reason, /unhealthy.*restart_server/);
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
-  assert.match(edit().reason, /Balanced Write Gate.*NotificationTimeoutSeconds=600/);
+  assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+  assert.doesNotMatch(edit().reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
   assert.equal(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(15)).decision, 'allow');
   assert.match(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(16)).reason, /Write Gate/);
   assert.equal(edit(join(f.cwd, 'README.md')).decision, 'allow');
@@ -394,7 +397,8 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   for (const profile of ['delegate', 'gpt', 'gpt_first']) {
     set(profile);
     const turn = { lastUserInput: profile };
-    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*NotificationTimeoutSeconds=600/);
+    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+    assert.doesNotMatch(edit(undefined, undefined, turn).reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
     assert.equal(allow('run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag' }, turn).decision, 'allow');
     for (const file of ['README.md', 'config.json', '.env', 'LICENSE']) assert.equal(edit(join(f.cwd, file), '', turn).decision, 'deny');
     const external = join(f.root, 'repo-sibling', 'app.mjs');
@@ -427,7 +431,9 @@ test('Node hook applies write and explore gates with exemptions and runner recov
     const reason = read().reason;
     assert.ok(reason.startsWith('[GemPT Delegate Explore Stop-Loss] '));
     assert.match(reason, /limit 0/);
-    assert.match(reason, /1–5 known files.*gpt_ask\(file_paths\).*gpt_swarm or gpt_run.*NotificationTimeoutSeconds=600/);
+    assert.match(reason, /gpt_ask\(file_paths\)/);
+    assert.match(reason, /gpt_run\(access="change", workspace="inherit"\)/);
+    assert.doesNotMatch(reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
     assert.doesNotMatch(reason, /single[-]track/);
     assert.equal(allow('read_file', { Path: external }, turn).decision, 'allow');
     assert.equal(allow('run_command', { CommandLine: `cat "${external}" app.mjs` }, turn).decision, 'deny');
@@ -670,7 +676,9 @@ test('Node hook resets delegate counters cleanly when the user turn changes', (t
   const blocked = run('python check.py');
   assert.equal(blocked.decision, 'deny');
   assert.match(blocked.reason, /\[GemPT Delegate Command Gate\] Attempt 1.*limit 0/);
-  assert.match(blocked.reason, /gpt_ask\(file_paths\).*gpt_swarm or gpt_run.*NotificationTimeoutSeconds=600/);
+  assert.match(blocked.reason, /gpt_ask\(file_paths\)/);
+  assert.match(blocked.reason, /gpt_run\(access="change", workspace="inherit"\)/);
+  assert.doesNotMatch(blocked.reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
   assert.doesNotMatch(blocked.reason, /single[-]track/);
   for (const ToolName of ['gpt_run', 'gpt_swarm', 'gpt_board', 'gpt_ask', 'gpt_ctl']) {
     assert.equal(call('call_mcp_tool', { ServerName: 'gempt_gempt', ToolName }).decision, 'allow');
@@ -708,7 +716,9 @@ test('Node hook immediately gates delegate commands and exempts GemPT launchers'
     const result = run(command, `Check ${command}`);
     assert.equal(result.decision, 'deny', command);
     assert.match(result.reason, /\[GemPT Delegate Command Gate\] Attempt 1.*limit 0/);
-    assert.match(result.reason, /1–5 known files.*gpt_ask\(file_paths\).*gpt_swarm or gpt_run.*NotificationTimeoutSeconds=600.*自己跑.*自己查/);
+    assert.match(result.reason, /gpt_ask\(file_paths\)/);
+    assert.match(result.reason, /gpt_run\(access="change", workspace="inherit"\)/);
+    assert.doesNotMatch(result.reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
     assert.doesNotMatch(result.reason, /single[-]track/);
   }
   for (const command of [
@@ -732,7 +742,7 @@ test('Node hook immediately gates delegate commands and exempts GemPT launchers'
     'gempt status || python -c "pass"', 'git log; ls', 'git status `pwd`', 'git status &&', '',
   ]) assert.equal(run(command).decision, 'deny', command);
 
-  for (const input of ['自己跑', '自己查', '自己执行', '自己测']) {
+  for (const input of ['自己查', '自己跑', '自己改', '自己执行', '自己测']) {
     assert.equal(run('python check.py', input).decision, 'allow', input);
   }
   assert.equal(call('read_file', { Path: join(f.cwd, 'app.mjs') }, '自己查').decision, 'allow');

@@ -1,6 +1,6 @@
 # GemPT v0.11.2
-- 按 GPT 未缓存输入与输出的占比分工。`gemini`（0%）阻止咨询、新派单与唤醒。`assist`（约 15%，10–20%）每回合可咨询，另有一次 `gpt_run(access="inspect", workspace="inherit")`，优先用于压缩大仓探索。`balanced`（约 50%，45–55%）每回合两次读取/搜索/列目录仅供定点核对，上限无需用满；可运行一条非元数据命令，源码修改交给 GPT。`delegate`（80% 以上）将工作区探查、全部写入及非元数据命令交给 GPT。按需派单。
-- 即使只读，审查、大仓摸底、跨 2–3 个以上文件追调用链、翻长日志或账本都优先外包。已知 1–5 个文件用同步 `gpt_ask(file_paths)`，未知路径用单个只读 `gpt_run`，只回传紧凑结论和 `文件:行号`。沿用 Gemini 家族配对，杂活传 `tier="chore"`。
+- 按 GPT 未缓存输入与输出的占比分工。`gemini`（0%）阻止咨询、新派单与唤醒。`assist`（约 15%，10–20%）每回合可咨询，另有一次 `gpt_run(access="inspect", workspace="inherit")`，优先用于压缩大仓探索。`balanced`（约 50%，45–55%）每回合两次读取/搜索/列目录仅供定点核对，上限无需用满；可运行一条非元数据命令。涉及源码编辑或测试/命令时，直接派 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。`delegate`（80% 以上）将工作区探查、全部写入及非元数据命令交给 GPT，涉及编辑或测试/命令时同样直接使用 `access="change"`。按需派单。
+- 纯只读审查或审计且预期不编辑文件、不运行测试时，已知 1–5 个文件用同步 `gpt_ask(file_paths)`，未知路径用单个 `gpt_run(access="inspect", workspace="inherit")`，只回传紧凑结论和 `文件:行号`。可能编辑文件或运行测试/命令的任务使用 `gpt_run(access="change", workspace="inherit")`。沿用 Gemini 家族配对，杂活传 `tier="chore"`。
 - 支持 11 种可插拔执行 CLI（`auto` 按模型亲和自动选，或显式传 `cli`：`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）；零 CLI 环境仍可用 `gpt_ask`。
 - `gpt_swarm` / `gpt_run` 默认异步返回 `wait_command`，原样用 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 后台等待。stderr 给进度，stdout 给回执；`gempt-wait --full <run_id>` 查详情，`gpt_ctl` 可接续或中止。
 - 协同分工/全权托管默认一个工位在同一线程完成勘查、修改、跑测试，复用热缓存。`solo` 1/0、`auto` 3/1、`parallel` 6/1 是活动数/深度上限。`auto` 仅在独立模块可并行或高风险需独立 `verifier` 时拆 2–3 个工位。仅在并行 fork 多 worktree 时前置短只读 `scout`，用同 CLI/模型的 `fork="scout", workspace="share"` 分叉。父线程超过 120k token 时优先摘要交接。续聊传 `session_id`，用 `@peer [handoff]` 唤醒接手者、`#seq` 引用旧帖。

@@ -219,7 +219,8 @@ function externalReadSegment(segment, outside) {
   return paths.length > 0 && paths.every((path) => path !== '-' && outside(path));
 }
 
-const reviewRoute = 'For 1–5 known files use synchronous gpt_ask(file_paths). Even for read-only reviews, send large repos, call chains across >2–3 files, long logs or ledgers to GPT. For unknown paths use one gpt_run(access="inspect", workspace="inherit"). Request compact findings with file:line references.';
+const reviewRoute = 'For 1–5 known files use synchronous gpt_ask(file_paths). Use gpt_run(access="inspect", workspace="inherit") only for purely read-only reviews or audits where no edits or test runs are expected, including large repos, call chains across >2–3 files, long logs or ledgers. Request compact findings with file:line references.';
+const changeRoute = 'For balanced/delegate tasks that may edit files or run tests/commands, dispatch gpt_run(access="change", workspace="inherit") directly so one worker investigates, edits and verifies.';
 const waitHint = 'Run the returned gempt-wait command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600).';
 const milestones = [120, 200, 280];
 const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
@@ -465,7 +466,7 @@ export async function handle(payload) {
   const scoped = Boolean(cfg.scope_meta.profile || cfg.scope_meta.has_overrides);
   const bindingHint = scoped ? ' Include host_conversation_id=' + JSON.stringify(conversationId)
     + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
-  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
+  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
   let isWorker = workerSignal(payload);
   const rememberWorker = state => {
     if (isWorker) state.is_worker = true;
@@ -574,7 +575,7 @@ export async function handle(payload) {
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
       if (!await healthy(family, cfg)) return unhealthy;
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
-        + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
+        + `Use gpt_run(access="change", workspace="inherit") or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint}` };
     }
     if (write) return allow;
     const checked = strictShell ? delegateSegments(command) : segments;
@@ -618,10 +619,8 @@ export async function handle(payload) {
     const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
-    const hint = exploring ? 'Workspace reads are a spot-check ceiling. (Say "自己查" to bypass.)'
-      : 'Say "自己跑" or "自己查" to bypass.';
     return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
-      + `For repo work, use gpt_swarm or gpt_run (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint} ${hint}` };
+      + `${changeRoute} For repo work, use gpt_run(access="change", workspace="inherit") or gpt_ask(file_paths) (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint}` };
   }
   const routingKey = (execEnabled ? `${ordinary}:${concurrency}` : ordinary) + (scoped ? ':scoped' : '');
   const rememberRouting = (state) => {
