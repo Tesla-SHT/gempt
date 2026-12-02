@@ -455,43 +455,42 @@ export async function handle(payload) {
     + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
   const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
   let isWorker = workerSignal(payload);
-  if (text(conversationId)) {
-    const existing = readJsonSafe(stateFilePath(conversationId));
-    if (isWorker && !existing?.is_worker) {
-      await updateState(conversationId, (state) => { state.is_worker = true; });
-    }
-    isWorker ||= Boolean(existing?.is_worker);
-  }
+  const rememberWorker = state => {
+    if (isWorker) state.is_worker = true;
+    else isWorker = Boolean(state.is_worker);
+  };
   const userInput = String(payload.lastUserInput || '');
   const bypass = override.test(userInput);
   const promptHash = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
   const freshOptions = { profile: ordinary, transcriptPath: payload.transcriptPath };
-  if (['PreInvocation', 'PreToolUse'].includes(hookEventName)) {
+  const prepareTurn = state => {
     const active = parallelOverride.test(userInput);
-    await updateState(conversationId, (state) => {
-      if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
-      const key = updateTurn(state, payload, hookEventName, promptHash);
-      if (conversationId && !isWorker) {
-        const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
-        if (bypass) state.fresh_bypass_turn = key;
-        quotas = turnQuotas(control, state.fresh_bypass_turn === key);
+    if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
+    const key = updateTurn(state, payload, hookEventName, promptHash);
+    if (conversationId && !isWorker) {
+      const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
+      if (bypass) state.fresh_bypass_turn = key;
+      quotas = turnQuotas(control, state.fresh_bypass_turn === key);
+    }
+    if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
+      state.parallel_bypass = { active, turn_key: promptHash, at: now() };
+    }
+    if (bypass && execEnabled && !state.bypass_turns?.[key]) {
+      const at = now();
+      const turns = state.bypass_turns ||= {};
+      for (const [prior, time] of Object.entries(turns)) {
+        if (time < at - 7 * 86400) delete turns[prior];
       }
-      if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
-        state.parallel_bypass = { active, turn_key: promptHash, at: now() };
-      }
-      if (bypass && execEnabled && !state.bypass_turns?.[key]) {
-        const at = now();
-        const turns = state.bypass_turns ||= {};
-        for (const [prior, time] of Object.entries(turns)) {
-          if (time < at - 7 * 86400) delete turns[prior];
-        }
-        turns[key] = at;
-        state.bypass_count = (Number(state.bypass_count) || 0) + 1;
-        state.updated_at = at;
-      }
-    });
-  }
+      turns[key] = at;
+      state.bypass_count = (Number(state.bypass_count) || 0) + 1;
+      state.updated_at = at;
+    }
+  };
   if (request) {
+    await updateState(conversationId, state => {
+      rememberWorker(state);
+      prepareTurn(state);
+    });
     const allow = { decision: 'allow' };
     const { name, input, toolName, command, segments, toolInput, dispatches } = request;
     for (const [dispatch, params] of dispatches) {
@@ -611,6 +610,7 @@ export async function handle(payload) {
   };
   if (hookEventName === 'SessionStart') {
     if (!await updateState(conversationId, state => {
+      rememberWorker(state);
       if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
       if (conversationId && !isWorker) turnFreshControl(conversationId, state, freshOptions);
       return rememberRouting(state);
@@ -625,6 +625,8 @@ export async function handle(payload) {
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
   const steps = await updateState(conversationId, async (state) => {
+    rememberWorker(state);
+    if (hookEventName === 'PreInvocation') prepareTurn(state);
     const result = [];
     const shown = new Set((Array.isArray(state.milestones_shown) ? state.milestones_shown : []).filter(Number.isFinite));
     const highest = milestones.findLast((value) => tokens >= value && !shown.has(value));
