@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { hash as digest } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
@@ -60,7 +60,7 @@ function addLines(tokens, data) {
 const boundaryBytes = 256;
 
 function hash(bytes) {
-  return createHash('sha256').update(bytes).digest('hex');
+  return digest('sha256', bytes);
 }
 
 function readRange(fd, start, length) {
@@ -140,6 +140,15 @@ function addConsult(tokens, session, host) {
   }
 }
 
+function addRun(tokens, run, host) {
+  if (run.host_conversation_id === host) {
+    const result = run.result;
+    const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
+    addReceipt(tokens, result?.served_model || result?.model || run.model, run.cli, usage);
+  }
+  return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(run.state);
+}
+
 let lastHost;
 
 function saveCache(path, data) {
@@ -160,8 +169,15 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
     const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
     if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
     const files = Object.create(null);
+    let fileCount = 0;
+    const active = new Set();
     let changed = false;
     const collect = (path, id, visit) => {
+      if (prior.active?.has(id)) {
+        const row = readJsonSafe(path);
+        if (row && !visit(tokens, row, conversationId)) active.add(id);
+        return;
+      }
       let stat;
       try { stat = statSync(path); } catch { return; }
       let item = prior.files?.[id];
@@ -171,11 +187,15 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
         if (!row) return;
         const { dev, ino, size, mtimeMs, ctimeMs } = stat;
         item = { dev, ino, size, mtimeMs, ctimeMs, gpt: 0, gemini: 0 };
-        if (visit(item, row)) {
+        if (visit(item, row, conversationId)) {
           files[id] = item;
+          fileCount++;
           changed = true;
-        }
-      } else files[id] = item;
+        } else active.add(id);
+      } else {
+        files[id] = item;
+        fileCount++;
+      }
       tokens.gpt += item.gpt;
       tokens.gemini += item.gemini;
     };
@@ -184,14 +204,7 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
     const stateSuffix = sep + 'state.json';
     for (const entry of entries(runs)) {
       if (!entry.isDirectory()) continue;
-      collect(runPrefix + entry.name + stateSuffix, `run/${entry.name}`, (sum, run) => {
-        if (run.host_conversation_id === conversationId) {
-          const result = run.result;
-          const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
-          addReceipt(sum, result?.served_model || result?.model || run.model, run.cli, usage);
-        }
-        return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(run.state);
-      });
+      collect(runPrefix + entry.name + stateSuffix, `run/${entry.name}`, addRun);
     }
     for (const entry of entries(sessions)) {
       if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('exec-')) continue;
@@ -200,8 +213,8 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
         return true;
       });
     }
-    if (changed || Object.keys(files).length !== Object.keys(prior.files ?? {}).length) saveCache(cachePath + '.receipts.json', files);
-    lastHost = { cachePath, transcript, files };
+    if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts.json', files);
+    lastHost = { cachePath, transcript, files, fileCount, active };
   }
   return tokens;
 }
