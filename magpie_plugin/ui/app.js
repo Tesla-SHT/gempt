@@ -121,7 +121,7 @@ export function mountConsole(root, transport, {
 
   function readStoredRatioRange() {
     const saved = consolePreference(RATIO_RANGE_STORAGE_KEY);
-    return Object.hasOwn(RATIO_RANGE_TITLES, saved) ? saved : '7d';
+    return Object.hasOwn(RATIO_RANGE_TITLES, saved) ? saved : '24h';
   }
 
   function selectRatioRange(range) {
@@ -269,13 +269,20 @@ export function mountConsole(root, transport, {
     over_target: '偏高',
   };
 
-  function renderTokenRatio(ratio) {
+  function renderTokenRatio(rolling) {
     const card = $('token-ratio-card');
     if (!card) return;
-    latestRatio = ratio;
-    card.hidden = !ratio;
-    if (!ratio) return;
-    const rangeTitle = tr(RATIO_RANGE_TITLES[ratio.range]) || tr(RATIO_RANGE_TITLES['7d']);
+    latestRatio = rolling;
+    card.hidden = !rolling;
+    if (!rolling) return;
+    const ratio = rolling.session ?? rolling;
+    const globalTitle = tr('全局 · {0}', tr(RATIO_RANGE_TITLES[rolling.range]));
+    const rangeTitle = rolling.session ? tr('当前会话未缓存 Token 占比') : globalTitle;
+    const secondary = $('token-ratio-rolling');
+    if (secondary) {
+      secondary.hidden = !rolling.session;
+      secondary.textContent = `${globalTitle} · GPT ${rolling.actual_gpt_share == null ? '—' : rolling.actual_gpt_share.toFixed(1) + '%'}`;
+    }
     const title = $('token-ratio-title');
     if (title) title.textContent = rangeTitle;
     const badge = $('token-ratio-badge');
@@ -311,7 +318,7 @@ export function mountConsole(root, transport, {
       gptText.textContent = hasData
         ? tr("GPT / 委派 {0}% · {1}", gptPct.toFixed(1), formatCompactTokens(ratio.gpt_fresh_tokens))
         : tr('GPT 暂无数据');
-      gptText.title = hasData ? tr("GPT 总 Token {0}（含缓存）", formatCompactTokens(ratio.gpt_tokens)) : '';
+      gptText.title = hasData && ratio.gpt_tokens != null ? tr("GPT 总 Token {0}（含缓存）", formatCompactTokens(ratio.gpt_tokens)) : '';
     }
     if (gemText) {
       gemText.textContent = hasData
@@ -321,7 +328,7 @@ export function mountConsole(root, transport, {
     if (metaEl) {
       metaEl.textContent = Number.isFinite(ratio.target_gpt_share)
         ? tr(ratio.profile === 'delegate' ? '目标 ≥{0}%' : '目标 {0}%', ratio.target_gpt_share) : '';
-      metaEl.title = tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
+      metaEl.title = rolling.session ? rangeTitle : tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
         ratio.actual_gpt_work_share?.toFixed(1) ?? '—', ratio.actual_gpt_total_share?.toFixed(1) ?? '—');
     }
   }

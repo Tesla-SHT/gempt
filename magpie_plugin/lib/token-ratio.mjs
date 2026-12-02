@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { createBackgroundWorker, serveBackgroundWorker } from './background-worker.mjs';
 import { extname, join, resolve } from 'node:path';
-import { classifyRatioModel, freshShares, freshTarget } from '../../core/host-fresh.mjs';
+import { classifyRatioModel, freshShares, freshTarget, readHostFreshRatio } from '../../core/host-fresh.mjs';
 import { readJsonSafe, resolveSessionsDir } from '../../core/config.mjs';
 export { readHostFreshRatio } from '../../core/host-fresh.mjs';
 
@@ -451,6 +451,10 @@ export function readTokenRatio({
 export function resolveBudget(profile, options = {}) {
   const snapshot = readTokenRatio(options);
   return {
+    session: options.conversationId ? readHostFreshRatio(options.conversationId, {
+      profile: options.sessionProfile ?? profile, sessionsDir: options.sessionsDir || options.env?.GEMPT_SESSIONS_DIR,
+      configPath: options.configPath, brainDir: options.brainDir ?? options.env?.GEMPT_AGY_BRAIN_DIR,
+    }) : null,
     ...freshTarget(profile, snapshot),
     metric: snapshot.metric,
     range: snapshot.range,

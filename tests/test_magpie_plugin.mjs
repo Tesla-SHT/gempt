@@ -548,7 +548,7 @@ test('UI token-ratio card offers all ranges, shows observation states and has no
   const script = readFileSync(join(REPO_ROOT, 'magpie_plugin', 'ui', 'app.js'), 'utf-8');
   assert.deepEqual([...html.matchAll(/data-ratio-range="([^"]+)" aria-pressed="([^"]+)">([^<]+)/g)].map((match) => match.slice(1)), [
     ['1h', 'false', '1小时内'], ['6h', 'false', '6小时内'], ['today', 'false', '今天'],
-    ['24h', 'false', '24小时'], ['7d', 'true', '7天'],
+    ['24h', 'true', '24小时'], ['7d', 'false', '7天'],
   ]);
   assert.doesNotMatch(html + script, /放宽派单|强力放宽|低于目标|已回落 Gemini|仅派专研|当前接单|自动放宽|RATIO_ADJ_META|effective_kinds/);
   const renderSource = script.match(/  function renderTokenRatio\([\s\S]+?\r?\n  }/)?.[0];
@@ -563,6 +563,7 @@ test('UI token-ratio card offers all ranges, shows observation states and has no
   const elements = {
     'token-ratio-card': card, 'token-ratio-title': title, 'token-ratio-badge': badge,
     'token-ratio-target-tick': tick, 'token-ratio-meta': meta,
+    'token-ratio-rolling': {}, 'token-ratio-gpt-bar': { style: {} },
   };
   const renderTokenRatio = runInNewContext(`${constants.join('\n')}\n${renderSource}\nrenderTokenRatio`, {
     $: (id) => elements[id],
@@ -579,13 +580,23 @@ test('UI token-ratio card offers all ranges, shows observation states and has no
   ]) {
     renderTokenRatio({ range, target_gpt_share: 50, status, combined_fresh: 30_000, actual_gpt_share: 48, actual_gpt_total_share: 66.7 });
     assert.equal(card.hidden, false);
-    assert.equal(title.textContent, titleText);
+    assert.equal(title.textContent, '全局 · ' + titleText);
+    assert.equal(elements['token-ratio-rolling'].hidden, true);
     assert.equal(badge.textContent, badgeText);
     assert.equal(tick.hidden, false);
     assert.equal(tick.style.left, '50%');
     assert.equal(meta.textContent, '目标 50%');
     assert.match(meta.title, /未缓存输入 \+ 输出/);
   }
+  renderTokenRatio({ range: '24h', actual_gpt_share: 90, session: { combined_fresh: 20_000, actual_gpt_share: 10,
+    status: 'on_target', target_gpt_share: 15 } });
+  assert.equal(title.textContent, '当前会话未缓存 Token 占比');
+  assert.equal(elements['token-ratio-gpt-bar'].style.width, '10%');
+  assert.equal(elements['token-ratio-rolling'].hidden, false);
+  assert.match(elements['token-ratio-rolling'].textContent, /全局.*24h.*90\.0%/);
+  renderTokenRatio({ range: '24h', actual_gpt_share: 90, session: { combined_fresh: 0, status: 'no_data' } });
+  assert.equal(elements['token-ratio-gpt-bar'].style.width, '0%');
+  assert.equal(badge.textContent, '暂无数据');
 });
 
 test('UI shows a single MCP configuration and offers exactly two Antigravity shortcuts', () => {
@@ -2860,7 +2871,7 @@ test('boot prewarms token ratio and overview, coalesces refreshes and reflects l
   const { port, close } = await startServer({ port: 0, configPath: join(dir, 'config.json'), sessionsDir, magpieConfigDir: dir });
   t.after(close);
   await eventually(() => posted.some(([scope]) => scope === sessionsDir)
-    && posted.some(([, options]) => options?.range === '7d'));
+    && posted.some(([, options]) => options?.range === '24h'));
 
   const { readOverviewActivity } = await import('../magpie_plugin/lib/activity.mjs');
   const first = readOverviewActivity(sessionsDir, dir);

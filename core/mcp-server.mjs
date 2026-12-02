@@ -18,7 +18,13 @@ export { TOOLS };
 
 const textResult = (data, extras) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], ...extras });
 const launcherSummary = (fields) => ({ ...fields, sidecar_uri: SIDECAR_URI, created_at_ms: Date.now() });
-function runStatus(record, options) {
+function runStatus(record, options, full) {
+  if (!full && !ACTIVE_STATES.has(record.state)) {
+    const { run_id, state, session_id, text, error, ...details } = compactRunReceipt(record, {
+      title: record.title && normalizeTitle(record.title), ...(record.remote_turn_unconfirmed && { unconfirmed: true }),
+    });
+    return { id: run_id, st: state, sid: session_id, msg: text, err: error, ...details };
+  }
   const item = { id: record.run_id, st: record.state, sid: record.session_id, title: record.title };
   if (ACTIVE_STATES.has(record.state)) item.wait = buildWaitCommand(record.run_id, options);
   if (record.remote_turn_unconfirmed) item.unconfirmed = true;
@@ -48,7 +54,7 @@ async function control(args, options) {
   if (action === 'steer') return textResult(await steerRun(runId, String(args.message || ''), options));
   if (action === 'interrupt') return textResult(await interruptRun(runId, options));
   if (action === 'reply') return textResult(replyToolCall(runId, String(args.call_id || ''), String(args.message || ''), options));
-  if (record) return textResult(runStatus(await refreshRun(record, options), options));
+  if (record) return textResult(runStatus(await refreshRun(record, options), options, args.full === true));
   const { items, routing } = scopedRunRecords({ host_conversation_id: args.host_conversation_id,
     scope: args.scope === 'all' ? 'all' : 'session' }, options);
   const active = [], recent = [];

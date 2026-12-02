@@ -61,17 +61,24 @@ function journalHeartbeat({ journal, stats }, cache) {
   return tail;
 }
 
+function preview(value) {
+  const line = String(value).replace(/\s+/g, ' ').trim();
+  return line.length <= 80 ? line : `${line.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '')}…`;
+}
+
 function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
   const started = performance.now();
   const wallStart = Date.now();
   const journalCache = new Map();
   let nextHeartbeat = heartbeatSec * 1000;
+  let previousSummary;
   return {
     inspect(entries, boardHead) {
       const elapsed = performance.now() - started;
       const now = Date.now();
       const heartbeat = heartbeatSec > 0 && elapsed >= nextHeartbeat;
       const summaries = [];
+      const updates = [];
       const stalls = new Map();
       for (const { label, record, updated = 0, active = ['queued', 'running'].includes(record?.state) } of entries) {
         if (record?.worker_pid_exited || (record?.state === 'running'
@@ -91,16 +98,21 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
           const command = (info.stats?.mtimeMs > timestamp(record?.progress?.updated_at) && tail.command)
             || record?.progress?.recent_commands?.at(-1)?.command;
           summaries.push(`${label ? `${label} ` : ''}${record?.state || 'working'} · phase=${phase}`
-            + (command ? ` · last_cmd=${JSON.stringify(command)}` : '')
-            + (tail.error ? ` · error=${JSON.stringify(tail.error)}` : '')
-            + ` · updated ${Math.floor(age / 1000)}s ago`);
+            + (command ? ` · last_cmd=${JSON.stringify(preview(command))}` : '')
+            + (tail.error ? ` · error=${JSON.stringify(preview(tail.error))}` : ''));
+          updates.push(` · updated ${Math.floor(age / 1000)}s ago`);
         }
       }
       if (heartbeat) {
         const seconds = Math.floor(elapsed / 1000);
         nextHeartbeat = (Math.floor(elapsed / (heartbeatSec * 1000)) + 1) * heartbeatSec * 1000;
         const head = boardHead === undefined ? '' : `board head=#${boardHead} · `;
-        console.error(`[gempt-wait ${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s] ${head}${summaries.join(' | ') || 'waiting'}`);
+        const summary = JSON.stringify([boardHead, summaries]);
+        if (summary !== previousSummary) {
+          previousSummary = summary;
+          const lines = summaries.map((line, index) => line + updates[index]);
+          console.error(`[gempt-wait ${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s] ${head}${lines.join(' | ') || 'waiting'}`);
+        }
       }
       return stalls;
     },

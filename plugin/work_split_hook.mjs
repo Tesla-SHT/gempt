@@ -94,7 +94,10 @@ function metadataSegment(segment) {
   const words = [...rest.matchAll(/(?:^|\s+)(?:"([^"\\]*)"|'([^']*)'|([^\s"'\\*?\[\]]+))(?=\s|$)/g)];
   if (words.map(([word]) => word).join('') !== rest) return false;
   const args = words.map(([, doubleQuoted, singleQuoted, bare]) => doubleQuoted ?? singleQuoted ?? bare);
-  if (verb.toLowerCase() === 'status') return args.every((arg) => !/^(?:-\w*v\w*|--verbose)$/.test(arg));
+  if (verb.toLowerCase() === 'status') return args.every(arg => !arg.startsWith('-') || arg === '--'
+    || /^-[sbz]+$|^-u(?:no|normal|all)?$|^-M\d*%?$/.test(arg)
+    || /^--(?:short|long|branch|show-stash|(?:no-)?ahead-behind|null|no-renames|no-column)$/.test(arg)
+    || /^--(?:porcelain|untracked-files|ignored|ignore-submodules|column|find-renames)(?:=[\w,%.-]+)?$/.test(arg));
   if (verb.toLowerCase() === 'log') {
     // Options such as -p, -L and --stat turn a history probe into a diff.
     return args.every(arg => /^(?:[^-]\S*|-\d+|-n\d*|--(?:oneline|graph|all|decorate|no-decorate|first-parent|merges|no-merges|reverse|date-order|topo-order)|--(?:max-count|format|pretty|date|since|until|author)=\S+|--)$/.test(arg));
@@ -102,6 +105,43 @@ function metadataSegment(segment) {
   // Bare branch/tag names create refs. Only exempt listing forms.
   return args.every(arg => /^(?:-a|-r|-v{1,2}|-l|--(?:list|all|remotes|show-current)|--(?:sort|format)=\S+)$/.test(arg)
     || (args.includes('--list') || args.includes('-l')) && !arg.startsWith('-'));
+}
+
+function delegateSegments(command) {
+  const invocation = command.replace(/^&[ \t]+/, '');
+  if (invocation !== command && !gemptCommand(command)) return null;
+  const chunks = /"[^"$`\r\n]*"|'[^'\r\n]*'|&&|\|\||[;|\n]|[^"';&|\n<>`$(){}^!#\r]+/gy;
+  const segments = [];
+  let segment = '';
+  let offset = 0;
+  for (const [chunk] of invocation.matchAll(chunks)) {
+    if (chunk.endsWith('\\') || /\\["'\s]|%[^%\s]+%/.test(chunk)) return null;
+    offset += chunk.length;
+    if (['&&', '||', '|', ';', '\n'].includes(chunk)) {
+      if (!segment.trim()) return null;
+      segments.push(segment.trim());
+      segment = '';
+    } else segment += chunk;
+  }
+  if (offset !== invocation.length || !segment.trim()) return null;
+  return [...segments, segment.trim()];
+}
+
+function narrowRead(input) {
+  const ranges = [['StartLine', 'EndLine'], ['start_line', 'end_line'], ['offset', 'limit']]
+    .filter(([start, end]) => start in input || end in input);
+  return ranges.length === 1 && ranges.every(([start, end]) => {
+    const first = input[start], last = input[end];
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return false;
+    return start === 'offset' ? first >= 0 && last > 0 && last <= 200 : first >= 1 && last >= first && last - first < 200;
+  });
+}
+
+function largeRead(path, cwd) {
+  try {
+    const stat = statSync(resolve(cwd, path));
+    return stat.isFile() && stat.size > 32768;
+  } catch { return false; }
 }
 
 function exemptWorkspacePath(target, roots, cwd) {
@@ -372,11 +412,12 @@ function contextTokens(path) {
 }
 
 function toolRequest(payload) {
-  const { name, args } = payload.toolCall || { name: payload.tool_name, args: payload.tool_input };
-  const input = args || {};
+  const { name: rawName, args } = payload.toolCall || { name: payload.tool_name, args: payload.tool_input };
+  const name = rawName === 'Read' ? 'read_file' : rawName;
+  const input = parseToolArguments(args);
   const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt' ? input.ToolName
     : typeof name === 'string' ? name.replace(/^mcp_gempt_gempt_/, '') : name;
-  const command = name === 'run_command' ? text(input.CommandLine) : '';
+  const command = name === 'run_command' ? text(input.CommandLine ?? input.command) : '';
   const segments = (command.match(/(?:"[^"]*"|'[^']*'|[^"';&|\r\n])+|["']/g) || [])
     .map((segment) => segment.trim()).filter(Boolean);
   const toolInput = gemptTools.has(toolName) ? parseToolArguments(name === 'call_mcp_tool' ? input.Arguments : input) : input;
@@ -419,6 +460,7 @@ async function handle(payload) {
   if (['PreInvocation', 'PreToolUse'].includes(hookEventName)) {
     const active = parallelOverride.test(userInput);
     await updateState(conversationId, (state) => {
+      if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
       const key = updateTurn(state, payload, hookEventName, promptHash);
       if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
         state.parallel_bypass = { active, turn_key: promptHash, at: now() };
@@ -473,9 +515,11 @@ async function handle(payload) {
     }
     if (name === 'call_mcp_tool') return allow;
     if (!execEnabled || bypass) return allow;
+    const unhealthy = { decision: 'deny', reason: `[GemPT ${modeTag}] GemPT runner is unhealthy or unreachable. Use gpt_ctl(action="restart_server") or ask the user for an explicit override ("skip GemPT").` };
     const write = name === 'edit_file' || name === 'write_file';
     if (!write && name !== 'run_command' && !readTools.has(name)) return allow;
-    if (name === 'run_command') {
+    const strictShell = name === 'run_command' && ordinary === 'delegate';
+    if (name === 'run_command' && !strictShell) {
       if (!command || gemptCommand(command)) return allow;
       // Manual Swarm workers can pass a file as the goal on stdin without exempting arbitrary shell pipelines.
       const stdin = isWorker && /^((?:cat|Get-Content|gc)\s+[^|;&\r\n]+)\|\s*(gempt(?:\.cmd)?\s+run\s+(?:.*\s)?--goal\s+-)$/i.exec(command);
@@ -490,25 +534,31 @@ async function handle(payload) {
     const toolCwd = text(input.Cwd) || text(input.WorkingDirectory);
     const readCwd = toolCwd && baseCwd ? resolve(baseCwd, toolCwd) : toolCwd || baseCwd;
     const exempt = (path) => exemptWorkspacePath(path, roots, readCwd);
-    const targets = ['Path', 'TargetFile', 'AbsolutePath', 'SearchPath', 'DirectoryPath', 'Directory', 'SearchDirectory', 'DirectoryToList']
+    const targets = ['Path', 'TargetFile', 'AbsolutePath', 'file_path', 'absolute_path', 'path', 'SearchPath', 'DirectoryPath', 'Directory', 'SearchDirectory', 'DirectoryToList']
       .map((key) => text(input[key])).filter(Boolean);
-    if (targets.length && targets.every(exempt)) return allow;
+    if (name !== 'run_command' && targets.length && targets.every(exempt)) return allow;
     const cwd = readCwd || (targets[0] && dirname(targets[0])) || '.';
-    const writes = write ? targets : segments.flatMap(shellWriteTargets);
+    if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name) && !narrowRead(input)
+        && targets.some(path => !exempt(path) && largeRead(path, readCwd || '.'))) {
+      if (!await healthy(family, cfg)) return unhealthy;
+      return { decision: 'deny', reason: 'File exceeds the 32 KiB balanced direct-read limit. Request a narrow line range (<=200 lines) or use gpt_ask(file_paths) / gpt_run.' };
+    }
+    const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);
     const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
-      if (!(await healthy(family, cfg))) return allow;
+      if (!await healthy(family, cfg)) return unhealthy;
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
         + `Use gpt_run or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint} (User can say "自己改" to bypass.)` };
     }
     if (write) return allow;
-    const charges = { explore_count: Number(readTools.has(name)), cmd_count: 0 };
-    for (const segment of segments) {
-      if (metadataSegment(segment) || gemptCommand(segment) || externalReadSegment(segment, exempt)) continue;
+    const checked = strictShell ? delegateSegments(command) : segments;
+    const charges = { explore_count: Number(readTools.has(name)), cmd_count: Number(checked === null) };
+    for (const segment of checked || []) {
+      if (metadataSegment(segment) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
       charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
     }
     if (!charges.explore_count && !charges.cmd_count) return allow;
-    if (!(await healthy(family, cfg))) return allow;
+    if (!await healthy(family, cfg)) return unhealthy;
     const exceeded = await updateState(conversationId, (state) => {
       const limits = { explore_count: quotas.workspace_reads, cmd_count: quotas.non_metadata_commands };
       for (const [counter, charge] of Object.entries(charges)) {
@@ -578,7 +628,7 @@ async function handle(payload) {
     if (hookEventName === 'PreInvocation' && conversationId && !isWorker && ordinary !== 'gemini' && !state.fresh_note_shown) {
       const { readHostFreshRatio } = await import(`${runtime}core/host-fresh.mjs`);
       const ratio = readHostFreshRatio(conversationId, { sessionsDir: resolveSessionsDir(), brainDir: process.env.GEMPT_AGY_BRAIN_DIR,
-        transcriptPath: payload.transcriptPath, profile: ordinary });
+        transcriptPath: payload.transcriptPath, configPath, profile: ordinary });
       if (ratio.combined_fresh >= 20_000 && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
         state.fresh_note_shown = true;
         result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.actual_gpt_share}% (${ratio.status}, target ${ratio.target_gpt_share}%). Never dispatch solely to pad metrics.`));

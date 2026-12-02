@@ -253,7 +253,8 @@ export async function readRatio({ range = '24h', configPath, sessionsDir, magpie
   const { path, config } = gateway(configPath);
   const policy = pagePolicy(config, conversationId, scope);
   const ratio = await resolveBudgetAsync(getWorkSplit(policy.config), {
-    range, configPath: path, sessionsDir, magpieConfigDir,
+    range, configPath: path, sessionsDir, magpieConfigDir, conversationId,
+    sessionProfile: conversationId && getWorkSplit(resolveEffectiveConfig(config, conversationId)),
     env: {
       GEMPT_AGY_BRAIN_DIR: env?.GEMPT_AGY_BRAIN_DIR ?? process.env.GEMPT_AGY_BRAIN_DIR,
       GEMPT_CONFIG: env?.GEMPT_CONFIG ?? process.env.GEMPT_CONFIG,
@@ -286,7 +287,7 @@ export async function currentRunState(options) {
 export function warmPageTelemetry(options = {}) {
   setImmediate(() => {
     void Promise.allSettled([
-      Promise.resolve().then(() => readRatio({ ...options, range: '7d' })),
+      Promise.resolve().then(() => readRatio(options)),
       Promise.resolve().then(() => readOverviewActivity(options.sessionsDir, options.magpieConfigDir, options.configPath)),
     ]);
   }).unref();
@@ -354,7 +355,7 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
   const { recentSessions, recentRuns, activityTotals, activeRuns } = snapshot;
   const workSplit = getWorkSplit(rawCfg);
   const tokenRatio = overview ? null : await readRatio({
-    range: ratioRange, conversationId, scope,
+    range: ratioRange, conversationId, scope, env,
     configPath: resolvedConfigPath,
     sessionsDir: resolvedSessionsDir,
     magpieConfigDir: resolvedMagpieDir,

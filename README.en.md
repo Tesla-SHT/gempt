@@ -76,7 +76,7 @@ Then verify in Antigravity:
 | --- | --- | --- |
 | `gpt_run` | `gempt_run` | Async Codex execution. Use `access="inspect"` (read-only) or `access="change"` (edits/tests). For parallel edits on the same Git repo, pass `access="change"` + `workspace="share"` (checked out from committed `HEAD`; disallowed with `access="inspect"`). |
 | `gpt_ask` | `gempt_ask` | Synchronous consultation with optional `cwd`, `file_paths`, and `session_id`. Use `tier="chore"` for utility tasks such as summarization. |
-| `gpt_ctl` | `gempt_ctl` | `status`, `steer`, `interrupt`, or `reply` to `ask_gemini`. Open [GemPT](sidecar://gempt/gempt_live/) in Antigravity to switch between Live, Overview (including settings), Requests, and Sessions. |
+| `gpt_ctl` | `gempt_ctl` | `status`, `steer`, `interrupt`, or `reply` to `ask_gemini`. Terminal single-run status returns a compact receipt. Set `full: true` for the full `msg`. Open [GemPT](sidecar://gempt/gempt_live/) in Antigravity to switch between Live, Overview (including settings), Requests, and Sessions. |
 
 For new MCP threads, GemPT uses the current Gemini family. Pass `gemini_family` when you know it. Receipts report `paired:<family>` for a pairing or `mcp` when an unknown family uses the default model. Explicit `tier` values remain supported for legacy scripts.
 

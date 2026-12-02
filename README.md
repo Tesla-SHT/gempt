@@ -88,7 +88,7 @@ gempt init --non-interactive
 | --- | --- | --- |
 | `gpt_run` | `gempt_run` | 异步 Codex 仓库任务。传 `goal`、`cwd`，用 `access="inspect"` 只读调查或 `access="change"` 改代码。多路并发改同一 Git 仓库时传 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 建独立 worktree；只读 `inspect` 禁止使用 `share`）。 |
 | `gpt_ask` | `gempt_ask` | 同步咨询。传 `goal`，可选 `cwd`、`file_paths` 与 `session_id`。整理日志或摘要时传 `tier="chore"`。 |
-| `gpt_ctl` | `gempt_ctl` | 状态查询、转向、中止或回复 `ask_gemini`（`action="status"|"steer"|"interrupt"|"reply"`）。在 Antigravity 打开 [GemPT](sidecar://gempt/gempt_live/) 侧栏，可切换至概览（含设置）、请求或会话。 |
+| `gpt_ctl` | `gempt_ctl` | 状态查询、转向、中止或回复 `ask_gemini`（`action="status"|"steer"|"interrupt"|"reply"`）。单任务结束后默认返回精简回执，设置 `full: true` 可读取完整 `msg`。在 Antigravity 打开 [GemPT](sidecar://gempt/gempt_live/) 侧栏，可切换至概览（含设置）、请求或会话。 |
 
 `gpt_run` 返回 `run_id`、`session_id` 和 `wait_command`。原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 后台执行返回的 `wait_command` 等待系统唤醒（终端手动等待可用 `gempt-wait <run_id>`、`gempt-wait id1,id2` 或 `gempt-wait --all id1,id2`）。续聊传 `session_id`。失败返工省略 `session_id` 开新线程。
 

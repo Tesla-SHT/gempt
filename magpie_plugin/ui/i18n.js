@@ -182,6 +182,8 @@ const english = {
   "6 小时内未缓存 Token 占比": "Fresh token share · Last 6 hours",
   "今天未缓存 Token 占比": "Fresh token share · Today",
   "近 24h 未缓存 Token 占比": "Fresh token share · Last 24 hours",
+  "当前会话未缓存 Token 占比": "Fresh token share · Session",
+  "全局 · {0}": "Global · {0}",
   "近 7 天未缓存 Token 占比": "Fresh token share · Last 7 days",
   "思考：关": "Reasoning off",
   "思考：极低": "Minimal reasoning",

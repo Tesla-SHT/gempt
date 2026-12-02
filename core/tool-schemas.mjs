@@ -52,6 +52,7 @@ export const TOOLS = [
       action: { type: 'string', enum: ['status', 'steer', 'interrupt', 'reply', 'restart_server'], default: 'status',
         description: 'Control action (default: status).' },
       force: { type: 'boolean', description: 'Restart the Codex service with active runs (restart_server only).' },
+      full: { type: 'boolean', default: false, description: 'Return the untruncated msg for single-run status. Terminal receipts are compact by default.' },
       run_id: { type: 'string', pattern: '^[0-9a-f]{32}$' },
       message: { type: 'string', description: 'Steering message (steer) or answer text (reply).' },
       call_id: { type: 'string', description: 'Pending ask_gemini call_id (reply only).' },

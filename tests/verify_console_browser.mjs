@@ -401,8 +401,9 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
 
   if (process.argv.includes('--work-split')) {
     for (const [width, height] of [[1440, 900], [390, 844]]) {
-      await open(standaloneUrl, width, height, false);
+      await open(`${standaloneUrl}&conversationId=${host}`, width, height, false);
       await until(() => evaluate("return !$('token-ratio-card')?.hidden && $('work-options')?.children.length === 4 && parseFloat($('token-ratio-gpt-bar').style.width) > 0;"), 'fresh token ratio and four modes');
+      assert.ok(await evaluate("return $('token-ratio-title').textContent.includes('当前会话') && !$('token-ratio-rolling').hidden && $('token-ratio-rolling').textContent.includes('24h');"));
       await evaluate("$('work-label').scrollIntoView({block:'start'});");
       assert.ok(await evaluate("return [$('work-options'), $('token-ratio-card')].every(el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; });"));
       await shot(`ui-${width}`);
@@ -872,7 +873,7 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
     assert.equal(await evaluate("return document.activeElement.id;"), 'agy-install-link');
     assert.equal(await evaluate("return $('agy-install-link').href;"), new URL(standaloneUrl).origin + '/');
     await evaluate("document.querySelector('[data-ratio-range=\"7d\"]').click();");
-    await until(() => evaluate("return $('token-ratio-title').textContent.includes('7 天') && !$('token-ratio-card').hidden;"), 'native token range change');
+    await until(() => evaluate("return $('token-ratio-rolling').textContent.includes('7 天') && !$('token-ratio-rolling').hidden;"), 'native rolling token range change');
     await saveTimeout(1800);
     await shot('agy-native-console-dark');
     for (const tab of ['requests', 'sessions']) {

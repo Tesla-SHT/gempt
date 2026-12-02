@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
-import { DEFAULT_WORK_SPLIT, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
+import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { isValidSessionId } from './state.mjs';
 import { normalizeUsage } from './token-usage.mjs';
 
@@ -76,10 +76,11 @@ function addConsult(tokens, session, host) {
 }
 
 export function readHostFreshRatio(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
-  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, profile } = {}) {
+  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, configPath, profile } = {}) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
-    addTranscript(tokens, transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')), conversationId);
+    const boundPath = !transcriptPath && configPath && readJsonSafe(hookStatePath(configPath, conversationId))?.transcript_path;
+    addTranscript(tokens, transcriptPath || boundPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')), conversationId);
     const sessions = resolveSessionsDir(sessionsDir);
     const runs = join(sessions, 'runs');
     for (const entry of entries(runs)) {
