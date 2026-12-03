@@ -1891,19 +1891,76 @@ test('automatic exec continuation matches host, directory, CLI and model, honors
   assert.equal(second.codex_thread_id, first.codex_thread_id);
   assert.equal(second.sandbox, 'workspace-write');
   const third = await run();
-  assert.notEqual(third.session_id, second.session_id);
+  assert.equal(third.session_id, second.session_id);
   const fresh = await run({ fresh: true });
   assert.notEqual(fresh.session_id, third.session_id);
-  assert.equal((await run()).session_id, fresh.session_id);
-  const expired = { ...third, finished_at: new Date(Date.now() - 301_000).toISOString() };
-  state(f, expired.run_id, expired);
+  const freshFollowup = await run();
+  assert.equal(freshFollowup.session_id, fresh.session_id);
+  for (const previous of [third, freshFollowup]) {
+    state(f, previous.run_id, { ...previous, finished_at: new Date(Date.now() - 301_000).toISOString() });
+  }
   const next = await run();
   assert.notEqual(next.session_id, third.session_id);
+  assert.notEqual(next.session_id, fresh.session_id);
   const file = join(f.sessionsDir, `${next.session_id}.json`);
   const session = JSON.parse(readFileSync(file));
   writeFileSync(file, JSON.stringify({ ...session, cli: 'opencode' }));
   state(f, next.run_id, { ...next, cli: 'opencode' });
   assert.notEqual((await run({ cli: 'codex' })).session_id, next.session_id);
+});
+
+test('Codex warm reuse prefers the latest request context and recovers legacy usage conservatively', async (t) => {
+  const f = fixture(t);
+  const controls = {};
+  await appFixture(t, f, controls);
+  const usage = (inputTokens, outputTokens) => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens });
+  const small = { total: usage(500_000, 5_000), last: usage(44_000, 1_000) };
+  const large = { total: usage(500_000, 5_000), last: usage(119_000, 2_000) };
+  const run = async (host, samples) => {
+    controls.usage = samples;
+    const result = await dispatchRun({ goal: 'Continue the work', cwd: f.cwd, host_conversation_id: host, cli: 'codex' },
+      { ...f, waitSec: 5, returnRecord: true });
+    assert.equal(result.state, 'finished', result.error);
+    return result;
+  };
+  const withoutContext = (record, keepJournal) => {
+    const sessionFile = join(f.sessionsDir, `${record.session_id}.json`);
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'));
+    delete Object.values(session.turn_details).at(-1).context_tokens;
+    writeFileSync(sessionFile, JSON.stringify(session));
+    delete record.progress.context_tokens;
+    state(f, record.run_id, record);
+    if (!keepJournal) rmSync(join(runDirectory(record.run_id, f.sessionsDir), 'events.jsonl'));
+  };
+
+  const warm = await run('warm-small', [{ total: usage(400_000, 3_000), last: usage(127_000, 1_000) }, small]);
+  assert.equal(warm.progress.context_tokens, 45_000);
+  assert.equal(warm.result.usage.input_tokens, 500_000);
+  const session = JSON.parse(readFileSync(join(f.sessionsDir, `${warm.session_id}.json`), 'utf8'));
+  assert.equal(Object.values(session.turn_details).at(-1).context_tokens, 45_000);
+  assert.equal((await run('warm-small', [small])).session_id, warm.session_id);
+
+  const oversized = await run('warm-large', [small, large]);
+  assert.equal(oversized.progress.context_tokens, 121_000);
+  assert.notEqual((await run('warm-large', [small])).session_id, oversized.session_id);
+
+  const saturated = await run('warm-saturated', [small, {
+    modelContextWindow: 258_400, total: { ...usage(0, 0), totalTokens: 258_400 },
+    last: { ...usage(0, 0), totalTokens: 20_000 },
+  }]);
+  assert.equal(saturated.progress.context_tokens, undefined);
+  assert.notEqual((await run('warm-saturated', [small])).session_id, saturated.session_id);
+
+  for (const [host, sample, keepJournal, shouldReuse] of [
+    ['legacy-journal-small', small, true, true],
+    ['legacy-journal-large', large, true, false],
+    ['legacy-billed-small', { total: small.last, last: small.last }, false, true],
+    ['legacy-billed-large', small, false, false],
+  ]) {
+    const previous = await run(host, [sample]);
+    withoutContext(previous, keepJournal);
+    assert.equal((await run(host, [small])).session_id === previous.session_id, shouldReuse, host);
+  }
 });
 
 test('simultaneous implicit dispatch claims a warm session once and skips an unconfirmed turn', async (t) => {
