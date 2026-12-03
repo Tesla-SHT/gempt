@@ -537,12 +537,13 @@ function projectReferences(view, sourceSeq, memberName = (name) => name) {
   return { ...view, json };
 }
 
-async function hybridSnapshot(native, context, args, options) {
+async function hybridSnapshot(native, context, args, options, includeActiveCounts = false) {
   const { sessionsDir, roots, scope } = context;
   const id = nativeSwarmId(native.id);
   const ids = new Set([native.id, ...native.members.map(({ conversationId }) => conversationId).filter(Boolean)]);
   const query = { sessionsDir, scope: 'all', inScope: (swarm) => swarmInScope(swarm, roots) };
-  const { swarms } = swarmDbExists(sessionsDir) ? await readSwarmSnapshot({ ...query, swarmId: id }) : { swarms: [] };
+  const { swarms } = swarmDbExists(sessionsDir)
+    ? await readSwarmSnapshot({ ...query, swarmId: id, includeActiveCounts }) : { swarms: [] };
   const relevant = swarms.filter((swarm) => ids.has(swarm.host_conversation_id));
   const related = new Map(relevant.map((swarm) => [swarm.id, swarm]));
   const external = (await Promise.all(relevant.sort((a, b) => a.id.localeCompare(b.id))
@@ -736,7 +737,7 @@ function validTimeline(messages, key, expected) {
     (expected === undefined || count === expected) && key === timelineKey(messages, count);
 }
 
-async function scopedSnapshot(args, options) {
+async function scopedSnapshot(args, options, { includeActiveCounts = false } = {}) {
   const sessionsDir = resolveSessions(options);
   const roots = workspaceScope(options);
   const conversationId = options.conversationId === undefined ? (args.conversationId ?? null) : options.conversationId;
@@ -746,10 +747,10 @@ async function scopedSnapshot(args, options) {
   const host = conversationId ?? (options.conversationId === undefined
     ? nativeId || readHostContext(options.configPath, options.root).conversation_id : null);
   const native = readNativeSwarm(host, options);
-  const fused = native && await hybridSnapshot(native, { ...context, conversationId: host }, args, options);
+  const fused = native && await hybridSnapshot(native, { ...context, conversationId: host }, args, options, includeActiveCounts);
   if (fused && !fused.other) return fused;
   if (!swarmDbExists(sessionsDir)) return { ...context, swarms: fused?.swarms || [] };
-  const snapshot = await readSwarmSnapshot({ sessionsDir, scope, conversationId, swarmId: args.swarm_id,
+  const snapshot = await readSwarmSnapshot({ sessionsDir, scope, conversationId, swarmId: args.swarm_id, includeActiveCounts,
     inScope: (swarm) => swarmInScope(swarm, roots) });
   if (snapshot.forbidden) throw forbidden();
   return { ...snapshot, ...context, ...(fused && { swarms: fused.swarms }) };
@@ -927,7 +928,7 @@ function pinnedBefore(snapshot, view, frameLists, boundary, messages) {
 }
 
 async function getSnapshot(args, options) {
-  const snap = await scopedSnapshot(args, options);
+  const snap = await scopedSnapshot(args, options, { includeActiveCounts: true });
   if (!snap.swarm) return { ok: true, empty: true, unchanged: false, mode: 'empty', reset: false,
     swarm_id: null, swarm: null, self: null, head: 0, members: [], messages: [], swarms: snap.swarms, conversationId: snap.conversationId };
   const { view, narrator, narratorState } = viewFiles(snap);

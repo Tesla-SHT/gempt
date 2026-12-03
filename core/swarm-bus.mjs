@@ -1211,8 +1211,12 @@ export async function getSwarmOverview(swarmId, { messageLimit = 20, analytics =
 
 // Board rows come from one SQLite transaction. Run journals and narrator
 // files are projected separately and cannot change the board cursor.
-function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () => true }) {
-  const swarms = conn.all('SELECT * FROM swarms ORDER BY updated_at DESC, id').map(formatSwarm).filter(inScope);
+function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () => true, includeActiveCounts = false }) {
+  const activeCount = includeActiveCounts ? `, (SELECT COUNT(*) FROM roster WHERE swarm_id = swarms.id
+    AND name != 'coordinator' AND state IN ('working', 'waiting_reply')) AS active_workers` : '';
+  const swarms = conn.all(`SELECT swarms.*${activeCount} FROM swarms ORDER BY updated_at DESC, id`).map((row) => ({
+    ...formatSwarm(row), ...(includeActiveCounts && { counts: { active: row.active_workers } }),
+  })).filter(inScope);
   const owned = (swarm) => conversationId && swarm.host_conversation_id === conversationId;
   const memberNames = new Map(conversationId ? conn.all(
     "SELECT swarm_id, name FROM roster WHERE session_id = ? AND state != 'killed' ORDER BY name DESC", conversationId)

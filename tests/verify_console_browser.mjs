@@ -257,9 +257,11 @@ async function seedSwarm(compact) {
     from: 'coordinator', kind: 'brief',
     text: '@frontend 实现 Swarm 总览与消息板，@reviewer 核对窄屏布局。',
   }, { sessionsDir });
+  const screenshot = join(cwd, 'worktree', 'swarm.png');
+  writeFileSync(screenshot, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAs2p71EAAAAASUVORK5CYII=', 'base64'));
   await postBoardMessage(swarmId, {
     from: 'frontend', kind: 'question',
-    text: '@coordinator 面板初版已完成，暗黑主题对比度是否满意？\nScreenshot: worktree/note.md | Swarm 面板草图',
+    text: `@coordinator 面板初版已完成，暗黑主题对比度是否满意？\nScreenshot: ${screenshot} | Swarm 面板草图`,
   }, { sessionsDir });
 }
 
@@ -847,21 +849,21 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   await until(() => evaluate("return !$('live-panel').hidden && !$('detail-bar').hidden;"), 'Magpie session list to Live');
   await click('tab-swarm');
   await until(() => evaluate("return !$('swarm-panel').hidden && $('swarm-title').textContent === 'Swarm 工作台验收' && document.querySelectorAll('#swarm-threads .swarm-card').length === 2;"), 'Magpie Swarm Workbench overview');
-  assert.equal(await evaluate("return $('swarm-tab-badge').textContent;"), '1');
+  assert.equal(await evaluate("return !$('swarm-tab-badge').hidden && $('swarm-tab-badge').textContent;"), '1');
   assert.equal(await evaluate("return document.querySelectorAll('#swarm-screenshots-list .swarm-shot-item').length;"), 1);
   await shot('magpie-swarm-overview-dark');
   await click('swarm-subtab-board');
   await until(() => evaluate("return !$('swarm-view-board').hidden && document.querySelectorAll('#swarm-board-feed .swarm-msg').length === 2;"), 'Magpie Swarm board feed');
   assert.ok(await evaluate("return document.querySelectorAll('#swarm-board-feed .swarm-mention').length >= 3;"));
-  await evaluate("document.querySelector('#swarm-board-feed .swarm-reply-btn').click();");
+  await evaluate(`document.querySelector('#swarm-board-feed [data-from="frontend"] .swarm-reply-btn').click();`);
   assert.equal(await evaluate("return $('swarm-composer-input').value;"), '@frontend ');
   await evaluate("$('swarm-composer-input').value = '@frontend 对比度很清晰，继续！'; $('swarm-composer-input').dispatchEvent(new Event('input')); $('swarm-composer-send').click();");
   await until(() => evaluate("return document.querySelectorAll('#swarm-board-feed .swarm-msg').length === 3 && $('swarm-composer-status').textContent.includes('已发送 #3');"), 'Magpie Swarm human post routes reply');
   assert.match(JSON.parse(readFileSync(join(runDirectory(swarmWorkerRunId, sessionsDir), 'tool_replies', 'ask_swarm_1.json'), 'utf8')).answer, /对比度很清晰/);
   await shot('magpie-swarm-board-dark');
-  await click('swarm-subtab-overview');
-  await until(() => evaluate("return document.querySelector('[data-worker=\"reviewer\"] [data-worker-action=\"stream\"]') !== null;"), 'Swarm worker stream button');
-  await evaluate("document.querySelector('[data-worker=\"reviewer\"] [data-worker-action=\"stream\"]').click();");
+  await click('swarm-subtab-members');
+  await until(() => evaluate("return !!document.querySelector('[data-worker=\"reviewer\"] .sw-member-link')?.checkVisibility();"), 'Swarm worker stream button');
+  await evaluate("document.querySelector('[data-worker=\"reviewer\"] .sw-member-link').click();");
   await until(() => evaluate("return !$('live-panel').hidden && $('detail-title').textContent === '较早轮次';"), 'Swarm worker jumps to Live stream');
   rmSync(join(runPath, 'tool_replies', 'ask_1.json'), { force: true });
   await open(standaloneUrl + '#live/' + runId, 360, 820, false);
@@ -987,7 +989,8 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
         await until(() => evaluate("return $('gateway-result').textContent.includes('4 models');"), 'English probe result');
         assert.equal(await evaluate("return [...document.querySelectorAll('.app-tabs button')].map(x => (x.querySelector('.tab-label') || x).textContent).join('|');"), 'Live|Swarm|Overview|Requests|Sessions');
         assert.equal(await evaluate("return document.querySelector('#advanced-settings summary').textContent;"), 'Connection & Advanced Settings');
-        assert.match(await evaluate("return $('work-detail').textContent;"), /GPT handles substantive tasks/);
+        assert.equal(await evaluate("return $('work-options').querySelector('input:checked').value;"), 'delegate');
+        assert.match(await evaluate("return $('work-detail').textContent;"), /GPT handles workspace discovery, writes, commands and worker handoffs/);
       }
       assert.equal(await evaluate("return $('agy-install-link').textContent;"),
         language === 'zh' ? '重新安装 / 修复（独立控制台）' : 'Reinstall / repair (standalone console)');
