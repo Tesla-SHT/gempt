@@ -68,7 +68,7 @@ gempt init --non-interactive
 
 Then verify in Antigravity:
 1. Consultation: `gpt_ask(goal="Reply with OK")`
-2. Read-only delegation: `gpt_run(goal="Summarize repository layout", cwd="/path/to/repo", access="inspect")`, then execute the returned `wait_command` via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)`.
+2. Read-only delegation: `gpt_run(goal="Summarize repository layout", cwd="/path/to/repo", access="inspect")`, then execute the returned `wait_command` via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)`.
 
 ## MCP Tools
 

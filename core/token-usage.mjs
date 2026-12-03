@@ -39,6 +39,10 @@ export function normalizeUsage(raw = {}) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => Number.isSafeInteger(value) && value >= 0));
 }
 
+export function codexRequestContextTokens(lastUsage) {
+  return lastUsage.input_tokens > 0 && lastUsage.total_tokens >= lastUsage.input_tokens ? lastUsage.total_tokens : undefined;
+}
+
 export function cacheHitRatio(usage) {
   return usage.input_tokens > 0 && usage.cached_input_tokens != null
     ? Math.min(1, usage.cached_input_tokens / usage.input_tokens) : null;

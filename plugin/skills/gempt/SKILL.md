@@ -100,7 +100,7 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ## 4. AI-to-AI Steering & Review Loop（内部纠偏闭环）
 
-1. `gpt_run` 或 `gpt_swarm` 返回 `wait_command` 时，原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 后台等待唤醒。等待心跳在 stderr，stdout 返回 JSON。等待结果给出 `reply_command` 时，替换 `<answer>` 并执行，再运行等待命令。工具回复可用 `gempt reply-tool RUN_ID CALL_ID "答复"`、`gempt reply-tool RUN_ID CALL_ID --text "答复"`（`--message` 同义），或用 `-` 从 stdin 读取原文。只有一个待回复工具调用时可省略 `CALL_ID`，使用 `gempt reply-tool RUN_ID --text "答复"`。也可用 `gpt_ctl` 的 `action="reply"` 接续原回合。
+1. `gpt_run` 的 `wait_command` 原样通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)` 后台等待唤醒，`--board` 按上节等待。等待心跳在 stderr，stdout 返回 JSON。等待结果给出 `reply_command` 时，替换 `<answer>` 并执行，再运行等待命令。工具回复可用 `gempt reply-tool RUN_ID CALL_ID "答复"`、`gempt reply-tool RUN_ID CALL_ID --text "答复"`（`--message` 同义），或用 `-` 从 stdin 读取原文。只有一个待回复工具调用时可省略 `CALL_ID`，使用 `gempt reply-tool RUN_ID --text "答复"`。也可用 `gpt_ctl` 的 `action="reply"` 接续原回合。
    - 核对实际文件、命令和结果。证据不足时安排有针对性的独立复核。
 2. **发现漏项、逻辑漏洞或测试未过**：
    - 不要把半成品甩给人类；带着具体技术证据和返回的 `session_id` 继续追问/返工。

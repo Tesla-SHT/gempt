@@ -31,6 +31,7 @@ export { EXEC_TIMEOUT_MIN_SEC, EXEC_TIMEOUT_MAX_SEC, validateExecTimeoutSec } fr
 export const UNCONFIRMED_HOLD_MS = 30 * 60 * 1000;
 const STARTUP_GRACE_MS = 60_000;
 const WARM_SESSION_TTL_MS = 5 * 60_000;
+const WARM_SESSION_CONTEXT_LIMIT = 120_000;
 const RECEIPT_BYTES = 6144;
 const pending = (state) => state === 'queued' || state === 'running';
 const workerPath = fileURLToPath(new URL('../magpie_plugin/lib/exec-worker.mjs', import.meta.url));
@@ -175,6 +176,9 @@ function applyTerminal(record, turn, evidence = {}) {
   record.waiting_since = record.pending_tool_call = null;
   delete record.pending_tool_calls;
   record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
+  if (record.transport === 'app-server' && evidence.contextTokens !== undefined) {
+    record.progress.context_tokens = evidence.contextTokens;
+  }
   if (record.state === 'finished') {
     const text = turn.items?.filter((item) => item.type === 'agentMessage').map((item) => item.text).filter(Boolean).join('\n\n')
       || turn.text || evidence.text || record.result?.text || record.progress.last_message || '';
@@ -743,7 +747,7 @@ function recentExecRuns(sessions, hostId, cwd) {
     .sort((left, right) => Date.parse(right.finished_at) - Date.parse(left.finished_at));
 }
 
-function canReuseSession(session, run, target, workSplit, allowUpgrade) {
+function canReuseSession(session, run, target, workSplit, allowUpgrade, sessionsDir) {
   if (!session || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
       || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
       || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
@@ -754,15 +758,22 @@ function canReuseSession(session, run, target, workSplit, allowUpgrade) {
   if (!target.unrestrictedInspect && session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
   if (!target.unrestrictedInspect && session.sandbox === 'read-only' && target.sandbox !== 'read-only' && !allowUpgrade) return false;
   const turns = Object.values(session.turn_details || {});
-  if (turns.at(-1)?.run_id !== run.run_id) return false;
+  const latest = turns.at(-1);
+  if (latest?.run_id !== run.run_id || turns.some(turn => turn?.host_conversation_id !== run.host_conversation_id)) return false;
+  const contextTokens = latest.context_tokens ?? run.progress?.context_tokens;
+  if (Number.isSafeInteger(contextTokens) && contextTokens > 0) return contextTokens < WARM_SESSION_CONTEXT_LIMIT;
   let tokens = 0;
   for (const turn of turns) {
-    if (turn?.host_conversation_id !== run.host_conversation_id) return false;
-    const count = normalizeUsage(turn.usage || {}).total_tokens;
-    if (count === undefined) return false;
-    tokens += count;
+    tokens += normalizeUsage(turn.usage || {}).total_tokens ?? Infinity;
+    if (tokens >= WARM_SESSION_CONTEXT_LIMIT) break;
   }
-  return tokens < 120_000;
+  if (tokens < WARM_SESSION_CONTEXT_LIMIT) return true;
+  if (run.transport !== 'app-server') return false;
+  try {
+    return journalEvidence(run, runDirectory(run.run_id, sessionsDir)).contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  } catch {
+    return false;
+  }
 }
 
 export async function dispatchRun(args, {
@@ -844,7 +855,7 @@ export async function dispatchRun(args, {
       const raw = readJsonSafe(config);
       const cfg = resolveEffectiveConfig(raw, policyHost);
       const workSplit = getWorkSplit(cfg);
-      if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative)) return false;
+      if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions)) return false;
       if (resume) {
         const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
         if (busy) {

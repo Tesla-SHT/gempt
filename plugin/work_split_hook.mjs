@@ -263,7 +263,7 @@ function externalReadSegment(segment, outside) {
 
 const reviewRoute = 'For 1–5 known files use synchronous gpt_ask(file_paths). Use gpt_run(access="inspect", workspace="inherit") only for purely read-only reviews or audits where no edits or test runs are expected, including large repos, call chains across >2–3 files, long logs or ledgers. Request compact findings with file:line references.';
 const changeRoute = 'For balanced/delegate tasks that may edit files or run tests/commands, dispatch gpt_run(access="change", workspace="inherit") directly so one worker investigates, edits and verifies.';
-const waitHint = 'Run the returned gempt-wait command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600).';
+const waitHint = 'Run gpt_run wait_command via run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800).';
 const milestones = [120, 200, 280];
 const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
 const assistBanner = `${reviewRoute} Reserve the one read-only gpt_run per user turn (access="inspect", workspace="inherit") for large-input exploration. Gemini leads implementation.`;
@@ -729,7 +729,10 @@ export async function handle(payload) {
       if (ratio && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
         state.fresh_note_shown = true;
         const advice = ordinary === 'assist' && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
-        result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).${advice} Never dispatch solely to pad metrics.`));
+        result.push({ systemMessage: {
+          systemMessage: `[GemPT] This conversation's GPT fresh share status: ${ratio.status}.${advice} Never dispatch solely to pad metrics.`,
+          metadata: { user_markdown: `[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).` },
+        } });
       }
     }
     return result;

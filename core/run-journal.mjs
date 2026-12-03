@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { normalizeUsage } from './token-usage.mjs';
+import { codexRequestContextTokens, normalizeUsage } from './token-usage.mjs';
 
 import { atomicJson } from './state.mjs';
 
@@ -56,6 +56,7 @@ export function turnEvidence(file, threadId, turnId) {
   const messages = new Map();
   let terminal;
   let usage;
+  let contextTokens;
   let fd;
   try {
     fd = openSync(file, 'r');
@@ -63,7 +64,10 @@ export function turnEvidence(file, threadId, turnId) {
       if ((threadId && params?.threadId !== threadId) || (params?.turnId ?? params?.turn?.id) !== turnId) return;
       if (method === 'turn/completed' && params.turn?.id === turnId) terminal = params.turn;
       if (method === 'thread/tokenUsage/updated') {
-        const tokens = runUsage || normalizeUsage(params?.tokenUsage?.last || params?.tokenUsage?.total || {});
+        const last = params?.tokenUsage?.last;
+        const lastUsage = normalizeUsage(last || {});
+        contextTokens = codexRequestContextTokens(lastUsage);
+        const tokens = runUsage || (last ? lastUsage : normalizeUsage(params?.tokenUsage?.total || {}));
         if (Object.keys(tokens).length) usage = tokens;
       }
       if (method === 'item/completed' && params.item?.type === 'agentMessage') {
@@ -77,5 +81,5 @@ export function turnEvidence(file, threadId, turnId) {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  return { terminal, text: [...messages.values()].filter(Boolean).join('\n\n'), usage };
+  return { terminal, text: [...messages.values()].filter(Boolean).join('\n\n'), usage, contextTokens };
 }

@@ -2,7 +2,7 @@ import { controlResident } from './app-server-control.mjs';
 import { commandAclMonitor } from './codex-diagnostics.mjs';
 import { deadlineForTimeout, scheduleTimeout } from '../../core/timeout.mjs';
 import { getBoardMcpSpec, TurnInterrupted } from '../../core/runners/journal.mjs';
-import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
+import { cacheHitRatio, codexRequestContextTokens, normalizeUsage } from '../../core/token-usage.mjs';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -227,6 +227,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (acceptTurn && related && sameTurn && method === 'thread/tokenUsage/updated') {
       const last = normalizeUsage(params.tokenUsage.last);
       const total = normalizeUsage(params.tokenUsage.total);
+      progress.context_tokens = codexRequestContextTokens(last);
       if (Object.keys(total).length) {
         // Codex totals are thread-wide. Exclude history already charged to a parent or earlier turn.
         usageBaseline ??= Object.fromEntries(Object.entries(total).map(([key, value]) =>
@@ -362,7 +363,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       nativeSessionId: record.native_session_id, transport: record.transport, appliedEffort: record.applied_effort,
       appliedReadOnly: record.applied_read_only, runtimeCapabilities: record.runtime_capabilities,
       boardToolMode: record.board_tool_mode, boardToolErrors,
-      text, elapsedSec: (Date.now() - start) / 1000, commands: [...commands.values()], usage };
+      text, elapsedSec: (Date.now() - start) / 1000, commands: [...commands.values()], usage,
+      contextTokens: progress.context_tokens };
   }
 
   save(true);

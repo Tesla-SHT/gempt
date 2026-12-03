@@ -50,7 +50,7 @@ const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
   assert.equal(createHash('sha256').update(contract).digest('hex'), '37b6bce18c0151009905e186393bcd368726d3ae028e9cdae61a908172818baf');
-  const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500)', "workspace='share'", 'gempt-wait --full <run_id>'],
+  const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {
     for (const hint of hints[name] ?? []) assert.ok(description.includes(hint), `${name} missing ${hint}`);
@@ -235,7 +235,7 @@ test('Node hook emits entry banners and one user-only alert per context mileston
       assert.match(banner, /balanced\/delegate tasks.*gpt_run\(access="change", workspace="inherit"\).*investigates, edits and verifies/);
       assert.match(banner, /gpt_run\(access="inspect", workspace="inherit"\) only for purely read-only reviews or audits where no edits or test runs are expected/);
       assert.match(banner, /one worker through investigation, edits and tests.*2–3 workers only for independent parallel modules or a high-risk independent verifier/);
-      assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
+      assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=1800/);
       if (expected === 'delegate') {
         assert.match(banner, /0 workspace reads, writes, or non-metadata commands per turn/);
       } else {
@@ -380,7 +380,7 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   set('balanced');
   assert.match(edit().reason, /unhealthy.*restart_server/);
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
-  assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+  assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
   assert.doesNotMatch(edit().reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
   assert.equal(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(15)).decision, 'allow');
   assert.match(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(16)).reason, /Write Gate/);
@@ -398,7 +398,7 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   for (const profile of ['delegate', 'gpt', 'gpt_first']) {
     set(profile);
     const turn = { lastUserInput: profile };
-    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
     assert.doesNotMatch(edit(undefined, undefined, turn).reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
     assert.equal(allow('run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag' }, turn).decision, 'allow');
     for (const file of ['README.md', 'config.json', '.env', 'LICENSE']) assert.equal(edit(join(f.cwd, file), '', turn).decision, 'deny');
@@ -629,7 +629,9 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   receipt('b', 'other-host', 500_000);
   assert.doesNotMatch(JSON.stringify(invoke(2, 0)), /fresh share/);
   transcript(18_000);
-  assert.match(invoke(2, 1).injectSteps[0].systemMessage.systemMessage, /10% \(on_target, target 15%\).*Never dispatch solely to pad metrics/);
+  const onTarget = invoke(2, 1).injectSteps[0].systemMessage;
+  assert.match(onTarget.systemMessage, /on_target.*Never dispatch solely to pad metrics/);
+  assert.match(onTarget.metadata.user_markdown, /10% \(on_target, target 15%\)/);
   writeFileSync(join(f.root, 'usage.jsonl'), JSON.stringify({ t: Date.now(), model: 'gpt', in: 80_000 }) + '\n');
   const api = async conversationId => (await dispatchPageApi({ method: 'GET', url: new URL('http://localhost/api/token-ratio') },
     { ...f, conversationId, magpieConfigDir: f.root })).body;
@@ -642,11 +644,22 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   assert.equal(current.actual_gpt_share, rolling.actual_gpt_share);
   assert.deepEqual(invoke(2, 3), {});
   transcript(38_000);
-  assert.match(invoke(8, 0).injectSteps[0].systemMessage.systemMessage, /5% \(under_target/);
+  const underTarget = invoke(8, 0).injectSteps[0].systemMessage;
+  assert.match(underTarget.systemMessage, /under_target/);
+  assert.match(underTarget.metadata.user_markdown, /5% \(under_target, target 15%\)/);
   assert.equal((await api('ratio-host')).session.actual_gpt_share, 5);
   receipt('a', 'ratio-host', 38_000);
   assert.deepEqual(invoke(8, 1), {});
-  assert.match(invoke(15, 0).injectSteps[0].systemMessage.systemMessage, /50% \(over_target/);
+  const overTarget = invoke(15, 0).injectSteps[0].systemMessage;
+  assert.match(overTarget.systemMessage, /over_target.*Keep consults compact.*Never dispatch solely to pad metrics/);
+  assert.match(overTarget.metadata.user_markdown, /50% \(over_target, target 15%\)/);
+  assert.doesNotMatch(onTarget.systemMessage + underTarget.systemMessage + overTarget.systemMessage, /\d+(?:\.\d+)?%/);
+
+  receipt('a', 'ratio-host', 50_800);
+  const stillOverTarget = invoke(20, 0).injectSteps[0].systemMessage;
+  assert.equal(stillOverTarget.systemMessage, overTarget.systemMessage);
+  assert.match(stillOverTarget.metadata.user_markdown, /57\.2% \(over_target, target 15%\)/);
+  assert.deepEqual(invoke(20, 1), {});
 });
 
 test('Node hook resets delegate counters cleanly when the user turn changes', (t) => {
@@ -1940,19 +1953,76 @@ test('automatic exec continuation matches host, directory, CLI and model, honors
   assert.equal(second.codex_thread_id, first.codex_thread_id);
   assert.equal(second.sandbox, 'workspace-write');
   const third = await run();
-  assert.notEqual(third.session_id, second.session_id);
+  assert.equal(third.session_id, second.session_id);
   const fresh = await run({ fresh: true });
   assert.notEqual(fresh.session_id, third.session_id);
-  assert.equal((await run()).session_id, fresh.session_id);
-  const expired = { ...third, finished_at: new Date(Date.now() - 301_000).toISOString() };
-  state(f, expired.run_id, expired);
+  const freshFollowup = await run();
+  assert.equal(freshFollowup.session_id, fresh.session_id);
+  for (const previous of [third, freshFollowup]) {
+    state(f, previous.run_id, { ...previous, finished_at: new Date(Date.now() - 301_000).toISOString() });
+  }
   const next = await run();
   assert.notEqual(next.session_id, third.session_id);
+  assert.notEqual(next.session_id, fresh.session_id);
   const file = join(f.sessionsDir, `${next.session_id}.json`);
   const session = JSON.parse(readFileSync(file));
   writeFileSync(file, JSON.stringify({ ...session, cli: 'opencode' }));
   state(f, next.run_id, { ...next, cli: 'opencode' });
   assert.notEqual((await run({ cli: 'codex' })).session_id, next.session_id);
+});
+
+test('Codex warm reuse prefers the latest request context and recovers legacy usage conservatively', async (t) => {
+  const f = fixture(t);
+  const controls = {};
+  await appFixture(t, f, controls);
+  const usage = (inputTokens, outputTokens) => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens });
+  const small = { total: usage(500_000, 5_000), last: usage(44_000, 1_000) };
+  const large = { total: usage(500_000, 5_000), last: usage(119_000, 2_000) };
+  const run = async (host, samples) => {
+    controls.usage = samples;
+    const result = await dispatchRun({ goal: 'Continue the work', cwd: f.cwd, host_conversation_id: host, cli: 'codex' },
+      { ...f, waitSec: 5, returnRecord: true });
+    assert.equal(result.state, 'finished', result.error);
+    return result;
+  };
+  const withoutContext = (record, keepJournal) => {
+    const sessionFile = join(f.sessionsDir, `${record.session_id}.json`);
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'));
+    delete Object.values(session.turn_details).at(-1).context_tokens;
+    writeFileSync(sessionFile, JSON.stringify(session));
+    delete record.progress.context_tokens;
+    state(f, record.run_id, record);
+    if (!keepJournal) rmSync(join(runDirectory(record.run_id, f.sessionsDir), 'events.jsonl'));
+  };
+
+  const warm = await run('warm-small', [{ total: usage(400_000, 3_000), last: usage(127_000, 1_000) }, small]);
+  assert.equal(warm.progress.context_tokens, 45_000);
+  assert.equal(warm.result.usage.input_tokens, 500_000);
+  const session = JSON.parse(readFileSync(join(f.sessionsDir, `${warm.session_id}.json`), 'utf8'));
+  assert.equal(Object.values(session.turn_details).at(-1).context_tokens, 45_000);
+  assert.equal((await run('warm-small', [small])).session_id, warm.session_id);
+
+  const oversized = await run('warm-large', [small, large]);
+  assert.equal(oversized.progress.context_tokens, 121_000);
+  assert.notEqual((await run('warm-large', [small])).session_id, oversized.session_id);
+
+  const saturated = await run('warm-saturated', [small, {
+    modelContextWindow: 258_400, total: { ...usage(0, 0), totalTokens: 258_400 },
+    last: { ...usage(0, 0), totalTokens: 20_000 },
+  }]);
+  assert.equal(saturated.progress.context_tokens, undefined);
+  assert.notEqual((await run('warm-saturated', [small])).session_id, saturated.session_id);
+
+  for (const [host, sample, keepJournal, shouldReuse] of [
+    ['legacy-journal-small', small, true, true],
+    ['legacy-journal-large', large, true, false],
+    ['legacy-billed-small', { total: small.last, last: small.last }, false, true],
+    ['legacy-billed-large', small, false, false],
+  ]) {
+    const previous = await run(host, [sample]);
+    withoutContext(previous, keepJournal);
+    assert.equal((await run(host, [small])).session_id === previous.session_id, shouldReuse, host);
+  }
 });
 
 test('simultaneous implicit dispatch claims a warm session once and skips an unconfirmed turn', async (t) => {
@@ -3338,6 +3408,29 @@ test('CLI prints exact usage and accepts status selectors and all reply forms', 
   assert.match(cli(['reply-tool', runId, 'call_a']).stderr, /Expected a reply body.*\nUsage: gempt reply-tool/);
   state(f, runId, { state: 'finished' });
   assert.match(cli(['reply-tool', runId, '--text', 'Late']).stderr, /no pending.*\nUsage: gempt reply-tool/);
+});
+
+test('ordinary wait exits for ready states and exited workers with default monitoring', async (t) => {
+  const f = fixture(t);
+  const waitScript = fileURLToPath(new URL('../core/wait.mjs', import.meta.url));
+  const cases = [
+    [{ state: 'finished' }, 'finished', 0],
+    [{ state: 'failed' }, 'failed', 1],
+    [{ state: 'interrupted' }, 'interrupted', 1],
+    [{ state: 'outcome_unknown', cli: 'codex', codex_thread_id: 'fixture-thread' }, 'outcome_unknown', 1],
+    [{ state: 'waiting_gemini' }, 'waiting_gemini', 0],
+    [{ source: 'magpie_exec', pid: 2147483000, cli: 'claude' }, 'failed', 1, 'worker_pid_exited'],
+  ];
+  await Promise.all(cases.map(async ([fields, expectedState, code, reason], index) => {
+    const id = String(index).repeat(32);
+    state(f, id, fields);
+    const result = await execFileAsync(process.execPath, [waitScript, id], { env: f.env, timeout: 4000 })
+      .then((output) => ({ ...output, code: 0 }), (error) => error);
+    assert.equal(result.code, code, `${expectedState}: ${result.stderr || result.message || ''}`);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.state, expectedState);
+    assert.equal(receipt.reason, reason);
+  }));
 });
 
 test('wait surfaces reply commands for a single run and returns early for pending asks in a batch', (t) => {

@@ -262,6 +262,40 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
   assert.equal(await failure.text(), 'rate limited');
   assert.equal(seen.at(-1).body, solo);
   assert.equal(seen.at(-1).headers.session_id, 'solo');
+  const textItem = (role, text) => ({ type: 'message', role, content: [{ type: 'input_text', text }] });
+  async function cold(id, { cwd = '/workspace', sandbox = 'read-only', mode = 'solo', tools = [],
+    model = 'm', previousResponse, history = [], requestKind = 'turn', mappedKey } = {}) {
+    const metadata = JSON.stringify({ session_id: id, thread_id: id, request_kind: requestKind, window_number: 0, sandbox_mode: sandbox });
+    const body = { model, store: false, instructions: 'base', tools, prompt_cache_key: id,
+      previous_response_id: previousResponse, client_metadata: { session_id: id, thread_id: id },
+      input: [textItem('developer', mode), textItem('developer', '<permissions instructions>\napproval never'),
+        textItem('user', '<environment_context>\n  <cwd>' + cwd + '</cwd>\n  <permission_profile type="managed"/>\n</environment_context>'),
+        ...history, textItem('user', 'task for ' + id)] };
+    body.input.forEach((item, index) => { item.id = id + '-msg-' + index; });
+    const headers = { 'session-id': id, 'thread-id': id, 'x-codex-window-id': id + ':0',
+      'x-codex-turn-metadata': metadata, originator: 'gempt' };
+    await (await post(JSON.stringify(body), headers)).text();
+    const received = seen.at(-1);
+    const parsed = JSON.parse(received.body);
+    assert.deepEqual(parsed, { ...JSON.parse(JSON.stringify(body)), prompt_cache_key: parsed.prompt_cache_key });
+    assert.equal(received.headers['session-id'], mappedKey ?? id);
+    for (const name of ['thread-id', 'x-codex-window-id', 'x-codex-turn-metadata']) assert.equal(received.headers[name], headers[name]);
+    return parsed.prompt_cache_key;
+  }
+  const coldKey = await cold('cold-a');
+  assert.match(coldKey, /^[a-f0-9]{64}$/);
+  assert.equal(await cold('cold-b'), coldKey);
+  for (const [id, overrides] of Object.entries({ cwd: { cwd: '/elsewhere' }, sandbox: { sandbox: 'workspace-write' },
+    mode: { mode: 'swarm' }, tools: { tools: [{ name: 'new-tool' }] }, model: { model: 'other' } })) {
+    assert.notEqual(await cold('cold-' + id, overrides), coldKey);
+  }
+  for (const [id, overrides] of Object.entries({ continuation: { previousResponse: 'resp_1' },
+    history: { history: [textItem('assistant', 'prior')] }, compact: { requestKind: 'compact' } })) {
+    assert.equal(await cold('cold-' + id, overrides), 'cold-' + id);
+  }
+  assert.equal((await register({ threadId: 'cold-b', model: 'm', resume: true })).status, 200);
+  assert.equal(await cold('cold-b'), 'cold-b');
+  assert.equal(await cold('a', { mappedKey: shared[0] }), shared[0]);
   for (const [path, cli, auth] of [['/messages', 'claude', { 'x-api-key': 'anthropic-test' }],
     ['/models/demo:generateContent', 'gemini', { 'x-goog-api-key': 'gemini-test' }],
     ['/responses', 'pi', {}]]) {
