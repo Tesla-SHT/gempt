@@ -618,3 +618,5 @@
     .swarm-header-actions { grid-column: 2; grid-row: 2; }
   }
 }
+
+.swarm-worker-row[data-helper], .sw-thread-member[data-helper] { margin-inline-start: 18px; }

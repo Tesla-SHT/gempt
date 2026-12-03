@@ -21,7 +21,7 @@ const access = { type: 'string', enum: ['change', 'inspect'], default: 'change',
 
 export const TOOLS = [
   tool('gpt_run',
-    "Paired CLI returns run_id, session_id, wait_command. Use run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800) for a compact receipt. Full: `gempt-wait --full <run_id>`. workspace='share' for parallel edits, session_id to resume.",
+    "Start a paired CLI. Use run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800) for wait_command. Full: gempt-wait --full <run_id>. workspace='share' isolates edits. Autopilot starts one GPT lead.",
     {
       goal: { type: 'string', description: 'Objective, constraints and checks.' },
       cwd: { type: 'string', description: 'Required if no host workspace root.' },
@@ -39,7 +39,7 @@ export const TOOLS = [
       background: { type: 'boolean' },
     }, ['goal']),
   tool('gpt_ask',
-    "Ask paired GPT synchronously for reasoning or review. GPT reads file_paths directly. Use tier='chore' for fast, free summaries.",
+    "Consult GPT synchronously. Use tier='chore' for summaries. Autopilot permits short, attachment-free asks.",
     {
       goal: { type: 'string' },
       max_output_tokens: outputTokensSchema,
@@ -51,7 +51,7 @@ export const TOOLS = [
       session_id: { type: 'string', description: 'Resume consult.' },
     }, ['goal']),
   tool('gpt_ctl',
-    'Control runs or list status by scope. GemPT panel: sidecar://gempt/gempt_live/',
+    'Inspect, steer or interrupt runs. Interrupting a lead reclaims helpers. Panel: sidecar://gempt/gempt_live/',
     {
       action: { type: 'string', enum: ['status', 'steer', 'interrupt', 'reply', 'restart_server'], default: 'status' },
       force: { type: 'boolean', description: 'restart_server with active Codex runs.' },
@@ -63,7 +63,7 @@ export const TOOLS = [
       scope: { type: 'string', enum: ['session', 'all'], default: 'session' },
     }),
   tool('gpt_swarm',
-    'Shell-free swarm control. Set title, plan goal/threads, add workers, list roster (status), switch a waiting worker (model + reason), or kill a worker.',
+    'Manage Swarm workers and handoffs in Balanced and Delegate. Autopilot leads use board_swarm and board_join.',
     {
       action: { type: 'string', enum: ['title', 'plan', 'add', 'status', 'model', 'models', 'kill', 'channel'], default: 'status' },
       all: { type: 'boolean', description: 'models: all configured tiers/runners.' },

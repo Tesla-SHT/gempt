@@ -867,7 +867,7 @@ test('board-mcp stdio server exposes board_post, board_read, board_ask, and boar
   const init = await req('initialize', { protocolVersion: '2024-11-05' });
   assert.equal(init.result.serverInfo.name, 'gempt-board');
   const list = await req('tools/list');
-  assert.deepEqual(list.result.tools.map((x) => x.name), ['board_post', 'board_read', 'board_ask', 'board_roster', 'board_wait', 'board_publish_view', 'board_swarm']);
+  assert.deepEqual(list.result.tools.map((x) => x.name), ['board_post', 'board_read', 'board_ask', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm']);
 
   const posted = await req('tools/call', { name: 'board_post', arguments: { text: '@coordinator hello from helper' } });
   const postData = JSON.parse(posted.result.content[0].text);
@@ -1127,7 +1127,7 @@ test('runAppServer registers board_post/board_read/board_roster dynamic tools an
     swarmAgent: 'codex-a',
   });
 
-  assert.deepEqual(sawDynamicTools, ['ask_gemini', 'board_post', 'board_read', 'board_roster', 'board_wait', 'board_publish_view', 'board_swarm']);
+  assert.deepEqual(sawDynamicTools, ['ask_gemini', 'board_post', 'board_read', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm']);
   assert.match(res.text, /All native board tools succeeded/);
   const msgs = await readBoardMessages('sw-native', { since: 0, sessionsDir });
   assert.equal(msgs.length, 3);
@@ -1601,7 +1601,12 @@ test('helper auto-summary and board_ask route deliveries to waiting parents and 
 test('forks retain the logical root while cache keys follow the model and wire protocol', (t) => {
   const sessionsDir = makeTmp(t);
   const add = (run_id, patch) => upsertRunLineage({ cli: 'codex', model: 'm', swarm_id: 's', run_id, ...patch }, { sessionsDir });
-  const root = add('root', { worker_name: 'scout', cache_group_key: 'persisted-parent-key' });
+  const root = add('root', { session_id: 'warm', worker_name: 'scout', cache_group_key: 'persisted-parent-key' });
+  const lead = upsertRunLineage({ run_id: 'lead', root_run_id: 'lead', session_id: 'warm', cli: 'codex', model: 'm' },
+    { sessionsDir, rootTurn: true });
+  assert.equal(lead.parent_run_id, undefined);
+  assert.equal(lead.root_run_id, lead.run_id);
+  assert.equal(add('helper', { parent_run_id: lead.run_id }).root_run_id, lead.run_id);
   const child = add('child', { parent_run_id: root.run_id });
   const chat = add('chat', { parent_run_id: child.run_id, protocol: 'openai-chat', native_session_id: 'chat-thread' });
   const sibling = add('sibling', { protocol: 'openai-chat' });

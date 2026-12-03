@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
+import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
@@ -40,7 +40,8 @@ async function control(args, options) {
   if (Object.hasOwn(args, 'wait_sec')) {
     throw new Error('gpt_ctl does not support wait_sec polling; use `gempt-wait <run_id>` via background run_command.');
   }
-  const action = String(args.action || 'status').trim();
+  const requested = String(args.action || 'status').trim();
+  const action = ['cancel', 'abort'].includes(requested) ? 'interrupt' : requested;
   if (action === 'restart_server') {
     const { controlResident } = await import('../magpie_plugin/lib/app-server-control.mjs');
     const result = await controlResident(action, { force: args.force === true }, options.configPath);
@@ -76,7 +77,7 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   const policyHost = sessionPolicyHost(args, prior);
   const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
   const workSplit = getWorkSplit(cfg);
-  const policyCheck = checkWorkSplitDispatch(workSplit, name, args);
+  const policyCheck = checkWorkSplitDispatch(workSplit, name, args, { bypass: workSplitBypass(options.configPath, policyHost) });
   if (name !== 'gpt_swarm' && !policyCheck.allowed) throw new Error(policyCheck.reason);
   if (name === 'gpt_ctl') return control(args, options);
   if (name === 'gpt_swarm') {
@@ -147,13 +148,14 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   const launcherResult = (isError) => ({ isError, ...(!isError ? {
     structuredContent: launcherSummary({
       kind: 'run', action: 'start', title: res.title ?? normalizeTitle(args.title, goal, cwd),
-      state: res.state, run_id: res.run_id, member_count: 1, auto_open_panel: true,
+      state: res.state, run_id: res.run_id, ...(res.gpt_lead && { swarm_id: res.swarm_id }), member_count: 1, auto_open_panel: true,
     }),
   } : {}) });
   if (ACTIVE_STATES.has(res.state)) {
     const wait = buildWaitCommand(res.run_id, options);
     if (res.state === 'waiting_gemini') return textResult({ ...compactRunReceipt(res), wait_command: wait }, launcherResult(false));
     return textResult({ run_id: res.run_id, session_id: res.session_id, state: res.state, wait_command: wait,
+      ...(res.gpt_lead && { swarm_id: res.swarm_id, root_run_id: res.root_run_id, actor: res.actor }),
       execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline,
       ...(res.cli ? { cli: res.cli } : {}),
       text: `Run ${res.run_id} started. Execute \`${wait}\` via run_command(WaitMsBeforeAsync=500) for zero-poll wakeup.`,

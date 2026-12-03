@@ -199,8 +199,8 @@ export function withRunReceipts(sessions, visit, { strict = false } = {}) {
       return null;
     }
     const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-    const { host_conversation_id, state, finished_at, result } = run;
-    const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, state, finished_at, gpt: 0, gemini: 0 };
+    const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
+    const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid, gpt: 0, gemini: 0 };
     const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
     addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage);
     if (isTerminalRun(receipt)) changed = true;
@@ -298,15 +298,25 @@ export function turnFreshControl(host, state, options, refreshWarmup = false) {
   const ratio = epochRatio(tokens, profile, state.fresh_epoch);
   const { status, actual_gpt_share: share, combined_fresh: total, gpt_fresh_tokens: gpt } = ratio;
   const deep = profile === 'balanced' ? gpt * 100 < total * 35 : gpt * 100 > total * 25;
-  return state.fresh_control = { turn, profile, status, share, deep };
+  let quotaStatus = status;
+  if (profile === 'copilot' && cached?.profile === profile && status === 'on_target') {
+    if (cached.quota_status === 'under_target' && share < 28) quotaStatus = 'under_target';
+    if (cached.quota_status === 'over_target' && share > 37) quotaStatus = 'over_target';
+  }
+  return state.fresh_control = { turn, profile, status, share, deep, ...(profile === 'copilot' && { quota_status: quotaStatus }) };
 }
 
 export function turnQuotas(control, bypass) {
-  const base = WORKLOAD.profiles[control.profile].quotas;
+  const base = WORKLOAD.profiles[control.profile].workspace_budget;
   if (bypass) return base;
   if (control.profile === 'balanced') {
     if (control.status === 'under_target') return { ...base, workspace_reads: control.deep ? 0 : 1, non_metadata_commands: 0 };
     if (control.status === 'over_target') return { ...base, workspace_reads: 4, non_metadata_commands: 2 };
+  }
+  if (control.profile === 'copilot') {
+    const status = control.quota_status || control.status;
+    if (status === 'under_target') return { ...base, workspace_reads: 4, non_metadata_commands: 2 };
+    if (status === 'over_target') return { ...base, workspace_reads: 12, non_metadata_commands: 6 };
   }
   if (control.profile === 'assist' && control.status === 'over_target') {
     return { ...base, inspect_runs: 0, non_chore_asks: control.deep ? 1 : null };

@@ -99,7 +99,7 @@ CREATE INDEX IF NOT EXISTS idx_swarms_host_conv ON swarms(host_conversation_id);
 
 const migrations = {
   roster: {
-    role: "TEXT DEFAULT 'worker'", added_by: "TEXT DEFAULT 'coordinator'", channels_json: 'TEXT',
+    role: "TEXT DEFAULT 'worker'", added_by: "TEXT DEFAULT 'coordinator'", channels_json: 'TEXT', parent_run_id: 'TEXT',
     fork_mode: 'TEXT', desired_model: 'TEXT', applied_model: 'TEXT', tail_from_seq: 'INTEGER DEFAULT 0',
     desired_runtime_json: 'TEXT', timeout_sec: 'REAL',
     wake_mode: "TEXT DEFAULT 'mentions'", wait_since: 'INTEGER DEFAULT 0', last_read_seq: 'INTEGER DEFAULT 0',
@@ -232,7 +232,7 @@ const lineageColumns = ['run_id', 'swarm_id', 'worker_name', 'session_id', 'pare
   'parent_worker', 'cli', 'model', 'protocol', 'native_session_id', 'parent_native_session_id', 'fork_mode',
   'cache_group_key', 'worktree_path', 'source_cwd', 'created_at', 'updated_at'];
 
-export function upsertRunLineage(patch, { sessionsDir, db } = {}) {
+export function upsertRunLineage(patch, { sessionsDir, db, rootTurn = false } = {}) {
   if (!patch.run_id) throw new Error('Lineage requires a run_id.');
   return withLineageDb(sessionsDir, (conn) => conn.transaction(() => {
     const old = getRunLineage(patch.run_id, { db: conn });
@@ -244,7 +244,7 @@ export function upsertRunLineage(patch, { sessionsDir, db } = {}) {
       parent = conn.get(`SELECT * FROM run_lineage WHERE native_session_id=? AND cli=?
         ORDER BY updated_at DESC, rowid DESC LIMIT 1`, row.parent_native_session_id, patch.parent_cli);
     }
-    if (!old && !parent && !row.parent_run_id && row.session_id) {
+    if (!rootTurn && !old && !parent && !row.parent_run_id && row.session_id) {
       parent = conn.get('SELECT * FROM run_lineage WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1', row.session_id);
     }
     row.parent_run_id ??= parent?.run_id;
@@ -350,6 +350,7 @@ function formatWorker(row) {
     source_cwd: row.source_cwd ?? null,
     role: row.role || 'worker',
     added_by: row.added_by || 'coordinator',
+    parent_run_id: row.parent_run_id ?? null,
     channels: safeJsonParse(row.channels_json, null),
     fork_mode: row.fork_mode ?? null,
     wake_mode: row.wake_mode || 'mentions',
@@ -588,25 +589,31 @@ function ownerDepth(owner, roster) {
   return seen.size;
 }
 
+function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers, maxDepth }) {
+  const byName = new Map(roster.map((worker) => [worker.name, worker]));
+  for (const worker of incoming) {
+    const parent = byName.get(worker.added_by);
+    if (ownerDepth(worker.added_by, byName) > maxDepth) {
+      throw new Error(`[GemPT concurrency=${concurrencyId}] Helper depth limit (${maxDepth}) exceeded for @${worker.added_by}. Ask the coordinator to assign the work directly or reuse an existing worker.`);
+    }
+    if (worker.parent_run_id) requireWorkerTurn(parent, { runId: worker.parent_run_id });
+    if (parent?.access === 'inspect' && worker.access !== 'inspect') throw new Error('An inspect-only worker can add only inspect helpers.');
+  }
+  const seats = incoming.filter(isRegularWorker).length;
+  const active = roster.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
+  if (seats && active + seats > maxActiveWorkers) {
+    throw new Error(`[GemPT concurrency=${concurrencyId}] Active worker limit: ${active} active, ${seats} requested, max ${maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);
+  }
+}
+
 export async function addWorkerBriefs(swarmId, specs, options = {}) {
   const id = validateSwarmId(swarmId);
-  const { concurrencyId, maxActiveWorkers, maxDepth } = options;
   return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
     checkWorkerTurn(conn, id, options.workerTurn);
-    const roster = conn.all('SELECT name, role, state, added_by FROM roster WHERE swarm_id = ?', id);
+    const roster = conn.all('SELECT * FROM roster WHERE swarm_id = ?', id).map(formatWorker);
     const live = roster.filter(({ name, state }) => name !== 'coordinator' && state !== 'killed');
     if (live.length + specs.length > 32) throw new Error('At most 32 live workers are supported.');
-    const incoming = specs.map(({ worker }) => worker).filter(isRegularWorker);
-    const rosterByName = new Map(roster.map((worker) => [worker.name, worker]));
-    for (const worker of incoming) {
-      if (ownerDepth(worker.added_by, rosterByName) > maxDepth) {
-        throw new Error(`[GemPT concurrency=${concurrencyId}] Helper depth limit (${maxDepth}) exceeded for @${worker.added_by}. Ask the coordinator to assign the work directly or reuse an existing worker.`);
-      }
-    }
-    const activeCount = live.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
-    if (incoming.length && activeCount + incoming.length > maxActiveWorkers) {
-      throw new Error(`[GemPT concurrency=${concurrencyId}] Active worker limit: ${activeCount} active, ${incoming.length} requested, max ${maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);
-    }
+    validateWorkerSlots(roster, specs.map(({ worker }) => worker), options);
     const registry = registryInDb(conn, id);
     const briefs = specs.map(({ worker, channel }) => {
       const name = validateWorkerName(worker.name);
@@ -663,6 +670,33 @@ export async function updateWorker(swarmId, name, patch = {}, { sessionsDir, db,
     if (!conn.run(`UPDATE roster SET ${sets.join(', ')} WHERE ${where}`, ...params).changes) return null;
     return formatWorker(conn.get('SELECT * FROM roster WHERE swarm_id = ? AND name = ?', id, workerName));
   }), db);
+}
+
+export async function claimWorkerWake(swarmId, worker, patch, options = {}) {
+  const id = validateSwarmId(swarmId);
+  return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
+    checkWorkerTurn(conn, id, options.workerTurn);
+    const roster = conn.all('SELECT * FROM roster WHERE swarm_id = ?', id).map(formatWorker);
+    const current = roster.find(({ name }) => name === worker.name);
+    if (!current || current.state !== worker.state || current.run_id !== worker.run_id
+        || (!['waiting', 'stopped'].includes(current.state) && !options.replacingInactiveRun)) return null;
+    validateWorkerSlots(roster.map((item) => item === current ? { ...item, state: 'stopped' } : item), [current], options);
+    return saveWorker(conn, id, current.name, patch, options);
+  }), options.db);
+}
+
+export async function retireChildWorkers(swarmId, parentRunId, { sessionsDir } = {}) {
+  const id = validateSwarmId(swarmId);
+  return withDb(sessionsDir, (conn) => conn.transaction(() => {
+    const retired = conn.all(`SELECT * FROM roster WHERE swarm_id = ? AND parent_run_id = ?
+      AND state IN ('working', 'waiting_reply', 'waiting')`, id, parentRunId).map(formatWorker);
+    for (const worker of retired) {
+      const active = ['working', 'waiting_reply'].includes(worker.state);
+      saveWorker(conn, id, worker.name, { state: active ? 'killed' : 'stopped', parked_on: null,
+        desired_runtime: null, error: active ? 'Parent run ended.' : worker.error }, {});
+    }
+    return retired;
+  }));
 }
 
 export async function killWorkerRecord(swarmId, name, { error = null, ...options } = {}) {

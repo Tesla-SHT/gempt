@@ -1,5 +1,5 @@
 import { createExecutionTools } from './tools.mjs';
-import { readRun, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
+import { ACTIVE_STATES, cascadeChildRuns, interruptRun, readRun, runDirectory, runCancelRequested, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -68,6 +68,23 @@ if (packetPath) {
 const { file, record, args, host, agent } = packet;
 diagnosticFd ??= openSync(join(dirname(file), 'worker.stderr.log'), 'a', 0o600);
 const running = { ...record, state: 'running', pid: process.pid, started_at: new Date().toISOString() };
+let watchParent;
+if (record.parent_run_id) {
+  const parentFile = join(runDirectory(record.parent_run_id, host.sessionsDir), 'state.json');
+  let reclaiming = false;
+  watchParent = setInterval(async () => {
+    if (reclaiming) return;
+    let parent;
+    try { parent = readRun(record.parent_run_id, host.sessionsDir); }
+    catch (error) { if (error.status !== 404) return; }
+    if (parent && ACTIVE_STATES.has(parent.state) && !runCancelRequested(parentFile)) return;
+    reclaiming = true;
+    try { await interruptRun(record.run_id, host); }
+    catch (error) { diagnose(`Parent watchdog failed to interrupt helper: ${error.message}`); }
+    finally { reclaiming = false; }
+  }, 1000);
+  watchParent.unref();
+}
 try {
   const started = await withLock(join(host.sessionsDir, `${record.session_id}.dispatch.lock`), () => {
     if (readRun(record.run_id, host.sessionsDir).state !== 'queued') return false;
@@ -75,6 +92,7 @@ try {
     return true;
   }, { attempts: 80, delayMs: 25 });
   if (started) {
+    if (runCancelRequested(file)) throw new TurnInterrupted();
     const tools = createExecutionTools({ ...host, projection: record.implicit_swarm_worker ? record : null, execRunFile: file, newExecSession: record.session_id });
     const result = await withLock(join(host.sessionsDir, `${record.session_id}.node.lock`),
       () => tools.exec.execute({ ...args, run_id: record.run_id }, { agent }),
@@ -85,13 +103,15 @@ try {
   if (!(err instanceof TurnInterrupted)) diagnose(`exec-worker: ${err?.stack || err}`);
   outcome = { state: err instanceof TurnInterrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
     ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
-}
+} finally { clearInterval(watchParent); }
 
 if (outcome) {
   const latest = readRun(record.run_id, host.sessionsDir);
   const finished = terminalRecord(latest, outcome);
   saveCompletedRun(file, finished, host.sessionsDir);
   saved = true;
+  try { await cascadeChildRuns(finished, host); }
+  catch (error) { diagnose(`Failed to reclaim helpers: ${error.message}`); }
   if (record.swarm_id || host.swarmId) {
     try {
       const { onWorkerTurnFinished } = await import('../../core/swarm-engine.mjs');

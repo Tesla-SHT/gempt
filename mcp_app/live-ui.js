@@ -1,5 +1,5 @@
 import { bindLanguage, locale, localizedFormat, tr, errorText } from '../magpie_plugin/ui/i18n.js';
-import { mountConsole } from "../magpie_plugin/ui/app.js";
+import { formatRootRunTotals, mountConsole, orderRunFamily } from "../magpie_plugin/ui/app.js";
 import { icon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { linkTarget, listArguments, streamRenderKey, timelineMessages } from "./live-state.js";
@@ -383,7 +383,7 @@ export function mountLive({ transport, sidecar }) {
   }
 
   function renderList() {
-    const sessions = groupSessions(runs);
+    const sessions = orderRunFamily(groupSessions(runs), (session) => session.latest);
     const loading = !listLoaded && !sessions.length;
     $("list-loading").hidden = !loading;
     $("list-wrap").setAttribute("aria-busy", String(loading));
@@ -407,6 +407,7 @@ export function mountLive({ transport, sidecar }) {
     list.replaceChildren(...sessions.map((session) => {
       const run = session.latest;
       const li = node("li");
+      if (run.depth) li.dataset.helper = "true";
       const card = node("button", "", "session-card");
       card.type = "button";
       card.dataset.runId = run.run_id;
@@ -416,6 +417,7 @@ export function mountLive({ transport, sidecar }) {
       label.title = title;
       const meta = node("span", "", "sc-meta");
       meta.append(node("span", statusLabel(run)));
+      if (run.root_totals) meta.append(node("span", formatRootRunTotals(run.root_totals)));
       if (run.worktree_path) meta.append(node("span", "Worktree", "run-kind"));
       if (run.remote_turn_unconfirmed) meta.append(node("span", tr("远端终态未确认"), "unconfirmed-badge"));
       const elapsed = formatElapsed(run.elapsed_sec);

@@ -10,7 +10,7 @@ import { CLI_CHOICES, GEMPT_VERSION, checkWorkSplitDispatch, getExecutionConfig,
 import { readHostContext } from '../core/host-context.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
 import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
-  readRun, replyToolCall, steerRun, tryDelegateDispatch, validateExecTimeoutSec } from '../core/runs.mjs';
+  readRun, readWorkerContext, replyToolCall, steerRun, tryDelegateDispatch, validateExecTimeoutSec } from '../core/runs.mjs';
 import { resolvePath, validateSessionId } from '../core/state.mjs';
 import { resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
@@ -38,7 +38,7 @@ const commands = {
   tier: {}, sandbox: {}, effort: { tier: string }, steer: {}, interrupt: {},
   'reply-tool': { failure: flag, text: string, message: string }, 'prune-worktrees': { 'max-age-hours': string },
   'print-mcp': { installed: flag, target: string },
-  board: { swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
+  board: { 'worker-context': string, swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
     'reply-to': string, channel: string, 'request-id': string, status: flag, 'no-mentions-only': flag,
     reason: string, context: string, media: { ...string, multiple: true }, 'args-json': string },
   swarm: { swarm: string, cwd: string, title: string, brief: string, 'brief-file': string, access: string, workspace: string,
@@ -69,6 +69,7 @@ const usages = {
     wait: '--since N [--no-mentions-only] [--channel NAME]',
     ask: 'QUESTION|- [--reason visual_check|clarification|decision|blocked] [--context TEXT] [--media PATH ...]',
     'publish-view': '[- | --args-json JSON|-]',
+    join: '[--worker-context PATH]',
     swarm: '<status|add|kill|model|models|channel> [--args-json JSON|-]',
   },
   swarm: {
@@ -149,7 +150,7 @@ async function readBoardJson(source) {
 }
 
 async function boardToolArgs(action, operand, values) {
-  if (operand !== undefined && ['read', 'roster', 'wait'].includes(action)) {
+  if (operand !== undefined && ['read', 'roster', 'wait', 'join'].includes(action)) {
     throw new Error(`Unexpected arguments for gempt board ${action}.`);
   }
   switch (action) {
@@ -165,6 +166,7 @@ async function boardToolArgs(action, operand, values) {
         seqs: values.seqs ? values.seqs.split(',').map((s) => Number(s.trim())).filter(Boolean) : undefined,
         limit: values.limit !== undefined ? Number(values.limit) : undefined, channel: values.channel, status: values.status };
     case 'roster':
+    case 'join':
       return {};
     case 'wait':
       if (!values.since?.trim()) throw new Error('board wait requires --since N.');
@@ -190,8 +192,13 @@ async function boardToolArgs(action, operand, values) {
 async function runBoard(action, operand, values, configPath) {
   choose(action, Object.keys(usages.board), 'board action');
   const env = process.env;
-  const options = { configPath };
-  if (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME) {
+  const path = values['worker-context'] || env.GEMPT_WORKER_CONTEXT;
+  const options = path ? readWorkerContext(path, { configPath: values.config && configPath }) : { configPath };
+  if (path) {
+    if ((values.swarm && values.swarm !== options.swarmId) || (values.from && values.from !== options.agentName)) {
+      throw new Error('Worker context fixes the Swarm and actor.');
+    }
+  } else if (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME) {
     if (values.from !== undefined && values.from.trim().toLowerCase() !== env.GEMPT_AGENT_NAME.trim().toLowerCase()) {
       throw new Error('--from must match GEMPT_AGENT_NAME for a swarm worker.');
     }
@@ -405,6 +412,9 @@ async function main([command, ...args]) {
       result = await runBoard(value, second, values, configPath);
       break;
     case 'swarm': {
+      if (process.env.GEMPT_RUN_ID && process.env.GEMPT_SWARM_ID) {
+        throw new Error('Worker Swarm commands use gempt board swarm with the current worker context.');
+      }
       const sub = choose(value, ['title', 'plan', 'add', 'status', 'kill', 'model'], 'swarm action');
       const requiresName = ['add', 'kill', 'model'].includes(sub);
       if ((requiresName && !second) || (!requiresName && second !== undefined && (sub !== 'title' || values.title !== undefined))) {

@@ -7,13 +7,13 @@ import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch } from './config.mjs';
+import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
 } from './runs.mjs';
 import {
-  addWorkerBriefs, archiveChannel, createChannel, listChannels, subscribeChannels, parkWorker, QUOTA_ERROR,
+  addWorkerBriefs, claimWorkerWake, archiveChannel, createChannel, listChannels, subscribeChannels, parkWorker, QUOTA_ERROR,
   cleanKilledWorkspace, ensureSwarm, getBoardHead, getSwarmOverview, getWorker, killWorkerRecord, listRoster,
   listUndeliveredForWorker, markDelivered, markRead, postBoardMessage, readBoardMessages, readWorkerTurnPosts, resolveSwarmId,
   setSwarmPlan, setSwarmTitle, updateWorker, validateWorkerName,
@@ -74,7 +74,7 @@ export function buildWorkerInstructions({ swarmId, workerName, brief, seq, regis
     'Start your slice now. Read before claiming unassigned work. board_read defaults to recent posts oldest first; board_roster lists teammates/states. Never poll.',
     '@name is a wakeup doorbell. Use @all for team decisions/interfaces; peers see unaddressed posts on wake. Keep [progress] short, cite #seq, skip greetings, acknowledgments and your own posts.',
     'Screenshot: /absolute/path/to/file.png | caption',
-    'board_swarm helpers see their public brief. Give each a scope/workspace; fork only for needed context. Kill your helpers (added_by); killing parents leaves helpers running.',
+    'Use board_swarm to give each helper a scoped brief and workspace. Use board_join for receipts. Your active helpers are reclaimed when your run ends.',
     'Inherit model by default; switch for quota/user requests in the same logical session. Post before waiting; ending a turn already parks you.',
   ];
   return [
@@ -164,6 +164,7 @@ function compactRosterItem(worker) {
     task_summary: worker.task_summary,
     role: worker.role,
     added_by: worker.added_by,
+    parent_run_id: worker.parent_run_id,
     fork_mode: worker.fork_mode,
     channels: effectiveChannels(worker.role, worker.channels, worker.name),
     wake_mode: worker.wake_mode,
@@ -195,24 +196,45 @@ function resolvePendingCallId(worker, sessionsDir, readRunImpl) {
   return null;
 }
 
+function workerSlots(cfg, configPath, hostConversationId) {
+  const policy = getConcurrencyPolicy(cfg);
+  const state = hostConversationId && readJsonSafe(hookStatePath(configPath, hostConversationId));
+  const bypass = state?.parallel_bypass;
+  const parallelOverride = bypass?.active === true && (!bypass.host_turn || bypass.host_turn === state.turn_key) && typeof bypass.at === 'number' && Date.now() / 1000 - bypass.at <= 900;
+  return { concurrencyId: policy.id, maxActiveWorkers: parallelOverride ? Infinity : policy.max_active_workers,
+    maxDepth: parallelOverride ? Math.max(1, policy.max_depth) : policy.max_depth };
+}
+
+function parentOf(worker) {
+  return worker.parent_run_id ? { name: worker.added_by, runId: worker.parent_run_id } : undefined;
+}
+
 export async function routeBoardDeliveries(swarmId, options = {}) {
   const ctx = resolveEngineContext({}, options);
   const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
   if (!overview) return [];
   const { swarm, roster } = overview;
+  const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), swarm.host_conversation_id);
+  const mode = getWorkSplit(cfg);
   const deliveries = [];
 
   for (let worker of roster) {
     if (worker.implicit || worker.role === 'monitor' || worker.state === 'killed' || (worker.state === 'working' && worker.parked_on?.startsWith('board_wait'))) continue;
     const unread = await listUndeliveredForWorker(swarmId, worker.name, { since: 0, sessionsDir: ctx.sessionsDir });
     if (!unread.length) continue;
+    if (mode === 'gemini') {
+      const { reason } = checkWorkSplitDispatch(mode, 'gpt_swarm', { action: 'wake' });
+      deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs: unread.map(({ seq }) => seq), reason });
+      continue;
+    }
 
     let currentState = worker.state;
     let remainingUnread = unread;
 
     // 1. If worker is waiting for coordinator/human reply to ask_gemini, answer it directly.
     if (currentState === 'waiting_reply') {
-      const replyMsgs = remainingUnread.filter((m) => m.from_agent === 'coordinator' || m.from_agent === 'human');
+      const replyMsgs = remainingUnread.filter((m) => m.from_agent === 'coordinator' || m.from_agent === 'human'
+        || (worker.parent_run_id && m.from_agent === worker.added_by));
       if (replyMsgs.length) {
         const callId = resolvePendingCallId(worker, ctx.sessionsDir, ctx.readRunImpl);
         if (worker.run_id && callId) {
@@ -307,8 +329,9 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
     // 3. If worker is waiting or stopped, warm-wake reusing its session_id & worktree.
     if (currentState === 'waiting' || currentState === 'stopped') {
       const seqs = remainingUnread.map((m) => m.seq);
-      const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), swarm.host_conversation_id);
-      const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', { action: 'wake' });
+      const gate = checkWorkSplitDispatch(mode, 'gpt_swarm', { action: 'wake' }, {
+        worker: Boolean(worker.parent_run_id), bypass: workSplitBypass(ctx.configPath, swarm.host_conversation_id),
+      });
       if (!gate.allowed) {
         deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs, reason: gate.reason });
         continue;
@@ -325,9 +348,15 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
       const wakeGoal = worker.role === 'narrator' ? formatted.text : `${formatted.text}\nReply via board_post to the next actor or @${worker.added_by} [done].`;
       const prevState = currentState;
       const runId = randomUUID().replaceAll('-', '');
-      const claimed = await updateWorker(swarmId, worker.name, {
-        state: 'working', parked_on: null, error: null, run_id: runId,
-      }, { sessionsDir: ctx.sessionsDir, expectedState: worker.state, expectedRun: worker.run_id });
+      let claimed;
+      try {
+        claimed = await claimWorkerWake(swarmId, worker, { state: 'working', parked_on: null, error: null, run_id: runId },
+          { sessionsDir: ctx.sessionsDir, replacingInactiveRun: currentState !== worker.state,
+            ...workerSlots(cfg, ctx.configPath, swarm.host_conversation_id) });
+      } catch (error) {
+        deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs, reason: error.message });
+        continue;
+      }
       if (!claimed) continue;
       try {
         const { goal, readThrough } = await withHeadNudge(wakeGoal, swarmId, worker, ctx.sessionsDir, formatted);
@@ -349,7 +378,7 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
           swarm_id: swarmId,
           swarm_agent: worker.name,
         }, {
-          swarmWake: true,
+          swarmWake: true, swarmParent: parentOf(worker),
           configPath: ctx.configPath,
           sessionsDir: ctx.sessionsDir,
           magpieConfigDir: ctx.magpieConfigDir,
@@ -538,12 +567,14 @@ export async function handleSwarmAction(args = {}, options = {}) {
   const swarmId = await resolveActionSwarmId(args.swarm_id, ctx, options.actor);
 
   const persisted = args.swarm_id && await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
-  const policyHost = persisted?.swarm?.host_conversation_id || args.host_conversation_id?.trim() || null;
+  const policyHost = persisted?.swarm?.host_conversation_id || args.host_conversation_id?.trim() || ctx.hostConversationId;
   if (persisted?.swarm?.host_conversation_id) ctx.hostConversationId = policyHost;
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), policyHost);
-  const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args);
+  const actor = options.actor || 'coordinator';
+  const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args, {
+    worker: Boolean(options.workerTurn && actor !== 'coordinator'), bypass: workSplitBypass(ctx.configPath, policyHost),
+  });
   if (!gate.allowed) throw new Error(gate.reason);
-  const actor = options.actor || args.actor || 'coordinator';
   const storage = { sessionsDir: ctx.sessionsDir, workerTurn: options.workerTurn, ...(actor === 'coordinator' ? { cwd: ctx.cwd, hostConversationId: ctx.hostConversationId } : {}) };
   let parent;
   if (actor !== 'coordinator') {
@@ -653,7 +684,6 @@ export async function handleSwarmAction(args = {}, options = {}) {
       throw new Error(`workspace='${workspace}' is not allowed with read-only access ('inspect'); use workspace='inherit'.`);
     }
     const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
-    const policy = getConcurrencyPolicy(cfg);
     const defaultCli = getExecutionConfig(cfg).default_cli;
     const cli = String(args.cli || forkWorker?.cli || parent?.cli || defaultCli || 'auto').trim().toLowerCase() || 'auto';
     if (!CLI_CHOICES.includes(cli)) {
@@ -674,8 +704,11 @@ export async function handleSwarmAction(args = {}, options = {}) {
     const channels = args.channels ? [...new Set(args.channels)] : null;
     if (channels?.includes(ALL) && channels.length > 1) throw new Error('Use * by itself.');
     if (args.role && !['worker', 'monitor', 'narrator'].includes(args.role)) throw new Error('Invalid worker role.');
-    const owner = parent ? actor : args.added_by || actor;
+    const owner = actor;
     const roleOf = (name) => args.role || (ROLE_WORKER_RE.test(name) ? name.split('-')[0] : 'worker');
+    if (parent && specs.some(({ name }) => ['monitor', 'narrator'].includes(roleOf(name)))) {
+      throw new Error('Worker helpers must occupy regular Swarm slots.');
+    }
     let forkContext;
     let forkSource;
     if (args.fork) {
@@ -707,20 +740,16 @@ export async function handleSwarmAction(args = {}, options = {}) {
       forkContext = [source?.brief || source?.task_summary, !memory.length && lastReply, ...memory.map((m) => `#${m.seq} ${m.text}`),
         `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
     }
-    const bypass = policyHost && readJsonSafe(hookStatePath(ctx.configPath, policyHost))?.parallel_bypass;
-    const parallelOverride = bypass?.active === true && typeof bypass.at === 'number' && Date.now() / 1000 - bypass.at <= 900;
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
     const briefs = await addWorkerBriefs(swarmId, specs.map((spec, index) => ({
       channel: homeChannelOf(roleOf(spec.name), channels, registry),
       worker: { name: spec.name, run_id: runIds[index], cli, model, tier, access, workspace, source_cwd: ctx.cwd || null, state: 'working',
         timeout_sec: timeoutSec,
         fork_mode: args.fork ? 'summary_fallback' : null,
-        role: roleOf(spec.name), channels, added_by: owner, brief: spec.fullBrief, task_summary: spec.taskSummary, parked_on: null, error: null },
+        role: roleOf(spec.name), channels, added_by: owner, parent_run_id: options.workerTurn?.runId || null, brief: spec.fullBrief, task_summary: spec.taskSummary, parked_on: null, error: null },
     })), {
       ...storage,
-      concurrencyId: policy.id,
-      maxActiveWorkers: parallelOverride ? Infinity : policy.max_active_workers,
-      maxDepth: parallelOverride ? Math.max(1, policy.max_depth) : policy.max_depth,
+      ...workerSlots(cfg, ctx.configPath, policyHost),
     });
     const spawned = [];
     let lastBriefSeq = 0;
@@ -759,6 +788,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
           expected_report: `Post your final result via board_post mentioning @${owner} with [done] prefix, listing changed files and verification results.`,
         }, {
           policyConversationId: policyHost,
+          swarmParent: options.workerTurn && parent ? { name: actor, runId: options.workerTurn.runId } : undefined,
           swarmFork: args.fork ? { source: forkSource, parentRunId: forkWorker?.run_id, parentWorker: args.fork,
             prompt: buildWorkerInstructions({ ...instructions, nativeParent: args.fork }) } : undefined,
           configPath: ctx.configPath,
@@ -825,7 +855,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
       return { ok: true, swarm_id: swarmId, worker: compactRosterItem(queued), pending: true };
     }
     const runId = randomUUID().replaceAll('-', '');
-    const claimed = await updateWorker(swarmId, workerName, {
+    const claimed = await claimWorkerWake(swarmId, worker, {
       model: nextModel,
       desired_model: nextModel,
       tier: nextTier,
@@ -834,7 +864,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
       run_id: runId,
       parked_on: null,
       error: null,
-    }, { ...storage, expectedState: worker.state, expectedRun: worker.run_id });
+    }, { ...storage, ...workerSlots(cfg, ctx.configPath, policyHost) });
     if (!claimed) {
       throw new Error(`Worker '${workerName}' state changed concurrently; retry model switch.`);
     }
@@ -872,6 +902,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
         swarm_id: swarmId,
         swarm_agent: workerName,
       }, {
+        swarmParent: parentOf(worker),
         configPath: ctx.configPath,
         sessionsDir: ctx.sessionsDir,
         magpieConfigDir: ctx.magpieConfigDir,

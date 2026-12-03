@@ -7,7 +7,7 @@ import { listConsultSessions, workspaceName } from '../magpie_plugin/lib/activit
 import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
-import { ACTIVE_STATES, interruptRun, readRun, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, stateEntries, steerRun } from './runs.mjs';
+import { ACTIVE_STATES, interruptRun, readRun, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
@@ -148,8 +148,10 @@ async function listRuns(args, options) {
   const limit = args.limit ?? (scope === 'all' ? Infinity : 20);
   let budget = TEXT_BYTES;
   const runs = [];
+  const totals = rootRunTotals(items);
   for (const record of items.slice(offset, offset + limit)) {
     const item = runSummary(await refreshRun(record, options), true);
+    if (totals.has(item.run_id)) item.root_totals = totals.get(item.run_id);
     budget -= jsonSize(item) + 2;
     if (budget < 0) break;
     runs.push(item);

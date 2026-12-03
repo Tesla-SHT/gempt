@@ -11,7 +11,7 @@ description: >-
 
 GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MCP 提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种可插拔执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）以及按 Hydrogen、Neon、Carbon 家族配对 Magpie 模型。
 
-> 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 4 档工作分工（关闭 GemPT / 轻量协助 / 协同分工 / 全权托管）提供双向硬门控：不仅决定何时将工作交给 GPT，也会在关闭与轻量协助模式下硬拦截不允许的派单。并发模式 `routing_policy.concurrency` 仅在「协同分工 / 全权托管」下控制活动 GPT 工位数和助手深度。
+> 启用本插件时，`rules/AGENTS.md` 会常驻生效。Magpie 面板的 6 档工作分工控制工作区预算、编排权与原生子代理策略。并发模式 `routing_policy.concurrency` 控制 Swarm 活动工位数和助手深度。
 
 按并发模式和任务范围选工位。Gemini 澄清目标、核对返回的证据，并向用户简报结果。
 
@@ -25,33 +25,38 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ### 模式选择
 
-在 assist 下，摸清大仓、跨 2–3 个以上文件追调用链、翻长日志/账本或做纯只读审查时优先交给 GPT，使用单个 `gpt_run(access="inspect", workspace="inherit")`。在 balanced、delegate 下，可能编辑文件或运行测试/命令的任务直接使用 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。已知 1–5 个文件的纯只读审查用同步 `gpt_ask(file_paths)`，只回传紧凑结论与文件行号。数学推导、摘要或分类也可同步咨询。
+在 assist 下，摸清大仓、跨 2–3 个以上文件追调用链、翻长日志/账本或做纯只读审查时优先交给 GPT，使用单个 `gpt_run(access="inspect", workspace="inherit")`。在 copilot、balanced、delegate、autopilot 下，交给 GPT 编辑文件或运行测试的任务使用 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。已知 1–5 个文件的纯只读审查用同步 `gpt_ask(file_paths)`，只回传紧凑结论与文件行号。四层全权档把工作区审查交给单个 `inspect` 老大，只保留无附件短咨询。
 
 | 并发模式 | 活动工位上限 | `max_depth` | 派单方式 |
 | :--- | :--- | :--- | :--- |
 | `solo` | 1 | 0 | 用 `gpt_run` 或单个 `gpt_swarm` 工位合并勘查、修改和测试。 |
 | `auto`（默认） | 3 | 1 | 默认一个工位在同一线程勘查、修改、跑测试，复用热缓存。仅在独立模块可并行或高风险需独立复核时拆 2–3 个工位。 |
-| `parallel` | 6 | 1 | 可独立推进的工作主动用一对多 `gpt_swarm` 派出 2–4 个工位，按文件或领域分工。 |
+| `parallel` | 6 | 1 | 可独立推进的工作按文件或领域分出 2–4 个工位。协同分工与执行托管中，Gemini 可直接用 `gpt_swarm`。四层全权由老大用 `board_swarm` 派工。 |
 
 `max_depth` 为 1 时工位可再加一层助手。用户明确要求「请并行开多个工位」时，本轮可超出配置的活动工位上限，`solo` 也可加一层助手。下一轮恢复配置的限制。
 
 用 `gpt_ctl` 的 `status`、`steer`、`interrupt`、`reply` 控制现有任务，或在侧边栏查看执行流。[打开 GemPT](sidecar://gempt/gempt_live/)
 
-派单时按所需能力选 `access`。只有预期不编辑文件、不运行测试的纯只读调查使用 `access="inspect"`（禁止配 `workspace="share"`）。balanced、delegate 下可能编辑文件或运行测试/命令的任务使用 `gpt_run(access="change", workspace="inherit")`，多路并发写入同一 Git 仓库时使用 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 检出，工作区未提交改动不会随行）。
+派单时按所需能力选 `access`。只有预期不编辑文件、不运行测试的纯只读调查使用 `access="inspect"`（禁止配 `workspace="share"`）。balanced、delegate、autopilot 下可能编辑文件或运行测试/命令的任务使用 `gpt_run(access="change", workspace="inherit")`，多路并发写入同一 Git 仓库时使用 `access="change"` + `workspace="share"`（基于已提交 `HEAD` 检出，工作区未提交改动不会随行）。
 
 ### Coordinator 防误操作护栏
 
 - **按范围扩编。** 先选能完成目标的最小工位数，明确每个工位负责的文件或领域。职责名称可帮助识别工位，任务单应写清交付、约束和验收。勿拆成 `cat` / `ls` 等命令中转。
-- **按风险复核。** 协同分工与全权托管默认同工位读改验到底，以复用线程内缓存（命中目标 96%+）。高风险需独立 `verifier` 时，用 `@peer [handoff]` 交接，发现问题直接交回原作者。
+- **按风险复核。** 协同分工与执行托管默认同工位读改验到底，以复用线程内缓存（命中目标 96%+）。高风险需独立 `verifier` 时，用 `@peer [handoff]` 交接，发现问题直接交回原作者。
 - **交接只写证据。** 给出变更路径、验收命令与结果、剩余风险，用 `#seq` 引用已有上下文。避免长篇复述随工位数成倍放大输出，Gemini 最后向用户汇报结论和必要证据。
 
-### 4 档工作分工双向门控
+### 6 档工作分工
 
-- **关闭 GemPT（0%）**：阻止 GPT 咨询、新派单和工位唤醒。现有任务仍可查看、回复或中止。
-- **轻量协助（约 15%，10–20%）**：Gemini 自由读写和运行命令。每回合允许咨询和一次 `inspect` + `inherit`，优先用来压缩大仓阅读。
-- **协同分工（约 50%，45–55%）**：每回合两次读取、搜索或列目录是定点核对上限，无需用满。多文件阅读及搜仓尽早外包；可能编辑文件或运行测试/命令时，直接派 `gpt_run(access="change", workspace="inherit")`，让一个工位完成勘查、修改与验证。
-- **全权托管（80% 以上）**：GPT 接手工作区探查、所有写入（包括文档与配置）和非元数据命令。整包派发调查、实施、验收。比例以未缓存输入加输出计算，按需派单。
-- 在协同分工 / 全权托管下，用户明示 `自己改` / `自己查` / `自己跑` 时，本回合由 Gemini 直接处理。
+- **关闭 GemPT（`gemini`，0%）**。Gemini 和原生子代理处理任务。现有 GPT 任务可查看或中止。
+- **轻量协助（`assist`，约 15%，10–20%）**。Gemini 自由读写和运行命令。GPT 可咨询，每回合另有一次 `inspect` + `inherit`。
+- **双写协编（`copilot`，约 35%，25–40%）**。Gemini 继续组织任务，保留写入与原生子代理。GPT 可以接手重探索、大块改动或验证，Gemini 读取和命令预算随份额调整。
+- **协同分工（`balanced`，约 50%，45–55%）**。共享编排。Gemini 每轮基准两次定点读取、一条非元数据命令和一次通用原生子代理操作。GPT 负责工作区写入。
+- **执行托管（`delegate`，约 80%，75–85%）**。共享编排。GPT 负责探查、写入和非元数据命令，Gemini 仍可直接管理多工位。
+- **四层全权（`autopilot`，约 92%，90% 以上）**。人类通过 Gemini 单点对接一个 GPT 老大。老大自己完成紧凑任务，必要时通过 `board_swarm(action="add")` 派独立工位，用 `board_join` 或 `gempt-wait --children <run_id>` 等齐并核验。Gemini 保留短咨询和宿主验收。
+
+`browser` 与 `image-generator` 始终可用。执行托管与四层全权的其余原生子代理关闭。用户明示 `自己改`、`自己查`、`自己跑` 或 `skip GemPT` 时，解除本回合的相关门控。比率按未缓存输入加输出计算。
+
+手下归入根任务的会话和用量，继承父工位权限与沙箱。`solo`、`auto`、`parallel` 分别允许 1/3/6 个活跃工位与 0/1/1 层手下，唤醒同样检查配额。父任务退出或中止时回收活动手下。
 
 ### Gemini 配对与思考强度
 
@@ -68,7 +73,7 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ## 3. Gemini → GPT Task Packet Protocol（给 GPT 下任务单规范）
 
-调用工具时把已知背景、约束、验收命令和回报格式写进 `goal`。咨询时用 `file_paths` 附上要审阅的文件。执行时提供 `cwd` 与 `access`，并发改写同一 Git 仓库时用 `access="change"` + `workspace="share"`。
+调用工具时把已知背景、约束、验收命令和回报格式写进 `goal`。支持咨询附件的档位可用 `file_paths` 附上要审阅的文件。执行时提供 `cwd` 与 `access`，并发改写同一 Git 仓库时用 `access="change"` + `workspace="share"`。
 
 给出已核实的路径、符号和报错，明确哪些接口必须保留。执行任务可在目标中给出独立的测试命令，例如 `node --test tests/test_core_node.mjs`，并要求回报实际结果和剩余风险。
 
@@ -78,16 +83,16 @@ GemPT v0.11.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` M
 
 ### 会话 Swarm
 
-普通对话中的 `gpt_run` 和 `gpt_swarm` 共用当前会话的工作台。单工位显示任务卡；增加工位、收到消息或需要回复时自动展开。
+普通 `gpt_run` 和 `gpt_swarm` 共用会话工作台。Autopilot 老大使用专属工作台，侧栏展示父子工位和根任务用量。单工位显示任务卡；增加工位、收到消息或需要回复时自动展开。
 
-- 用 `gpt_swarm(action="title"|"plan"|"add"|"status"|"model"|"kill", cli?, ...)` 规划与拉起多 CLI 工位（不消耗 AGY 原生外壳 token），并行写入用 `workspace="share"` 自动创建 worktree。
+- 协同分工与执行托管可直接用 `gpt_swarm(action="title"|"plan"|"add"|"status"|"model"|"kill", cli?, ...)` 规划与拉起多 CLI 工位（不消耗 AGY 原生外壳 token），并行写入用 `workspace="share"` 自动创建 worktree。
 - 用 `gpt_board(action="post"|"read"|"wait"|"roster")` 在共享 SQLite 消息板上协同与自动唤醒。通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 执行返回的 `gempt-wait --board <swarm_id>`。
 - 可通过 `cli` 参数或控制台 `execution.default_cli` 选择 `auto`（按模型亲和匹配已安装 CLI）或任意 11 种受支持 CLI。
 - **角色工位（按需启用）**：
   - `role="monitor"`（如 `gpt_swarm(action="add", name="monitor", role="monitor", brief="watch stalls")`）：零 LLM 进程，由守护循环每 3 分钟及发帖后巡检停摆并在消息板 `@target [stall]` 提醒唤醒。
   - `role="narrator"`（如 `gpt_swarm(action="add", name="narrator", role="narrator", brief="maintain overview")`）：只读工位，监听消息板并调用 `board_publish_view` 持续更新侧栏 Overview 卡片。
 - **消息板与模式边界**：
-  - 仅显式 `gpt_swarm` 工位接入 GemPT SQLite 消息板并支持 `@mention` 自动唤醒（`codex` / `claude` / `opencode` 注入完整板工具，其余 CLI 经 shell 调 `gempt board post/read/wait/ask/roster/swarm/publish-view`）；单任务 `gpt_run` 不发板帖。
+  - 显式 Swarm 工位与 Autopilot 老大接入 GemPT SQLite 消息板。`codex` / `claude` / `opencode` 支持原生板工具，其余 CLI 可携带本轮身份使用 `gempt board` 发帖、等齐和管理自己的手下。
   - 原生 AGY `/swarm`（`board.jsonl`）与 GemPT（`swarm.sqlite`）各自独立、不跨侧唤醒，侧栏混合视图为只读投影。
 - **提示词缓存纪律（对齐原生 Swarm）**：
   - **热上下文分叉**：新工位需继承某成员已读代码与推理时传 `fork="<member>"`（同 CLI/模型下 Codex 走原生 `thread/fork`、Claude 走 `--resume --fork-session`，其余场景自动回退板贴摘要）。

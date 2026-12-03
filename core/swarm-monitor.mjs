@@ -1,3 +1,4 @@
+import { reapOrphanedChildren } from './runs.mjs';
 import { existsSync } from 'node:fs';
 import { readCoordinatorActivity } from './live-service.mjs';
 import { commitMonitorTick, listSwarms, mentionMatchesAgent, openSwarmDb, resolveSwarmDbPath } from './swarm-bus.mjs';
@@ -136,7 +137,10 @@ export function startSwarmMonitor(options) {
   const tick = async () => {
     if (running) return;
     running = true;
-    try { await sweepSwarmMonitors(options); }
+    try {
+      await reapOrphanedChildren(options);
+      await sweepSwarmMonitors(options);
+    }
     catch (error) { console.error('[gempt swarm monitor]', error.message); }
     finally { running = false; }
   };

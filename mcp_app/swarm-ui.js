@@ -1,3 +1,4 @@
+import { formatRootRunTotals, orderRunFamily } from "../magpie_plugin/ui/app.js";
 import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "./swarm-view-state.js";
 import { buildNarratorSrcdoc, frameDataUrl } from "./narrator-bootstrap.js";
 import { channelsAt, channelRegistry, effectiveChannels } from "../core/swarm-channels.mjs";
@@ -515,6 +516,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     const li = node("li", "", "swarm-worker-row");
     li.dataset.worker = worker.name;
     li.dataset.state = worker.state || "";
+    if (worker.parent_run_id) li.dataset.helper = "true";
 
     const main = node("div", "", "swarm-worker-main");
     const top = node("div", "", "swarm-worker-top");
@@ -564,6 +566,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     main.append(top);
     for (const ch of worker.channels || []) details.append(node("span", ch === "*" ? tr("全部频道") : "#" + ch, "sw-meta-pill"));
     if (worker.wake_mode) details.append(node("span", tr(worker.wake_mode === "anything" ? "任意消息唤醒" : "提及时唤醒")));
+    if (worker.root_totals) details.append(node("span", formatRootRunTotals(worker.root_totals)));
     if (worker.added_by) details.append(node("span", tr("由 @{0} 添加", worker.added_by)));
     if (worker.worktree_path) details.append(node("span", worker.worktree_path, "mono"));
     if (worker.quota_paused_seq) {
@@ -881,8 +884,9 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
 
       if (group.workers.length) {
         const ul = node("ul", "", "swarm-worker-list");
-        for (const worker of group.workers) {
+        for (const worker of orderRunFamily(group.workers)) {
           const row = node("li", "", "sw-thread-member");
+          if (worker.parent_run_id) row.dataset.helper = "true";
           const status = node("span", "", "swarm-dot"); status.dataset.state = worker.state;
           row.append(status);
           const jump = memberJump(worker);
@@ -896,6 +900,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
           if (origin) row.append(origin);
           const ratio = worker.cache_hit_ratio ?? worker.telemetry?.cache_hit_ratio;
           if (Number.isFinite(ratio)) row.append(node("span", tr("缓存命中率") + " " + pctFmt.format(ratio), "sw-meta-pill"));
+          if (worker.root_totals) row.append(node("span", formatRootRunTotals(worker.root_totals), "sw-thread-task"));
           if (worker.task_summary) row.append(node("span", worker.task_summary, "sw-thread-task"));
           if (worker.last_post_seq) row.append(citation(worker.last_post_seq));
           ul.append(row);
@@ -936,10 +941,15 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
 
   function renderMembers() {
     const root = $("swarm-members");
-    const grouped = memberGroups(overview.roster);
+    const visible = overview.roster.filter((worker) => showKilled || worker.state !== "killed");
+    const children = new Set(visible.filter((worker) => worker.parent_run_id).map((worker) => worker.run_id));
+    const roots = new Set(visible.filter((worker) => !worker.parent_run_id).map((worker) => worker.run_id));
+    const nested = visible.filter((worker) => children.has(worker.run_id) && roots.has(worker.parent_run_id));
+    const grouped = memberGroups(overview.roster.filter((worker) => !nested.includes(worker)));
+    const hasKilled = overview.roster.some((worker) => worker.killed || worker.state === "killed");
     const toggle = $("swarm-show-killed");
-    toggle.parentElement.hidden = !grouped.killed.length;
-    const key = JSON.stringify([locale(), grouped, overview.self, showKilled, pendingConfirm, busyWorkerAction, opaqueWriteBlocked]);
+    toggle.parentElement.hidden = !hasKilled;
+    const key = JSON.stringify([locale(), grouped, nested, overview.self, showKilled, pendingConfirm, busyWorkerAction, opaqueWriteBlocked]);
     if (root.dataset.key === key) return;
     if (!busyWorkerAction && root.contains(document.activeElement) && document.activeElement.closest(".sw-model-form")) return;
     root.dataset.key = key;
@@ -950,7 +960,8 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       const names = { active: "运行中", waiting: "待命", killed: "已终止" };
       section.append(node("h2", tr(names[state]) + " · " + rows.length));
       const list = node("ul", "", "swarm-worker-list");
-      list.append(...rows.map(renderWorkerRow));
+      const rowIds = new Set(rows.map((worker) => worker.run_id));
+      list.append(...orderRunFamily([...rows, ...nested.filter((worker) => rowIds.has(worker.parent_run_id))]).map(renderWorkerRow));
       section.append(list);
       return section;
     }));

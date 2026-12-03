@@ -333,13 +333,13 @@ test('hook activates and clears the parallel bypass for each explicit user turn'
   const next = '请检查修改';
   invoke(parallel, { ...invocation, initialNumSteps: 2 });
   const enabled = bypassState();
-  assert.deepEqual(enabled, { active: true, turn_key: keyOf(parallel), at: enabled.at });
+  assert.deepEqual(enabled, { active: true, turn_key: keyOf(parallel), host_turn: JSON.parse(readFileSync(statePath)).turn_key, at: enabled.at });
   assert.ok(Number.isFinite(enabled.at));
   assert.equal(invoke('', tool).decision, 'allow');
   assert.equal(bypassState().active, true);
   assert.equal(invoke(next, tool).decision, 'allow');
   const cleared = bypassState();
-  assert.deepEqual(cleared, { active: false, turn_key: keyOf(next), at: cleared.at });
+  assert.deepEqual(cleared, { active: false, turn_key: keyOf(next), host_turn: JSON.parse(readFileSync(statePath)).turn_key, at: cleared.at });
   assert.ok(Number.isFinite(cleared.at));
   invoke(next, { ...invocation, initialNumSteps: 4 });
   assert.deepEqual(bypassState(), cleared);
@@ -382,9 +382,9 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
   assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
   assert.doesNotMatch(edit().reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
-  assert.equal(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(15)).decision, 'allow');
+  assert.equal(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(15)).decision, 'deny');
   assert.match(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(16)).reason, /Write Gate/);
-  assert.equal(edit(join(f.cwd, 'README.md')).decision, 'allow');
+  assert.equal(edit(join(f.cwd, 'README.md')).decision, 'deny');
   assert.equal(edit(join(f.cwd, '.gemini', 'antigravity', 'brain', 'prototype.js')).decision, 'allow');
   assert.equal(edit(undefined, undefined, { lastUserInput: '这里你自己改' }).decision, 'allow');
   for (const profile of ['gemini', 'assist', 'gemini_first', 'balanced']) {
@@ -896,7 +896,7 @@ test('Antigravity installer replaces a legacy target and stages a runnable Node-
   const matcher = hooks['gempt-work-split'].PreToolUse[0].matcher.split('|');
   assert.ok(matcher.includes('call_mcp_tool'));
   assert.ok(matcher.includes('run_command'));
-  assert.ok(!matcher.includes('invoke_subagent'));
+  for (const tool of ['invoke_subagent', 'define_subagent', 'run_workflow', 'swarm']) assert.ok(matcher.includes(tool));
   const hook = hooks['gempt-work-split'].SessionStart[0].command;
   assert.ok(hook.includes('work_split_hook.mjs'));
   assert.doesNotMatch(hook, /python/i);
@@ -4308,4 +4308,153 @@ test('a dispatched Swarm branch uses its isolated checkout across real worker tu
   assert.equal(again.session_id, first.session_id);
   // Both detached processes must release their checkout before fixture teardown on Windows.
   await until(() => !pidAlive(first.pid) && !pidAlive(again.pid));
+});
+
+test('six work splits enforce workspace, native helper and dispatch topology per user turn', async (t) => {
+  const f = fixture(t);
+  await appFixture(t, f);
+  const env = f.env;
+  const serverState = JSON.parse(readFileSync(env.GEMPT_APP_SERVER_STATE));
+  writeFileSync(env.GEMPT_APP_SERVER_STATE, JSON.stringify({ ...serverState, pid: process.pid }));
+  const call = (mode, name, args = {}, turnId = 'first', lastUserInput = 'Check the repository') => jsonProcess(process.execPath,
+    [hookPath], { env, input: JSON.stringify({ hookEventName: 'PreToolUse', conversationId: `matrix-${mode}`,
+      workspacePaths: [f.cwd], cwd: f.cwd, turnId, lastUserInput, toolCall: { name, args } }) }).decision;
+  const source = { Path: join(f.cwd, 'impl.mjs') };
+  const shell = (CommandLine) => ({ CommandLine });
+  const inspect = { access: 'inspect', workspace: 'inherit' };
+  const matrix = [
+    ['gemini', Infinity, Infinity, true, Infinity, false, false, false],
+    ['assist', Infinity, Infinity, true, Infinity, true, false, false],
+    ['copilot', 8, 4, true, Infinity, true, true, false],
+    ['balanced', 2, 1, false, 1, true, true, true],
+    ['delegate', 0, 0, false, 0, true, true, true],
+    ['autopilot', 0, 0, false, 0, true, true, false],
+  ];
+  for (const [mode, reads, commands, writes, native, inspection, change, swarm] of matrix) {
+    const cfg = JSON.parse(readFileSync(f.configPath));
+    cfg.routing_policy.work_split = mode;
+    writeFileSync(f.configPath, JSON.stringify(cfg));
+    const expected = (allowed) => allowed ? 'allow' : 'deny';
+    for (let attempt = 0; attempt <= Math.min(reads, 8); attempt++) {
+      assert.equal(call(mode, 'read_file', source), expected(attempt < reads), `${mode} read ${attempt}`);
+    }
+    for (let attempt = 0; attempt <= Math.min(commands, 4); attempt++) {
+      assert.equal(call(mode, 'run_command', shell('node build.mjs')), expected(attempt < commands), `${mode} command ${attempt}`);
+    }
+    assert.equal(call(mode, 'run_command', shell('git status --short')), 'allow');
+    assert.equal(call(mode, 'edit_file', source), expected(writes));
+    assert.equal(call(mode, 'write_file', { Path: join(f.cwd, 'README.md') }), expected(writes));
+    for (const Name of ['browser', 'image-generator']) assert.equal(call(mode, 'invoke_subagent', { Name }), 'allow');
+    for (const [index, name] of ['invoke_subagent', 'invoke_subagent', 'invoke_subagent', 'define_subagent', 'run_workflow', 'swarm'].entries()) {
+      assert.equal(call(mode, name, { Name: ['research', 'self', 'custom'][index] }), expected(index < native), `${mode} ${name}`);
+    }
+    assert.equal(call(mode, 'gpt_ask'), expected(mode !== 'gemini'));
+    assert.equal(call(mode, 'gpt_run', { access: 'change' }), expected(change));
+    assert.equal(call(mode, 'gpt_run', inspect), expected(inspection));
+    assert.equal(call(mode, 'gpt_run', inspect), expected(inspection && mode !== 'assist'));
+    assert.equal(call(mode, 'gpt_swarm', { action: 'add' }), expected(swarm));
+    assert.equal(call(mode, 'gpt_swarm', { action: 'status' }), expected(mode !== 'autopilot'));
+    assert.equal(call(mode, 'gpt_ctl', { action: 'status' }), 'allow');
+  }
+  assert.equal(call('autopilot', 'gpt_ask', { max_output_tokens: 500 }), 'deny');
+  assert.equal(call('autopilot', 'gpt_ask', { file_paths: ['index.mjs'] }), 'deny');
+  const windowsCli = '& "C:\\Program Files\\gempt.cmd" run --access change --goal "fix it"';
+  assert.equal(call('autopilot', 'run_command', shell(windowsCli)), 'allow');
+  assert.equal(call('autopilot', 'run_command', shell('gempt run --goal "one"; gempt run --goal "two"')), 'deny');
+  assert.equal(call('autopilot', 'invoke_subagent', { Name: 'research' }, 'override', 'skip GemPT'), 'allow');
+  assert.equal(call('autopilot', 'gpt_swarm', { action: 'add' }, 'override'), 'allow');
+  assert.equal(call('autopilot', 'gpt_swarm', { action: 'add' }, 'next'), 'deny');
+  for (const [profile, expected] of [['gemini', /turned OFF/], ['assist', /Gemini leads implementation/],
+    ['copilot', /retains writes/], ['balanced', /spot-check ceiling/], ['delegate', /0 workspace reads/], ['autopilot', /dispatch one GPT lead/i]]) {
+    const cfg = JSON.parse(readFileSync(f.configPath));
+    cfg.routing_policy.work_split = profile;
+    writeFileSync(f.configPath, JSON.stringify(cfg));
+    const start = jsonProcess(process.execPath, [hookPath], { env, input: JSON.stringify({ hookEventName: 'SessionStart',
+      conversationId: `brief-${profile}`, workspacePaths: [f.cwd] }) });
+    const guide = start.injectSteps[0].systemMessage.systemMessage;
+    assert.match(guide, expected);
+    if (profile !== 'autopilot') assert.doesNotMatch(guide, /GPT lead/);
+  }
+});
+
+test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage and cascade', async (t) => {
+  const f = fixture(t);
+  const usage = { inputTokens: 8200, cachedInputTokens: 800, outputTokens: 600, totalTokens: 8800 };
+  const packets = await appFixture(t, f, { usage: [{ total: usage, last: usage }] });
+  const { childRuns, reapOrphanedChildren, rootRunTotalsFor } = await import('../core/runs.mjs');
+  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+  const { waitForChildren } = await import('../core/wait.mjs');
+  const cfg = JSON.parse(readFileSync(f.configPath));
+  cfg.routing_policy.work_split = 'autopilot';
+  writeFileSync(f.configPath, JSON.stringify(cfg));
+  const host = 'lead-integration';
+  const request = { cwd: f.cwd, host_conversation_id: host, cli: 'codex', goal: 'Hold this turn as lead', access: 'inspect' };
+  const tool = async (name, args) => JSON.parse((await handleTool(name, args, f.env, f)).content[0].text);
+  await assert.rejects(tool('gpt_swarm', { action: 'add', name: 'direct', brief: 'Review', cwd: f.cwd, host_conversation_id: host }), /lead manages/);
+  const attempts = await Promise.allSettled([tool('gpt_run', request), tool('gpt_run', request)]);
+  assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled').length, 1);
+  assert.match(attempts.find((attempt) => attempt.status === 'rejected').reason.message, /One active GPT lead/);
+  const lead = attempts.find((attempt) => attempt.status === 'fulfilled').value;
+  const running = async (id) => until(() => { const run = readRun(id, f.sessionsDir); return run.turn_id && run; });
+  const parent = await running(lead.run_id);
+  assert.deepEqual([parent.swarm_id, parent.parent_run_id, parent.root_run_id, parent.actor, parent.depth], [lead.swarm_id, null, lead.run_id, 'lead', 0]);
+  const prompt = packets.find(({ method }) => method === 'turn/start').params.input[0].text;
+  assert.match(prompt, /You are the GPT lead/);
+  const context = /--worker-context "([^"]+)"/.exec(prompt)[1];
+  const boardCli = async (args, path = context) => {
+    const { stdout } = await execFileAsync(process.execPath, [cliPath, 'board', ...args, '--worker-context', path],
+      { cwd: f.cwd, env: f.env, timeout: 15_000 });
+    return JSON.parse(stdout);
+  };
+  const board = async (name, args, record = parent) => JSON.parse((await handleBoardMcpTool(name, args, f.env,
+    { ...f, swarmId: record.swarm_id, agentName: record.swarm_agent, runId: record.run_id })).content[0].text);
+  await assert.rejects(boardCli(['roster'], context.replace(/worker-[^/]+$/, 'worker-00000000-0000-0000-0000-000000000000.json')), /Invalid worker context/);
+  await assert.rejects(board('board_swarm', { action: 'add', name: 'writer', brief: 'Change anything', access: 'change' }), /inspect-only/);
+  const addArgs = (name, brief) => ({ action: 'add', name, brief });
+  const scout = await boardCli(['swarm', 'add', '--args-json', JSON.stringify(addArgs('scout', 'Inspect the implementation'))]);
+  const scoutId = scout.workers[0].run_id;
+  const read = await waitForRun(scoutId, { ...f, timeoutSec: 10 });
+  assert.equal(read.state, 'finished', read.error);
+  await until(async () => (await getWorker(lead.swarm_id, 'scout', f)).state === 'waiting');
+  assert.deepEqual([read.parent_run_id, read.root_run_id, read.depth, read.access, read.sandbox, read.network_access, read.host_conversation_id],
+    [lead.run_id, lead.run_id, 1, 'inspect', 'read-only', false, host]);
+  const lineage = getRunLineage(scoutId, f);
+  assert.deepEqual([lineage.parent_run_id, lineage.root_run_id, lineage.parent_worker], [lead.run_id, lead.run_id, 'lead']);
+  const joined = await boardCli(['join']);
+  assert.deepEqual([joined.parent_run_id, joined.state, joined.children.map(({ run_id }) => run_id)], [lead.run_id, 'finished', [scoutId]]);
+  const cliWait = await execFileAsync(process.execPath, [fileURLToPath(new URL('../core/wait.mjs', import.meta.url)), '--children', lead.run_id], { env: f.env });
+  assert.equal(JSON.parse(cliWait.stdout).children[0].run_id, scoutId);
+  const [one, two] = await Promise.all([board('board_swarm', addArgs('worker-one', 'Hold this turn')),
+    board('board_swarm', addArgs('worker-two', 'Request a cross-check'))]);
+  const holding = await Promise.all([one, two].map((item) => running(item.workers[0].run_id)));
+  await until(() => readRun(holding[1].run_id, f.sessionsDir).state === 'waiting_gemini');
+  const awaiting = await board('board_join', {});
+  assert.equal(awaiting.state, 'waiting_gemini');
+  assert.ok(awaiting.children.some((child) => child.run_id === holding[1].run_id && child.state === 'waiting_gemini'));
+  await assert.rejects(board('board_swarm', addArgs('grandchild', 'Check one thing'), holding[0]), /Helper depth limit/);
+  const wake = await board('board_post', { text: '@scout Inspect the follow-up' });
+  assert.match(wake.deliveries.find(({ worker }) => worker === 'scout')?.reason, /Active worker limit/);
+  assert.equal((await getWorker(lead.swarm_id, 'scout', f)).run_id, scoutId);
+  await tool('gpt_ctl', { action: 'cancel', run_id: lead.run_id });
+  for (const run of holding) assert.equal((await waitForRun(run.run_id, { ...f, timeoutSec: 10 })).state, 'interrupted');
+  const rootTotals = rootRunTotalsFor(f.sessionsDir).get(lead.run_id);
+  assert.equal(rootTotals.helpers, 3);
+  assert.equal(rootTotals.fresh_tokens, 32_000);
+  const ratio = readHostFreshRatio(host, { ...f, profile: 'autopilot' });
+  assert.equal(ratio.gpt_fresh_tokens, 32_000);
+  assert.equal(readHostFreshRatio('unrelated', f).gpt_fresh_tokens, 0);
+  assert.equal((await getWorker(lead.swarm_id, 'worker-one', f)).state, 'killed');
+  assert.equal((await getWorker(lead.swarm_id, 'scout', f)).state, 'stopped');
+  assert.equal((await waitForChildren(lead.run_id, f)).state, 'incomplete');
+  await assert.rejects(boardCli(['roster']), /no longer active/);
+
+  const crash = await tool('gpt_run', { ...request, host_conversation_id: 'lead-abnormal-exit' });
+  const doomed = await running(crash.run_id);
+  const helper = await board('board_swarm', addArgs('orphan-check', 'Hold this turn'), doomed);
+  const orphan = await running(helper.workers[0].run_id);
+  process.kill(doomed.pid, 'SIGTERM');
+  await until(() => !['queued', 'running', 'waiting_gemini'].includes(readRun(doomed.run_id, f.sessionsDir).state));
+  await reapOrphanedChildren(f);
+  assert.equal((await waitForRun(orphan.run_id, { ...f, timeoutSec: 10 })).state, 'interrupted');
+  assert.equal(childRuns(doomed.run_id, f.sessionsDir)[0].root_run_id, doomed.run_id);
 });

@@ -1,5 +1,5 @@
 import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
-import { isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, stateEntries } from '../../core/runs.mjs';
+import { isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, rootRunTotals, rootRunTotalsFor, stateEntries } from '../../core/runs.mjs';
 import { isValidSessionId } from '../../core/state.mjs';
 import {
   existsSync, lstatSync, readdirSync, statSync,
@@ -210,6 +210,7 @@ export function readRecentActivity(sessionsDir, limit = 6) {
       catch { continue; }
       recentRuns.push({
         run_id: String(reconciled.run_id || dirEntry.name),
+        ...(reconciled.root_run_id && { root_run_id: reconciled.root_run_id, parent_run_id: reconciled.parent_run_id, depth: reconciled.depth }),
         session_id: reconciled.session_id ?? null,
         state: String(reconciled.state || 'unknown'),
         cwd_name: workspaceName(reconciled.cwd),
@@ -234,15 +235,21 @@ export function readRecentActivity(sessionsDir, limit = 6) {
       }
     }
   }
+  if (recentRuns.some((run) => run.root_run_id)) {
+    const totals = rootRunTotalsFor(sessionsDir);
+    for (const run of recentRuns) if (totals.has(run.run_id)) run.root_totals = totals.get(run.run_id);
+  }
   return { recentSessions, recentRuns };
 }
 
 export function readActiveRuns(sessionsDir) {
   const nowMs = Date.now();
   const result = [];
+  const allRuns = [];
   for (const { id, mtime: modifiedMs, stat } of stateEntries(sessionsDir)) {
     let reconciled;
     try { reconciled = readRun(id, sessionsDir, { stat, readonly: true, allowLegacyId: true }); } catch { continue; }
+    if (reconciled.root_run_id) allRuns.push(reconciled);
     if (!isRunOccupying(reconciled, nowMs, modifiedMs)) continue;
     result.push({
       ...runRuntimeSummary(reconciled),
@@ -260,6 +267,8 @@ export function readActiveRuns(sessionsDir) {
       ...(reconciled.remote_turn_unconfirmed ? { remote_turn_unconfirmed: true } : {}),
     });
   }
+  const totals = rootRunTotals(allRuns);
+  for (const run of result) if (totals.has(run.run_id)) run.root_totals = totals.get(run.run_id);
   return result;
 }
 

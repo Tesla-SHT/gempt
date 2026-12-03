@@ -17,14 +17,15 @@ import { readAppServerState } from './app-server-client.mjs';
 import { findCodexCli } from './app-server-manager.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { detectAvailableRunners, getRunner, nativeSessionId, resolveRunnerId } from '../../core/runners/registry.mjs';
-import { listActiveRoster, runDirectory, saveRun } from '../../core/runs.mjs';
+import { listActiveRoster, runCancelRequested, runDirectory, saveRun } from '../../core/runs.mjs';
+import { readHostContext } from '../../core/host-context.mjs';
 import { readHostFreshRatio } from '../../core/host-fresh.mjs';
 import { readWarmContext, saveWarmContext } from '../../core/warm-context.mjs';
 import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
 import { TOOLS, outputTokensSchema, timeoutSchema } from '../../core/tool-schemas.mjs';
-import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getExecSandboxConfig, getMcpEffort, getPairing, withDispatchPolicy, checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
+import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getExecSandboxConfig, getMcpEffort, getPairing, withDispatchPolicy, checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, hasRuntimeConfig, isPairingModelId, workSplitBypass } from '../../core/config.mjs';
 import { pickDelegatePlan } from '../../core/magpie.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, openSync, readFileSync, readSync, rmSync, statSync, closeSync } from 'node:fs';
@@ -805,6 +806,9 @@ export function createExecutionTools({
   execRunFile,
   newExecSession,
   projection,
+  sandboxCeiling,
+  workerContext,
+  gptLead,
   allowSandboxUpgrade,
   worktreePath,
   sourceCwd,
@@ -937,7 +941,11 @@ export function createExecutionTools({
           }
         }
 
-        const policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
+        let policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
+        if (!policyHost) {
+          const host = readHostContext(configPath, args.cwd).conversation_id;
+          if (host && getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), host)) === 'autopilot') policyHost = host;
+        }
         const runtime = await resolveRuntimeConfig({
           configPath, hostConversationId: policyHost,
           tierForProbe: args?.tier ?? priorSession?.tier,
@@ -946,7 +954,8 @@ export function createExecutionTools({
           env,
         });
         const workSplit = getWorkSplit(runtime.cfg);
-        const gate = checkWorkSplitDispatch(workSplit, 'gpt_ask', args);
+        const bypass = workSplitBypass(runtime.configPath, policyHost);
+        const gate = checkWorkSplitDispatch(workSplit, 'gpt_ask', args, { bypass });
         if (!gate.allowed) throw new Error(gate.reason);
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, {
           allowChore: true, probeTimeoutMs,
@@ -957,7 +966,8 @@ export function createExecutionTools({
         const apiMode = args?.api_mode
           ? (VALID_API_MODES.has(args.api_mode) ? args.api_mode : (() => { throw new Error(`Invalid api_mode '${args.api_mode}'.`); })())
           : resolved.apiMode;
-        const maxTokens = args.max_output_tokens === undefined ? resolved.maxOutputTokens : args.max_output_tokens;
+        const configuredMax = args.max_output_tokens === undefined ? resolved.maxOutputTokens : args.max_output_tokens;
+        const maxTokens = workSplit === 'autopilot' && !bypass ? Math.min(configuredMax ?? 256, 256) : configuredMax;
         if (maxTokens != null && !(Number.isInteger(maxTokens) && maxTokens > 0)) {
           throw new Error('Invalid max_output_tokens: expected null or a positive integer.');
         }
@@ -973,7 +983,7 @@ export function createExecutionTools({
 
         const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
         const limits = { ...runtime.cfg?.limits };
-        if (fileList.length && limits.max_total_context_bytes == null && WORKLOAD.profiles[workSplit].target_band[1] < 100) {
+        if (fileList.length && limits.max_total_context_bytes == null && ['assist', 'copilot', 'balanced'].includes(workSplit)) {
           const guardAttachments = workSplit === 'assist' || (hostId && readHostFreshRatio(hostId, {
             sessionsDir: resolvedSessionsDir, brainDir: env.GEMPT_AGY_BRAIN_DIR, configPath: runtime.configPath, profile: workSplit,
           }).status === 'over_target');
@@ -1202,7 +1212,11 @@ export function createExecutionTools({
         });
 
         runtime.cfg = withDispatchPolicy(runtime.cfg, dispatchPolicy);
-        const { defaultSandbox: hostDefaultSandbox, sandbox, unrestrictedInspect, networkAccess } = getExecSandboxConfig(runtime.cfg, args);
+        const sandboxConfig = getExecSandboxConfig(runtime.cfg, args);
+        const hostDefaultSandbox = sandboxConfig.defaultSandbox;
+        const unrestrictedInspect = !sandboxCeiling && sandboxConfig.unrestrictedInspect;
+        const networkAccess = sandboxConfig.networkAccess && (!sandboxCeiling || sandboxCeiling.networkAccess);
+        const sandbox = sandboxCeiling && args.access === 'inspect' ? 'read-only' : sandboxConfig.sandbox;
 
         if (priorSession?.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
           throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
@@ -1223,6 +1237,9 @@ export function createExecutionTools({
             throw new Error(`Requested sandbox '${reqSbx}' cannot increase ceiling '${ceiling}'.`);
           }
           effectiveSandbox = reqSbx;
+        }
+        if (sandboxCeiling && SANDBOX_RANK[effectiveSandbox] > SANDBOX_RANK[sandboxCeiling.sandbox]) {
+          effectiveSandbox = sandboxCeiling.sandbox;
         }
 
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, { probeTimeoutMs });
@@ -1266,6 +1283,10 @@ export function createExecutionTools({
         const warmScope = { hostId, cwd: workdir, sessionsDir: resolvedSessionsDir };
         const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
           verification: args.verification, expectedReport: args.expected_report, writable: effectiveSandbox !== 'read-only' };
+        const workerPath = process.platform === 'win32' ? workerContext?.replaceAll('\\', '/') : workerContext;
+        const workerBrief = [gptLead && 'You are the GPT lead. Handle small or tightly coupled work yourself. For independent work use board_swarm(action="add") to dispatch helpers within the active-worker limit. Use board_join to collect receipts, verify the combined result, and report to Gemini.',
+          workerPath && `CLI fallback: use gempt board swarm add --args-json with a JSON object containing name and brief, or gempt board join. Pass --worker-context "${workerPath}". The context is valid for this turn.`].filter(Boolean).join('\n');
+        const withWorkerContext = (prompt) => [prompt, workerBrief].filter(Boolean).join('\n\n');
         let turnContent;
         function promptForTurn(resume) {
           // Persist each turn's own input. Replaying a prompt that already contains the
@@ -1273,9 +1294,9 @@ export function createExecutionTools({
           turnContent = resume && swarmWake
             ? [goal, promptFields.writable && EDIT_GUIDANCE].filter(Boolean).join('\n\n')
             : buildExecPrompt({ ...promptFields, isResume: resume });
-          if (resume) return turnContent;
+          if (resume) return withWorkerContext(turnContent);
           const card = readWarmContext(warmScope);
-          if (!priorTurns.length) return [turnContent, card].filter(Boolean).join('\n\n');
+          if (!priorTurns.length) return withWorkerContext([turnContent, card].filter(Boolean).join('\n\n'));
           const history = priorTurns.flatMap((entry) => {
             if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
             return [entry?.goal, entry?.reply ?? entry?.text].filter((text) => typeof text === 'string');
@@ -1283,8 +1304,8 @@ export function createExecutionTools({
           const heading = sandboxUpgraded && priorSession.sandbox === 'read-only'
             ? 'Carryover from the prior read-only Codex thread (for context):'
             : 'Carryover from the prior execution thread (for context):';
-          return buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
-            .filter(Boolean).join('\n\n') });
+          return withWorkerContext(buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
+            .filter(Boolean).join('\n\n') }));
         }
         const prompt = promptForTurn(canResumeRunner);
 
@@ -1333,11 +1354,13 @@ export function createExecutionTools({
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: swarmFork.prompt } : null;
         const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox };
-        saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli });
+        saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
+          sandbox: effectiveSandbox, network_access: networkAccess });
+        if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let res;
         try {
           res = await runner.runTurn({
-            nativeFork,
+            nativeFork: nativeFork && { ...nativeFork, prompt: withWorkerContext(nativeFork.prompt) },
             useBoardMcp: Boolean(resolvedCli === 'codex' && explicitWorker && (nativeFork
               ? !forkSourceHasDynamicBoardTools : (canResumeRunner && !priorHasDynamicBoardTools))),
             onSessionMissing: () => promptForTurn(false),

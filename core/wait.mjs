@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { ACTIVE_STATES, buildReplyCommand, changedFiles, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
+import { ACTIVE_STATES, buildReplyCommand, changedFiles, childRuns, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
 import { visitJournal } from './run-journal.mjs';
@@ -18,6 +18,7 @@ const FULL_COMMAND_BYTES = 1024;
 const FULL_OUTPUT_TAIL_BYTES = 2048;
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
 export const waitUsage = (command) => `Usage: ${command} [--all] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
+  + `       ${command} --children RUN_ID [--heartbeat-sec N]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
 export const STATUS_USAGE = 'Usage: gempt status [RUN_ID | --run-id RUN_ID | --run-ids RUN_ID[,RUN_ID...]] [--wait | --wait-all] [--heartbeat-sec N] [--stale-sec N] [--config PATH] [--json]';
 
@@ -333,6 +334,33 @@ function boardQuestion(message) {
       + ` --reply-to ${message.seq} --text "@${message.from_agent} <answer>"` };
 }
 
+export async function waitForChildren(parentRunId, { sessionsDir, configPath, env, heartbeatSec = HEARTBEAT_SEC } = {}) {
+  const parent = readRun(parentRunId, sessionsDir);
+  const monitor = waitMonitor(heartbeatSec, 0, sessionsDir);
+  let runs = childRuns(parentRunId, sessionsDir);
+  while (runs.length) {
+    const joined = await waitForRuns(runs.map(({ run_id }) => run_id), { sessionsDir, configPath, env, waitAll: true, heartbeatSec,
+      shouldReturn({ runs }) {
+        monitor.inspect(Object.entries(runs).map(([label, record]) => ({ label: record.swarm_agent || label, record })));
+        return Object.values(runs).some((run) => pendingToolCalls(run).length);
+      },
+    });
+    const latest = childRuns(parentRunId, sessionsDir);
+    runs = Object.values(joined.runs);
+    if (runs.some((run) => ACTIVE_STATES.has(run.state)) || latest.length === runs.length) break;
+    runs = latest;
+  }
+  const waiting = runs.some((run) => ACTIVE_STATES.has(run.state));
+  return { parent_run_id: parentRunId, root_run_id: parent.root_run_id || parentRunId,
+    state: waiting ? 'waiting_gemini' : runs.every((run) => run.state === 'finished') ? 'finished' : 'incomplete',
+    children: runs.map((run) => {
+      const receipt = compactRunReceipt(run);
+      return { name: run.swarm_agent, run_id: run.run_id, state: run.state,
+        ...(receipt.text ? { text: commandExcerpt(receipt.text, 512) } : {}), ...(receipt.error ? { error: commandExcerpt(receipt.error, 256) } : {}),
+        ...replyFields(run) };
+    }) };
+}
+
 export async function runWait(args, { sessionsDir, readOnly = false, command = 'gempt-wait' } = {}) {
   const legacy = args[0] === 'status';
   const usage = legacy ? STATUS_USAGE : waitUsage(command);
@@ -350,6 +378,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
           full: { type: 'boolean' },
           raw: { type: 'boolean' },
           board: { type: 'string' },
+          children: { type: 'string' },
           since: { type: 'string' },
           channel: { type: 'string' },
           'all-messages': { type: 'boolean' },
@@ -366,6 +395,12 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     };
     const heartbeatSec = seconds('heartbeat-sec', HEARTBEAT_SEC);
     const staleSec = seconds('stale-sec', STALE_SEC);
+    if (values.children !== undefined) {
+      if (positionals.length || values.all || values.board || values.full || values.raw) throw new Error('Use --children with a parent run ID.');
+      const result = await waitForChildren(values.children, { sessionsDir, heartbeatSec });
+      console.log(JSON.stringify(result));
+      return Number(result.state === 'incomplete');
+    }
     if (values.board !== undefined) {
       if (!values.board || positionals.length || values.all) throw new Error('Expected --board SWARM_ID without run IDs or --all.');
       const since = values.since !== undefined ? Number(values.since) : 0;

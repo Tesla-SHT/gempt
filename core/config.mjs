@@ -349,21 +349,26 @@ export function getWorkSplit(cfg) {
 
 export function isWorkSplitExecEnabled(mode) {
   const normalized = normalizeWorkSplit(mode) ?? DEFAULT_WORK_SPLIT;
-  return normalized === 'balanced' || normalized === 'delegate';
+  return !['gemini', 'assist'].includes(normalized);
 }
 
-export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}) {
+export function workSplitBypass(configPath, host) {
+  const state = typeof host === 'string' && host && readJsonSafe(hookStatePath(configPath, host));
+  return Boolean(state?.turn_key && state.fresh_bypass_turn === state.turn_key);
+}
+
+export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}, { worker = false, bypass = false } = {}) {
   const normalized = normalizeWorkSplit(mode) ?? DEFAULT_WORK_SPLIT;
-  if (normalized === 'balanced' || normalized === 'delegate') return { allowed: true };
   const isSwarmDispatch = toolName === 'gpt_swarm'
     && !SWARM_MAINTENANCE_ACTIONS.has(String(toolArgs?.action || 'status').trim());
   if (normalized === 'gemini') {
-    if (toolName === 'gpt_ask' || toolName === 'gpt_run' || isSwarmDispatch) {
+    if (toolName === 'gpt_ask' || toolName === 'gpt_run' || isSwarmDispatch
+      || (toolName === 'gpt_ctl' && ['steer', 'reply'].includes(toolArgs.action))) {
       return {
         allowed: false,
         reason: `[GemPT OFF] GemPT is turned OFF in settings (${toolName} blocked). `
           + 'Handle this task directly in Gemini without dispatching to GPT. '
-          + '(Only gpt_ctl, gpt_board, and gpt_swarm status/models/kill remain available for existing tasks.)',
+          + '(Use status, board history, or interrupt for existing tasks.)',
       };
     }
     return { allowed: true };
@@ -379,6 +384,16 @@ export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}) {
       };
     }
     return { allowed: true };
+  }
+  if (isSwarmDispatch && normalized === 'copilot' && !worker) {
+    return { allowed: false, reason: '[GemPT Copilot] Delegate bounded tasks with gpt_run. Direct Swarm orchestration starts at Balanced.' };
+  }
+  if (WORKLOAD.profiles[normalized].orchestrator === 'gpt_lead' && !worker && !bypass && toolName === 'gpt_swarm') {
+    return { allowed: false, reason: '[GemPT Autopilot] Dispatch one GPT lead with gpt_run. The lead manages the Swarm.' };
+  }
+  if (normalized === 'autopilot' && !bypass && toolName === 'gpt_ask'
+    && (toolArgs.file_paths?.length || toolArgs.max_output_tokens > 256 || toolArgs.goal?.length > 2048 || toolArgs.session_id)) {
+    return { allowed: false, reason: '[GemPT Autopilot] Use a brief gpt_ask without attachments (at most 256 output tokens), or dispatch the lead.' };
   }
   return { allowed: true };
 }

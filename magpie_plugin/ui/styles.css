@@ -808,11 +808,11 @@ button.status-chip:focus-visible {
 .policy-bar input, #policy-profile { min-width: 0; max-width: min(100%, 20em); }
 .policy-bar .execution-choice { row-gap: 6px; }
 .work-controls { display: grid; gap: 15px; border-top: 1px solid var(--gp-border); padding: 14px 0; min-width: 0; }
-.work-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.work-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .work-option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 2px 6px; border: 1px solid var(--gp-border); border-radius: 7px; padding: 7px; cursor: pointer; }
 .work-option input { grid-row: span 2; margin: 0; accent-color: var(--gp-fg); }
 .work-option strong { font-size: 12px; font-weight: 600; }
-.work-option small { font-size: 11px; color: var(--gp-muted); }
+.work-option small { min-width: 0; overflow-wrap: anywhere; font-size: 11px; color: var(--gp-muted); }
 .work-option:has(:checked) { border-color: var(--gp-fg); background: var(--gp-subtle); }
 .work-option:focus-within { outline: 2px solid var(--gp-focus); }
 .execution-choice .control-hint { flex-basis: 100%; overflow-wrap: anywhere; }
@@ -871,6 +871,7 @@ select:focus-visible, .sync-retry:focus-visible {
   gap: 6px 12px;
   padding: 9px 12px;
 }
+.active-run[data-helper], .recent-row[data-helper] { padding-inline-start: 20px; }
 .active-run + .active-run { border-top: 1px solid var(--gp-border); }
 .active-run-info { flex: 1; min-width: 0; }
 .active-run-meta,

@@ -8,7 +8,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Read|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|edit_file|write_file|run_command|call_mcp_tool|gpt_run|gpt_swarm|gpt_ask|gpt_ctl|gpt_board|mcp_gempt_gempt_gpt_run|mcp_gempt_gempt_gpt_swarm|mcp_gempt_gempt_gpt_ask|mcp_gempt_gempt_gpt_ctl|mcp_gempt_gempt_gpt_board",
+        "matcher": "Read|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|edit_file|write_file|run_command|invoke_subagent|define_subagent|run_workflow|swarm|call_mcp_tool|gpt_run|gpt_swarm|gpt_ask|gpt_ctl|gpt_board|mcp_gempt_gempt_gpt_run|mcp_gempt_gempt_gpt_swarm|mcp_gempt_gempt_gpt_ask|mcp_gempt_gempt_gpt_ctl|mcp_gempt_gempt_gpt_board",
         "hooks": [
           { "type": "command", "command": "node ./work_split_hook.mjs", "timeout": 15 }
         ]

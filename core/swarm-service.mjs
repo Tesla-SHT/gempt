@@ -7,7 +7,7 @@ import { resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { readHostContext } from './host-context.mjs';
 import { cacheHitRatio } from './token-usage.mjs';
 import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMemberActivity, runSummary } from './live-service.mjs';
-import { interruptRun, readRun, stateEntries } from './runs.mjs';
+import { interruptRun, readRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
@@ -299,6 +299,8 @@ async function getOverview(args, options) {
   try {
     const overview = await assertExistingScopedSwarm(swarmId, sessionsDir, roots, { db, analytics: true });
     const counts = countRosterStates(overview.roster);
+    const totals = overview.roster.some((worker) => worker.role === 'lead' || worker.parent_run_id)
+      ? rootRunTotalsFor(sessionsDir, (run) => run.swarm_id === swarmId && recordInWorkspace(run, roots)) : new Map();
     const roster = overview.roster.map((worker) => {
       if (!worker.run_id) return worker;
       let record;
@@ -307,7 +309,8 @@ async function getOverview(args, options) {
       if (!recordInWorkspace(record, roots) || (record.swarm_id && record.swarm_id !== swarmId)
           || (record.swarm_agent && record.swarm_agent !== worker.name)) return worker;
       const run = runSummary(record, true);
-      return { ...worker, cli: record.result?.cli || record.cli || worker.cli, model: run.model || worker.model,
+      return { ...worker, ...(totals.has(run.run_id) && { root_totals: totals.get(run.run_id) }),
+        root_run_id: run.root_run_id, depth: run.depth, cli: record.result?.cli || record.cli || worker.cli, model: run.model || worker.model,
         telemetry: { state: run.state, usage: run.usage, cache_hit_ratio: cacheHitRatio(run.usage),
           last_message: run.last_message, can_control: run.can_control, can_interrupt: run.can_interrupt } };
     });
@@ -494,9 +497,10 @@ const timeMs = (time) => Date.parse(time) || 0;
 const items = (value) => Array.isArray(value) ? value : [];
 
 function runFields(run) {
-  const { cli, model, run_id, session_id, worktree_path, host_conversation_id, state, last_message, can_control, can_interrupt } = run;
+  const { cli, model, run_id, session_id, worktree_path, host_conversation_id, state, last_message, can_control, can_interrupt,
+    root_run_id, parent_run_id, depth } = run;
   const ratio = cacheHitRatio(run.usage);
-  return { cli, model, run_id, session_id, worktree_path, host_conversation_id, cache_hit_ratio: ratio,
+  return { cli, model, run_id, session_id, worktree_path, host_conversation_id, root_run_id, parent_run_id, depth, cache_hit_ratio: ratio,
     telemetry: { state, last_message, can_control, can_interrupt, cache_hit_ratio: ratio } };
 }
 
@@ -825,6 +829,8 @@ function rosterKeyFor(snapshot) {
 
 function membersFor(snapshot, env) {
   if (snapshot.native) return snapshot.members;
+  const totals = snapshot.members.some((worker) => worker.role === 'lead' || worker.parent_run_id)
+    ? rootRunTotalsFor(snapshot.sessionsDir, (run) => run.swarm_id === snapshot.swarm.id && recordInWorkspace(run, snapshot.roots)) : new Map();
   return snapshot.members.map((worker) => {
     let run;
     let activity = { steps: 0, activity: '', activityKind: '' };
@@ -840,7 +846,8 @@ function membersFor(snapshot, env) {
         }
       } catch (error) { if (![400, 404].includes(error.status)) throw error; }
     }
-    return { ...worker, isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
+    return { ...worker, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
+      ...(run?.root_run_id && { root_run_id: run.root_run_id, depth: run.depth }), isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
       status: activity.state || worker.state, killed: worker.state === 'killed', roleWorker: roleWorker(worker),
       narrator: worker.role === 'narrator', channels: effectiveChannels(worker.role, worker.channels, worker.name),
       ...activity, task: worker.task_summary || '', lastPostSeq: worker.last_post_seq,

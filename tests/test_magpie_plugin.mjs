@@ -1432,7 +1432,7 @@ test('page server preserves custom tier model IDs through failover and forwards 
     const stateJson = await stateRes.json();
     assert.equal(stateJson.work_split, 'assist');
     assert.equal(stateJson.swarm_split, undefined);
-    assert.deepEqual(Object.keys(stateJson.work_profiles), ['gemini', 'assist', 'balanced', 'delegate']);
+    assert.deepEqual(Object.keys(stateJson.work_profiles), ['gemini', 'assist', 'copilot', 'balanced', 'delegate', 'autopilot']);
     assert.equal(stateJson.auto_effort, false);
     assert.equal(stateJson.mcp_effort, 'high');
     assert.equal(stateJson.pairings.hydrogen, 'default');
@@ -2763,7 +2763,7 @@ test('token-ratio makes fresh tokens primary and retains weighted work and cache
       const ratio = resolveBudget(profile, options);
       assert.equal(ratio.profile, normalized);
       assert.equal(ratio.target_gpt_share, { gemini: 0, assist: 15, balanced: 50, delegate: 80 }[normalized]);
-      assert.deepEqual(ratio.target_band, { gemini: [0, 0], assist: [10, 20], balanced: [45, 55], delegate: [80, 100] }[normalized]);
+      assert.deepEqual(ratio.target_band, { gemini: [0, 0], assist: [10, 20], balanced: [45, 55], delegate: [75, 85] }[normalized]);
       assert.equal(ratio.status, normalized === 'gemini' ? 'off' : 'under_target');
       assert.equal(ratio.metric, 'uncached_fresh_in_plus_out');
       assert.equal(ratio.actual_gpt_share, 9.9);
@@ -2982,7 +2982,7 @@ test('summary and overview avoid a stalled gateway, and the separate probe coale
   const read = (path) => fetch(base + '/api/' + path, { headers }).then((res) => res.json());
   const summary = await read('summary');
   assert.equal(summary.routing.profile, 'delegate');
-  assert.equal(summary.routing.label, '全权托管');
+  assert.equal(summary.routing.label, '执行托管');
   assert.equal(summary.magpie.reachable, null);
   assert.equal('token_ratio' in await read('overview'), false);
   assert.deepEqual(Object.keys(await read('active-runs')).sort(), ['active_runs', 'app_server']);
@@ -3703,7 +3703,7 @@ test('token-ratio status uses exact uncached shares, inclusive bands and a 20k f
   assert.equal(status('gemini', 9_000), 'off');
   assert.equal(status('assist', 0, 0), 'no_data');
   assert.equal(status('assist', 10_000, 19_999), 'warming_up');
-  for (const [mode, low, high] of [['assist', 2_000, 4_000], ['balanced', 9_000, 11_000], ['delegate', 16_000, 20_000]]) {
+  for (const [mode, low, high] of [['assist', 2_000, 4_000], ['balanced', 9_000, 11_000], ['delegate', 15_000, 17_000], ['copilot', 5_000, 8_000], ['autopilot', 18_000, 20_000]]) {
     assert.equal(status(mode, low - 1), 'under_target');
     assert.equal(status(mode, low), 'on_target');
     assert.equal(status(mode, high), 'on_target');

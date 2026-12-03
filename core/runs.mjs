@@ -1,12 +1,12 @@
 import { once } from 'node:events';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
+import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost, VALID_SANDBOXES, workSplitBypass } from './config.mjs';
 import { turnFreshControl, turnQuotas } from './host-fresh.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
@@ -18,7 +18,8 @@ import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExterna
 import { saveRun, turnEvidence } from './run-journal.mjs';
 import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
-import { resolveImplicitSwarmId, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
+import { terminateProcessTree } from './runners/detect.mjs';
+import { getWorker, retireChildWorkers, resolveImplicitSwarmId, setSwarmTitle, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id;
 const turnOf = (r) => r.turn_id || r.progress?.turn_id;
@@ -90,7 +91,9 @@ export function runRuntimeSummary(record) {
   const interruptReason = controlReason(runtime, runner, 'interrupt');
   const stringField = (value, max) => typeof value === 'string' ? value.slice(0, max) || null : null;
   return {
-    cli: stringField(cli, 32), can_control: !steerReason, can_steer: !steerReason, can_interrupt: !interruptReason,
+    cli: stringField(cli, 32), can_control: !steerReason, can_steer: !steerReason,
+    can_interrupt: !interruptReason || Boolean(record.actor && ACTIVE_STATES.has(record.state)),
+    ...(record.root_run_id ? { root_run_id: record.root_run_id, parent_run_id: record.parent_run_id, actor: record.actor, depth: record.depth } : {}),
     control_reason: record.state === 'queued' ? 'waiting_for_turn' : (steerReason && interruptReason),
     native_session_id: stringField(nativeSessionId(runtime), 512),
     codex_thread_id: stringField(runtime.codex_thread_id, 512),
@@ -348,6 +351,9 @@ const pendingProbes = new Map();
 const retryAfter = new Map();
 
 export async function refreshRun(record, options = {}) {
+  if (!ACTIVE_STATES.has(record.state) && record.swarm_id && !record.parent_run_id && !record.implicit_swarm_worker) {
+    await cascadeChildRuns(record, options);
+  }
   if (!record.remote_turn_unconfirmed || !runnerCanReconcile(record)) return record;
   const runner = getRunner(cliOf(record));
   const directory = runDirectory(record.run_id, options.sessionsDir);
@@ -513,9 +519,75 @@ export async function steerRun(runId, message, opts) {
   return controlRun(runId, 'steer', message, opts);
 }
 
-export function interruptRun(runId, opts) {
-  return controlRun(runId, 'interrupt', undefined, opts);
+export function runCancelRequested(runFile) {
+  return existsSync(join(dirname(runFile), 'cancel.json'));
 }
+
+async function cancelBoundRun(record, options) {
+  const sessionsDir = resolveSessionsDir(options.sessionsDir);
+  const file = join(runDirectory(record.run_id, sessionsDir), 'state.json');
+  const latest = await withLock(join(sessionsDir, `${record.session_id}.dispatch.lock`), () => {
+    const run = readRun(record.run_id, sessionsDir);
+    if (!isRunOccupying(run)) return run;
+    atomicJson(join(dirname(file), 'cancel.json'), {});
+    if (run.state === 'queued') {
+      run.state = 'interrupted';
+      run.error = 'Run cancelled before launch.';
+      run.finished_at = new Date().toISOString();
+      saveCompletedRun(file, run, sessionsDir);
+    }
+    return run;
+  });
+  if (!isRunOccupying(latest)) return { ok: true, run_id: latest.run_id, state: latest.state };
+  const runtime = getRunner(cliOf(latest));
+  if (runtime && !controlReason(latest, runtime, 'interrupt')) {
+    try { return await controlRun(latest.run_id, 'interrupt', undefined, options); }
+    catch (error) {
+      if (cliOf(latest) === 'codex') return { ok: true, run_id: latest.run_id, state: 'cancelling', warning: error.message };
+    }
+  }
+  if (['codex', 'auto'].includes(cliOf(latest))) return { ok: true, run_id: latest.run_id, state: 'cancelling' };
+  for (const pid of new Set([latest.runner_pid, latest.pid])) {
+    if (pidAlive(pid)) terminateProcessTree(pid);
+  }
+  return { ok: true, run_id: latest.run_id, state: 'cancelling' };
+}
+
+export async function cascadeChildRuns(parent, options = {}) {
+  if (!parent.swarm_id || parent.parent_run_id || parent.implicit_swarm_worker) return [];
+  const sessionsDir = resolveSessionsDir(options.sessionsDir);
+  const children = await withLock(parentClaimPath(false, { runId: parent.run_id }, sessionsDir), async () => {
+    await retireChildWorkers(parent.swarm_id, parent.run_id, { sessionsDir });
+    return childRuns(parent.run_id, sessionsDir).filter((run) => isRunOccupying(run));
+  }, { attempts: 120, delayMs: 25 });
+  return Promise.all(children.map((run) => cancelBoundRun(run, { ...options, sessionsDir }).catch((error) => ({
+    ok: false, run_id: run.run_id, error: error.message,
+  }))));
+}
+
+export async function reapOrphanedChildren(options = {}) {
+  const { sessionsDir } = options;
+  const parents = new Set(scanRuns(sessionsDir, (run) => run.parent_run_id && isRunOccupying(run)).map((run) => run.parent_run_id));
+  for (const id of parents) {
+    let parent;
+    try { parent = readRun(id, sessionsDir); }
+    catch (error) { if (error.status === 404) continue; throw error; }
+    if (!ACTIVE_STATES.has(parent.state) || runCancelRequested(join(runDirectory(id, sessionsDir), 'state.json'))) {
+      await cascadeChildRuns(parent, options);
+    }
+  }
+}
+
+export async function interruptRun(runId, options = {}) {
+  const record = readRun(runId, options.sessionsDir);
+  if ((!record.swarm_id || record.implicit_swarm_worker) && !record.parent_run_id) {
+    return controlRun(runId, 'interrupt', undefined, options);
+  }
+  const primary = await cancelBoundRun(record, options);
+  const children = await cascadeChildRuns(record, options);
+  return { ...primary, ...(children.length ? { children } : {}) };
+}
+
 
 export function toolReplyPath(directory, callId) {
   if (typeof callId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(callId)) throw new Error('Invalid tool call_id.');
@@ -660,7 +732,7 @@ export function replyToolCall(runId, callId, answer, { success = true, sessionsD
   return { ok: true, run_id: runId, session_id: record.session_id, call_id: callId };
 }
 
-export function stateEntries(sessionsDir) {
+export function stateEntries(sessionsDir, { fresh = false } = {}) {
   const parent = join(resolveSessionsDir(sessionsDir), 'runs');
   const parentStat = statSync(parent, { throwIfNoEntry: false });
   if (!parentStat?.isDirectory()) {
@@ -672,7 +744,7 @@ export function stateEntries(sessionsDir) {
   let index = runDirectories.get(parent);
   // Some filesystems coalesce rapid directory updates. The link count tracks
   // subdirectory additions on Unix, and the timed rescan covers other cases.
-  if (index?.version !== version || checkedAt - index.checkedAt >= 1000) {
+  if (fresh || index?.version !== version || checkedAt - index.checkedAt >= 1000) {
     const ids = readdirSync(parent, { withFileTypes: true })
       .filter((dir) => dir.isDirectory() && /^[a-f0-9]{32}$/.test(dir.name))
       .map((dir) => dir.name);
@@ -693,6 +765,85 @@ export function stateEntries(sessionsDir) {
       .sort((left, right) => right.mtime - left.mtime);
   }
   return index.entries;
+}
+
+function scanRuns(sessionsDir, predicate, fresh = false) {
+  return stateEntries(sessionsDir, { fresh }).flatMap(({ id, stat }) => {
+    try {
+      const run = readRun(id, sessionsDir, { stat, readonly: true });
+      return predicate(run, stat) ? [run] : [];
+    } catch { return []; }
+  });
+}
+
+export function activeLeadRoots(host, sessionsDir) {
+  return scanRuns(sessionsDir, (run, stat) => !run.parent_run_id
+    && (run.host_conversation_id || null) === (host || null) && isRunOccupying(run, Date.now(), stat.mtimeMs), true);
+}
+
+export function childRuns(parentRunId, sessionsDir) {
+  return scanRuns(sessionsDir, (run) => run.parent_run_id === parentRunId, true);
+}
+
+const workerKey = (file) => createHash('sha256').update(basename(file)).digest('hex');
+
+export function readWorkerContext(path, { configPath } = {}) {
+  const file = resolvePath(path);
+  const directory = dirname(file);
+  const runId = basename(directory);
+  const sessionsDir = dirname(dirname(directory));
+  if (!samePath(directory, runDirectory(runId, sessionsDir)) || !/^worker-[a-f0-9-]{36}\.json$/.test(basename(file))
+      || !existsSync(file) || readJsonSafe(join(directory, 'worker-key.json'))?.key !== workerKey(file)) {
+    throw new Error('Invalid worker context. Use the context file issued for this run.');
+  }
+  const run = readRun(runId, sessionsDir);
+  if (!ACTIVE_STATES.has(run.state) || runCancelRequested(join(directory, 'state.json')) || !run.swarm_id || !run.swarm_agent || run.implicit_swarm_worker) {
+    throw new Error('Worker context is no longer active.');
+  }
+  if (configPath && !samePath(configPath, run.config_path)) throw new Error('Worker context is bound to a different config.');
+  return { swarmId: run.swarm_id, agentName: run.swarm_agent, runId, configPath: run.config_path, sessionsDir,
+    hostConversationId: run.host_conversation_id };
+}
+
+function parentClaimPath(lead, parent, sessionsDir) {
+  if (parent) return join(runDirectory(parent.runId, sessionsDir), 'children.lock');
+  return lead ? join(sessionsDir, 'autopilot.dispatch.lock') : null;
+}
+
+function createWorkerContext(directory) {
+  const file = join(directory, `worker-${randomUUID()}.json`);
+  atomicJson(file, {});
+  atomicJson(join(directory, 'worker-key.json'), { key: workerKey(file) });
+  return file;
+}
+
+export function rootRunTotals(records) {
+  const totalByRoot = new Map();
+  const roots = new Set(records.filter((run) => run.gpt_lead || run.parent_run_id).map((run) => run.root_run_id));
+  for (const run of records) {
+    if (!run.root_run_id || !roots.has(run.root_run_id)) continue;
+    const group = totalByRoot.get(run.root_run_id) || { fresh_tokens: 0, turns: 0, helpers: new Map() };
+    const usage = normalizeUsage([run.result?.usage, run.progress?.token_usage, run.usage]
+      .find((value) => value && Object.keys(value).length));
+    group.fresh_tokens += Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0)) + (usage.output_tokens || 0);
+    group.turns++;
+    if (run.parent_run_id) {
+      const key = run.swarm_agent || run.run_id;
+      const prior = group.helpers.get(key);
+      if (!prior || String(prior.created_at) < String(run.created_at)) group.helpers.set(key, run);
+    }
+    totalByRoot.set(run.root_run_id, group);
+  }
+  return new Map([...totalByRoot].map(([id, { fresh_tokens, turns, helpers }]) => {
+    const latest = [...helpers.values()];
+    return [id, { fresh_tokens, turns, helpers: helpers.size,
+      active: latest.filter((run) => ACTIVE_STATES.has(run.state)).length,
+      failed: latest.filter((run) => ['failed', 'interrupted', 'outcome_unknown'].includes(run.state)).length }];
+  }));
+}
+
+export function rootRunTotalsFor(sessionsDir, predicate = () => true) {
+  return rootRunTotals(scanRuns(sessionsDir, (run) => run.root_run_id && predicate(run)));
 }
 
 export function runWithinRoot(record, root) {
@@ -778,12 +929,13 @@ function canReuseSession(session, run, target, workSplit, allowUpgrade, sessions
 
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
-  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, policyConversationId,
+  probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, swarmParent, policyConversationId,
 } = {}) {
   if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
+  if (!args.swarm_id && env.GEMPT_RUN_ID && env.GEMPT_SWARM_ID) throw new Error('Use gempt board swarm add to dispatch a helper from a worker.');
   const workspace = args.workspace || 'inherit';
   if (!['inherit', 'share'].includes(workspace)) throw new Error(`Invalid workspace: ${workspace}`);
-  const isReadOnly = args.access === 'inspect' || args.sandbox === 'read-only';
+  let isReadOnly = args.access === 'inspect' || args.sandbox === 'read-only';
   if (workspace === 'share' && isReadOnly) {
     throw runError("workspace='share' is not allowed with read-only access ('inspect'); use workspace='inherit' for read-only inspection.", 400);
   }
@@ -803,6 +955,8 @@ export async function dispatchRun(args, {
   let policyHost;
   let dispatchPolicy;
   let inspectReservation;
+  let workerContext;
+  let sandboxCeiling;
   const deadline = waitSec == null ? Infinity : performance.now() + waitSec * 1000;
   mkdirSync(join(sessions, 'runs'), { recursive: true });
   try {
@@ -853,103 +1007,147 @@ export async function dispatchRun(args, {
       const prior = resume && readJsonSafe(join(sessions, `${sessionId}.json`));
       policyHost = policyConversationId === undefined ? sessionPolicyHost(args, args.session_id ? prior : null) : policyConversationId;
       const raw = readJsonSafe(config);
+      hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
+      const scopedHost = policyHost || hostContext.conversation_id;
+      if (scopedHost && getWorkSplit(resolveEffectiveConfig(raw, scopedHost)) === 'autopilot') policyHost = scopedHost;
       const cfg = resolveEffectiveConfig(raw, policyHost);
       const workSplit = getWorkSplit(cfg);
-      if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions)) return false;
-      if (resume) {
-        const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
-        if (busy) {
-          if (candidate) return false;
-          const detail = busy.remote_turn_unconfirmed
-            ? `Session '${sessionId}' has an unconfirmed remote turn (${busy.run_id}); run gpt_ctl(action='interrupt', run_id='${busy.run_id}') to confirm/clear it, or omit session_id to start a new thread.`
-            : `Session '${sessionId}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`;
-          throw runError(detail, 409);
-        }
-      }
-      if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
-      const gate = args.swarm_id || swarmWake || swarmFork
-        ? checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' })
-        : checkWorkSplitDispatch(workSplit, 'gpt_run', args);
-      if (!gate.allowed) throw new Error(gate.reason);
-      const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
-      if (workSplit === 'assist' && prior && (prior.worktree_path || prior.workspace === 'share'
-          || prior.access === 'change' || (!unrestrictedInspect && prior.sandbox !== 'read-only'))) {
-        throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
-      }
-      if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
-        sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
-        cwd = resolvePath(prior.cwd || prior.worktree_path);
-        worktreePath = resolvePath(prior.worktree_path);
-        if ((!samePath(requestedCwd, sourceCwd) && !samePath(requestedCwd, cwd)) || !withinPath(cwd, worktreePath)) {
-          throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
-        }
-      } else if (workspace === 'share') {
-        ({ cwd, source_cwd: sourceCwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
-      } else if (!hostContext) {
-        sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
-      }
-      hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
+      const hostRoot = !args.swarm_id && !swarmWake && !swarmFork;
+      const lead = hostRoot && workSplit === 'autopilot';
       hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || hostContext.conversation_id || null;
-      if (workSplit === 'assist') {
-        if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
-        const statePath = hookStatePath(config, hostId);
-        await withLock(`${statePath}.node.lock`, () => {
-          const state = readJsonSafe(statePath) || {};
-          const turn = state.turn_key || 'initial';
-          const runIds = state.assist_dispatch?.turn === turn ? state.assist_dispatch.run_ids || [] : [];
-          const control = turnFreshControl(hostId, state, { sessionsDir: sessions, profile: workSplit });
-          const limit = turnQuotas(control, state.fresh_bypass_turn === turn).inspect_runs;
-          if (limit === 0) {
-            atomicJson(statePath, state);
-            throw runError('[GemPT Assist] GPT fresh share exceeds 20%. Use a focused gpt_ask or inspect locally this turn.', 409);
+      const bypass = workSplitBypass(config, hostId);
+      const persist = async () => {
+        if (lead && !bypass && activeLeadRoots(hostId, sessions).length) {
+          throw runError('[GemPT Autopilot] One active GPT lead per conversation. Use the current lead or wait for its receipt.', 409);
+        }
+        let parent;
+        if (swarmParent) {
+          parent = readRun(swarmParent.runId, sessions);
+          const member = await getWorker(args.swarm_id, args.swarm_agent, { sessionsDir: sessions });
+          if (!ACTIVE_STATES.has(parent.state) || runCancelRequested(join(runDirectory(parent.run_id, sessions), 'state.json')) || parent.swarm_id !== args.swarm_id || parent.swarm_agent !== swarmParent.name
+              || member?.run_id !== id || member.state !== 'working' || member.added_by !== parent.swarm_agent
+              || parent.depth > 0) throw runError('Helper reservation has no current parent turn.', 409);
+          if (parent.access === 'inspect' && !isReadOnly) throw runError('An inspect-only worker can add only inspect helpers.', 403);
+          const ownWorktree = member.worktree_path && args.session_id && member.session_id === args.session_id
+            && withinPath(requestedCwd, member.worktree_path);
+          if (!ownWorktree && !withinPath(requestedCwd, parent.worktree_path || parent.cwd)) {
+            throw runError('Helper workspace must stay within the parent workspace.', 403);
           }
-          if (runIds.length >= limit) {
-            throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
+          hostId = parent.host_conversation_id;
+          const sandbox = VALID_SANDBOXES.includes(parent.sandbox) ? parent.sandbox : 'read-only';
+          sandboxCeiling = { sandbox, networkAccess: parent.network_access === true };
+          isReadOnly ||= sandbox === 'read-only';
+        }
+        if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions)) return false;
+        if (resume) {
+          const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
+          if (busy) {
+            if (candidate) return false;
+            const detail = busy.remote_turn_unconfirmed
+              ? `Session '${sessionId}' has an unconfirmed remote turn (${busy.run_id}); run gpt_ctl(action='interrupt', run_id='${busy.run_id}') to confirm/clear it, or omit session_id to start a new thread.`
+              : `Session '${sessionId}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`;
+            throw runError(detail, 409);
           }
-          atomicJson(statePath, { ...state, assist_dispatch: { turn, run_ids: [...runIds, id] } });
-          inspectReservation = statePath;
-        });
-      }
-      const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
-      record = {
-        source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
-        work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
-        worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
-        title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
-        host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
-        ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
-        verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
-        ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
-        ...(args.swarm_agent ? { swarm_agent: String(args.swarm_agent) } : {}),
-        ...(swarmFork ? { fork_mode: 'summary_fallback' } : {}),
-        ...(args.cli ? { cli: String(args.cli) } : {}),
-        ...(args.model ? { model: String(args.model) } : {}),
-      };
-      if (!legacyNative && hostId && !args.swarm_id && !args.swarm_agent) {
-        record.swarm_id = resolveImplicitSwarmId(hostId);
-        record.swarm_agent = soloWorkerName(sessionId);
-        record.implicit_swarm_worker = true;
-      }
-      upsertRunLineage({ run_id: id, session_id: prior?.session_id || sessionId, swarm_id: record.swarm_id,
-        worker_name: record.swarm_agent, parent_run_id: swarmFork?.parentRunId,
-        parent_worker: swarmFork?.parentWorker, parent_native_session_id: swarmFork?.source?.native_session_id || swarmFork?.source?.id,
-        parent_cli: swarmFork?.source?.cli,
-        cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
-        model: args.model || prior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
-        created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions });
-      saveRun(file, record);
-      if (record.implicit_swarm_worker) {
-        await upsertWorker(record.swarm_id, {
-          timeout_sec: timeoutSec,
-          name: record.swarm_agent, run_id: id, session_id: sessionId, state: 'working',
+        }
+        if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
+        const gate = hostRoot ? checkWorkSplitDispatch(workSplit, 'gpt_run', args, { bypass })
+          : checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' }, { worker: Boolean(parent), bypass });
+        if (!gate.allowed) throw new Error(gate.reason);
+        const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
+        if (workSplit === 'assist' && prior && (prior.worktree_path || prior.workspace === 'share'
+            || prior.access === 'change' || (!unrestrictedInspect && prior.sandbox !== 'read-only'))) {
+          throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
+        }
+        if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
+          sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
+          cwd = resolvePath(prior.cwd || prior.worktree_path);
+          worktreePath = resolvePath(prior.worktree_path);
+          if ((!samePath(requestedCwd, sourceCwd) && !samePath(requestedCwd, cwd)) || !withinPath(cwd, worktreePath)) {
+            throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
+          }
+        } else if (workspace === 'share') {
+          ({ cwd, source_cwd: sourceCwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
+        } else if (!hostContext) {
+          sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
+        }
+        hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
+        if (workSplit === 'assist') {
+          if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
+          const statePath = hookStatePath(config, hostId);
+          await withLock(`${statePath}.node.lock`, () => {
+            const state = readJsonSafe(statePath) || {};
+            const turn = state.turn_key || 'initial';
+            const runIds = state.assist_dispatch?.turn === turn ? state.assist_dispatch.run_ids || [] : [];
+            const control = turnFreshControl(hostId, state, { sessionsDir: sessions, profile: workSplit });
+            const limit = turnQuotas(control, state.fresh_bypass_turn === turn).inspect_runs;
+            if (limit === 0) {
+              atomicJson(statePath, state);
+              throw runError('[GemPT Assist] GPT fresh share exceeds 20%. Use a focused gpt_ask or inspect locally this turn.', 409);
+            }
+            if (runIds.length >= limit) {
+              throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
+            }
+            atomicJson(statePath, { ...state, assist_dispatch: { turn, run_ids: [...runIds, id] } });
+            inspectReservation = statePath;
+          });
+        }
+        const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
+        record = {
+          source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
+          work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
+          worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
+          title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
+          host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
+          ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
+          verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
+          ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
+          ...(args.swarm_agent ? { swarm_agent: String(args.swarm_agent) } : {}),
+          ...(swarmFork ? { fork_mode: 'summary_fallback' } : {}),
+          ...(args.cli ? { cli: String(args.cli) } : {}),
+          ...(args.model ? { model: String(args.model) } : {}),
+        };
+        if (lead) {
+          record.swarm_id = `lead-${id}`;
+          record.swarm_agent = 'lead';
+          record.gpt_lead = true;
+        }
+        if (record.swarm_id) {
+          record.parent_run_id = parent?.run_id ?? null;
+          record.root_run_id = parent?.root_run_id || parent?.run_id || id;
+          record.actor = record.swarm_agent;
+          record.depth = parent ? 1 : 0;
+          workerContext = createWorkerContext(directory);
+        }
+        if (!legacyNative && hostId && !record.swarm_id && !args.swarm_agent) {
+          record.swarm_id = resolveImplicitSwarmId(hostId);
+          record.swarm_agent = soloWorkerName(sessionId);
+          record.implicit_swarm_worker = true;
+        }
+        upsertRunLineage({ run_id: id, session_id: prior?.session_id || sessionId, swarm_id: record.swarm_id,
+          worker_name: record.swarm_agent, root_run_id: record.root_run_id, parent_run_id: record.parent_run_id || swarmFork?.parentRunId,
+          parent_worker: parent?.swarm_agent || swarmFork?.parentWorker, parent_native_session_id: swarmFork?.source?.native_session_id || swarmFork?.source?.id,
+          parent_cli: swarmFork?.source?.cli,
           cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
-          model: args.model || prior?.model || null, tier: args.tier || prior?.tier || null,
-          access: isReadOnly ? 'inspect' : 'change', workspace: worktreePath ? 'share' : workspace,
-          worktree_path: worktreePath, source_cwd: sourceCwd, brief: args.goal, task_summary: args.goal.slice(0, 120),
-          error: null, parked_on: null,
-        }, { sessionsDir: sessions, hostConversationId: hostId.trim(), cwd: sourceCwd });
-      }
-      return true;
+          model: args.model || prior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
+          created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions, rootTurn: lead });
+        if (lead) await setSwarmTitle(record.swarm_id, record.title, { sessionsDir: sessions, hostConversationId: hostId, cwd: sourceCwd });
+        if (record.implicit_swarm_worker || lead) {
+          await upsertWorker(record.swarm_id, {
+            timeout_sec: timeoutSec,
+            name: record.swarm_agent, run_id: id, session_id: sessionId, state: 'working',
+            ...(lead ? { role: 'lead', added_by: 'coordinator' } : {}),
+            cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
+            model: args.model || prior?.model || null, tier: args.tier || prior?.tier || null,
+            access: isReadOnly ? 'inspect' : 'change', workspace: worktreePath ? 'share' : workspace,
+            worktree_path: worktreePath, source_cwd: sourceCwd, brief: args.goal, task_summary: args.goal.slice(0, 120),
+            error: null, parked_on: null,
+          }, { sessionsDir: sessions, hostConversationId: hostId, cwd: sourceCwd });
+        }
+        saveRun(file, record);
+        return true;
+      };
+      const reservation = parentClaimPath(lead, swarmParent, sessions);
+      return reservation ? withLock(reservation, persist, { attempts: 120, delayMs: 25 }) : persist();
     }, { attempts: 80, delayMs: 25 });
     const matching = target ? candidates.filter(run => cliOf(run) === target.cli && run.model === target.model) : [];
     for (const candidate of [...matching, null]) {
@@ -966,22 +1164,24 @@ export async function dispatchRun(args, {
     throw error;
   }
   const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true },
-    probeTimeoutMs, swarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd,
-    ...(args.swarm_id ? { swarmId: String(args.swarm_id) } : {}),
-    ...(args.swarm_agent ? { swarmAgent: String(args.swarm_agent) } : {}) };
-  const request = { ...args, cwd, session_id: resume ? sessionId : undefined,
+    probeTimeoutMs, swarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
+    gptLead: record.gpt_lead,
+    ...(!record.implicit_swarm_worker && record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
+  const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
   const launchEnv = { ...env };
-  if (args.swarm_id) {
-    launchEnv.GEMPT_SWARM_ID = String(args.swarm_id);
-    if (args.swarm_agent) launchEnv.GEMPT_AGENT_NAME = String(args.swarm_agent);
+  if (host.swarmId) {
+    launchEnv.GEMPT_SWARM_ID = host.swarmId;
+    launchEnv.GEMPT_AGENT_NAME = host.swarmAgent;
+    launchEnv.GEMPT_WORKER_CONTEXT = workerContext;
     launchEnv.GEMPT_RUN_ID = id;
     launchEnv.GEMPT_SESSIONS_DIR = sessions;
   } else if (record.implicit_swarm_worker) {
     delete launchEnv.GEMPT_SWARM_ID;
     delete launchEnv.GEMPT_AGENT_NAME;
     delete launchEnv.GEMPT_RUN_ID;
+    delete launchEnv.GEMPT_WORKER_CONTEXT;
   }
   const packetPath = join(directory, 'dispatch.json');
   try {
@@ -1004,7 +1204,7 @@ export async function dispatchRun(args, {
     rmSync(packetPath, { force: true });
     const failed = { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() };
     saveRun(file, failed);
-    if (record.implicit_swarm_worker) await notifyRecovered(failed, { sessionsDir: sessions });
+    if (record.swarm_id) await notifyRecovered(failed, { sessionsDir: sessions });
     throw error;
   }
   if (args.background === true) return record;

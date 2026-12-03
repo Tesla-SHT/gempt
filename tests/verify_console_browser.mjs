@@ -400,14 +400,60 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   const click = (id) => evaluate(`$(${JSON.stringify(id)}).click();`, true);
 
   if (process.argv.includes('--work-split')) {
+    const leadId = '1'.repeat(32);
+    const helperId = '2'.repeat(32);
+    const leadBoard = `lead-${leadId}`;
+    await ensureSwarm({ swarmId: leadBoard, hostConversationId: host, cwd, title: '独立验收', sessionsDir });
+    for (const [id, actor, inputTokens] of [[leadId, 'lead', 1300], [helperId, 'scout', 900]]) {
+      const isLead = actor === 'lead';
+      saveRun(join(runDirectory(id, sessionsDir), 'state.json'), {
+        source: 'magpie_exec', run_id: id, title: isLead ? '独立验收' : '核对测试', cwd,
+        host_conversation_id: host, state: 'running', created_at: stamp(isLead ? 2 : 1), pid: process.pid,
+        swarm_id: leadBoard, swarm_agent: actor, actor, depth: isLead ? 0 : 1,
+        gpt_lead: isLead, root_run_id: leadId, parent_run_id: isLead ? null : leadId,
+        progress: { token_usage: { input_tokens: inputTokens, cached_input_tokens: 100, output_tokens: 250 } },
+      });
+      await upsertWorker(leadBoard, { name: actor, role: isLead ? 'lead' : 'worker', run_id: id, state: 'working',
+        source_cwd: cwd, parent_run_id: isLead ? null : leadId, added_by: isLead ? 'coordinator' : 'lead' }, { sessionsDir });
+    }
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await open(`${standaloneUrl}&conversationId=${host}`, width, height, false);
-      await until(() => evaluate("return !$('token-ratio-card')?.hidden && $('work-options')?.children.length === 4 && parseFloat($('token-ratio-gpt-bar').style.width) > 0;"), 'fresh token ratio and four modes');
+      await until(() => evaluate("return !$('token-ratio-card')?.hidden && $('work-options')?.children.length === 6 && parseFloat($('token-ratio-gpt-bar').style.width) > 0;"), 'fresh token ratio and six modes');
       assert.ok(await evaluate("return $('token-ratio-title').textContent.includes('当前会话') && !$('token-ratio-rolling').hidden && $('token-ratio-rolling').textContent.includes('24h');"));
       await evaluate("$('work-label').scrollIntoView({block:'start'});");
       assert.ok(await evaluate("return [$('work-options'), $('token-ratio-card')].every(el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; });"));
+      assert.deepEqual(await evaluate("return [...$('work-options').querySelectorAll('input')].map(input => input.value);"),
+        ['gemini', 'assist', 'copilot', 'balanced', 'delegate', 'autopilot']);
+      const original = await evaluate("return $('work-options').querySelector('input:checked').value;");
+      await evaluate("$('work-options').querySelector('input[value=autopilot]').click();", true);
+      await until(() => evaluate("return $('work-detail').textContent.includes('单点对接');"), 'autopilot topology shown');
       await shot(`ui-${width}`);
+      await until(() => evaluate(`const lead = $('active-run-list').querySelector('[data-run-id="${leadId}"]');
+        const helper = lead?.nextElementSibling;
+        return helper?.dataset.runId === '${helperId}' && helper.dataset.helper === 'true'
+          && parseFloat(getComputedStyle(helper).paddingInlineStart) > parseFloat(getComputedStyle(lead).paddingInlineStart)
+          && lead.textContent.includes('2,500') && lead.textContent.includes('手下 1')
+          && lead.textContent.includes('运行中 1');`), 'lead and indented helper with aggregated usage and status');
+      await evaluate(`$('active-run-list').querySelector('[data-run-id="${leadId}"]').scrollIntoView({block:'center'});`);
+      await shot(`lead-${width}`);
+      await evaluate(`$('work-options').querySelector('input[value=${original}]').click();`, true);
+      await until(() => evaluate(`return $('work-options').querySelector('input:checked').value === ${JSON.stringify(original)};`), 'original split restored');
     }
+    await open(url + '/native-host', 540, 920, true);
+    await click('tab-live');
+    await until(() => evaluate(`const lead = document.querySelector('.session-card[data-run-id="${leadId}"]');
+      const helper = lead?.parentElement.nextElementSibling;
+      return helper?.dataset.helper === 'true' && helper.firstChild?.dataset.runId === '${helperId}'
+        && lead.textContent.includes('2,500');`), 'native sidebar Live shows hierarchy and aggregate');
+    await shot('lead-native-live');
+    await open(`${standaloneUrl}&conversationId=${host}#swarm/${leadBoard}`, 1440, 900, false);
+    await until(() => evaluate("return !$('swarm-panel').hidden && $('swarm-title').textContent === '独立验收';"), 'lead board selected');
+    await click('swarm-subtab-members');
+    await until(() => evaluate(`const lead = $('swarm-members').querySelector('[data-worker="lead"]');
+      const helper = lead?.nextElementSibling;
+      return helper?.dataset.worker === 'scout' && helper.dataset.helper === 'true'
+        && lead.textContent.includes('2,500');`), 'Swarm Members shows hierarchy and aggregate');
+    await shot('lead-swarm-members');
     return;
   }
 

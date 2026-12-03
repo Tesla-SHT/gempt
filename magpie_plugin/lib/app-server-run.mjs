@@ -10,7 +10,7 @@ import {
   approvalReply, ASK_GEMINI, connectAppServer, DEVELOPER_INSTRUCTIONS, PROVIDER,
   readAppServerState, readServerTurn, terminalTurn, SANDBOX_TYPES, SWARM_DEVELOPER_INSTRUCTIONS, TERMINAL_INTERRUPT_ERR, textInput,
 } from './app-server-client.mjs';
-import { saveRun, toolReplyPath } from '../../core/runs.mjs';
+import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs';
 import { readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 
 export { TurnInterrupted };
@@ -251,7 +251,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
           pendingChanged();
           if (isSwarm) {
             trackSwarmHook((async () => {
-              const { postBoardMessage } = await import('../../core/swarm-bus.mjs');
+              const { getWorker, postBoardMessage } = await import('../../core/swarm-bus.mjs');
+              const owner = record.parent_run_id ? (await getWorker(swarmId, swarmAgent, { sessionsDir }))?.added_by : null;
               const q = String(params.arguments?.question || '').trim() || 'Needs coordinator input.';
               const ctxLine = params.arguments?.context ? `\n\nContext: ${String(params.arguments.context).trim()}` : '';
               const mediaLines = Array.isArray(params.arguments?.media_paths)
@@ -260,7 +261,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
               await postBoardMessage(swarmId, {
                 from: swarmAgent,
                 kind: 'question',
-                text: `@coordinator ${q}${ctxLine}${mediaLines}`,
+                text: `@${owner || 'coordinator'} ${q}${ctxLine}${mediaLines}`,
                 meta: {
                   call_id: params.callId,
                   run_id: record.run_id,
@@ -430,9 +431,18 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (sandboxUpgraded) record.sandbox_upgraded = true;
     identity(thread.thread.id);
 
+    if (isSwarm && runCancelRequested(runFile)) throw new TurnInterrupted('Run cancelled.');
     acceptTurn = true;
+    let cancellationRequested = false;
     poll = setInterval(() => {
       if (client.disconnected) return;
+      if (isSwarm && progress.turn_id && !terminal && !cancellationRequested && runCancelRequested(runFile)) {
+        cancellationRequested = true;
+        const params = { threadId: progress.thread_id, turnId: progress.turn_id };
+        void interruptAndConfirm(client, params).finally(() => {
+          if (!terminal) cancellationRequested = false;
+        });
+      }
       for (const [id, pending] of tools) try {
         const reply = JSON.parse(readFileSync(toolReplyPath(directory, pending.call_id), 'utf8'));
         if (typeof reply.answer !== 'string' || typeof reply.success !== 'boolean') throw new Error('Invalid ask_gemini reply.');

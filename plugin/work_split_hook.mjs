@@ -21,6 +21,8 @@ const [
 ]);
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
+const nativeTools = new Set(['invoke_subagent', 'define_subagent', 'run_workflow', 'swarm']);
+const hostSubagents = new Set(['browser', 'image-generator']);
 const readTools = new Set('read_file view_file view_file_outline view_code_item grep_search list_dir find_by_name'.split(' '));
 const directReadLimit = 32 * 1024;
 const delegateOutputReadLimit = 8 * 1024;
@@ -61,6 +63,10 @@ function gemptCliDispatch(command) {
       if (!flag || ['json', 'help'].includes(flag[1])) continue;
       const value = flag[2] ?? args[++index];
       if (flag[1] === 'host') input.host_conversation_id = value;
+      if (flag[1] === 'goal') input.goal = value;
+      if (flag[1] === 'session') input.session_id = value;
+      if (flag[1] === 'max-output-tokens') input.max_output_tokens = Number(value);
+      if (flag[1] === 'file') input.file_paths = [value];
       if (flag[1] === 'tier') input.tier = value;
       if (flag[1] === 'access' || flag[1] === 'workspace') input[flag[1]] = value;
     }
@@ -267,15 +273,30 @@ const waitHint = 'Run gpt_run wait_command via run_command(WaitMsBeforeAsync=500
 const milestones = [120, 200, 280];
 const offBanner = '[GemPT OFF] GemPT is turned OFF. Handle all work directly in Gemini. Do not call gpt_run, gpt_swarm, or gpt_ask (blocked by policy).';
 const assistBanner = `${reviewRoute} Reserve the one read-only gpt_run per user turn (access="inspect", workspace="inherit") for large-input exploration. Gemini leads implementation.`;
+const copilotBanner = 'Gemini leads, retains writes and native helpers, and can assign substantial exploration, edits or verification to a GPT worker with gpt_run. Use compact receipts.';
+const autopilotBanner = 'Gemini handles the human conversation, translation and acceptance. Dispatch one GPT lead with gpt_run and wait for its report. The lead owns work breakdown, helper dispatch and validation. Use gpt_ask only for brief questions.';
 const workSplitBanners = {
   balanced: 'Use the 2 workspace reads/searches per turn only as a spot-check ceiling. Offload multi-file reads early. Gemini can run 1 non-metadata command. Delegate source edits and engineering to one worker through investigation, edits and tests by default.',
   delegate: 'Default to one worker for discovery, edits and tests. Gemini gets 0 workspace reads, writes, or non-metadata commands per turn.',
 };
+function hasActiveRoot(host) {
+  return withRunReceipts(resolveSessionsDir(), (scan, read) => scan.some(file => {
+    const run = read(file);
+    if (!run || run.parent_run_id || (run.host_conversation_id || null) !== (host || null)
+        || !['queued', 'running', 'waiting_gemini'].includes(run.state)) return false;
+    if (!run.pid) return Date.now() - file.stat.mtimeMs < 60_000;
+    try { process.kill(run.pid, 0); return true; }
+    catch (error) { return error.code === 'EPERM'; }
+  }));
+}
+
 const modeTags = {
   gemini: 'OFF',
   assist: 'Assist',
+  copilot: 'Copilot',
   balanced: 'Balanced',
   delegate: 'Delegate',
+  autopilot: 'Autopilot',
 };
 const concurrencyBanners = {
   solo: 'Keep at most 1 active GPT worker. Use gpt_run or a single gpt_swarm worker and skip helper fan-out unless the user explicitly requests parallel workers for this turn.',
@@ -355,6 +376,7 @@ function updateTurn(state, payload, event, promptHash) {
     state.cmd_count = 0;
     state.inspect_run_count = 0;
     state.non_chore_ask_count = 0;
+    state.native_subagent_count = 0;
     delete state.fresh_note_shown;
   }
   if (promptHash) state.prompt_hash = promptHash;
@@ -500,7 +522,9 @@ export async function handle(payload) {
   }
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
   const ordinary = getWorkSplit(cfg);
-  let quotas = WORKLOAD.profiles[ordinary].quotas;
+  const profile = WORKLOAD.profiles[ordinary];
+  const leadMode = profile.orchestrator === 'gpt_lead';
+  let quotas = profile.workspace_budget;
   let readBudget = directReadLimit;
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
@@ -509,14 +533,17 @@ export async function handle(payload) {
   const scoped = Boolean(cfg.scope_meta.profile || cfg.scope_meta.has_overrides);
   const bindingHint = scoped ? ' Include host_conversation_id=' + JSON.stringify(conversationId)
     + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
-  const guidance = execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
+  const guidance = leadMode ? `${autopilotBanner} ${waitHint}${bindingHint}`
+    : ordinary === 'copilot' ? `${copilotBanner} ${waitHint}${bindingHint}`
+    : execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
   let isWorker = workerSignal(payload);
   const rememberWorker = state => {
     if (isWorker) state.is_worker = true;
     else isWorker = Boolean(state.is_worker);
   };
   const userInput = String(payload.lastUserInput || '');
-  const bypass = override.test(userInput);
+  const explicitBypass = override.test(userInput);
+  let bypass = explicitBypass;
   const promptHash = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
   const freshOptions = { profile: ordinary, transcriptPath: payload.transcriptPath };
   const prepareTurn = state => {
@@ -525,12 +552,13 @@ export async function handle(payload) {
     const key = updateTurn(state, payload, hookEventName, promptHash);
     if (conversationId && !isWorker) {
       const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
-      if (bypass) state.fresh_bypass_turn = key;
+      if (explicitBypass) state.fresh_bypass_turn = key;
+      bypass = state.fresh_bypass_turn === key && Boolean(key);
       quotas = turnQuotas(control, state.fresh_bypass_turn === key);
       if (state.fresh_bypass_turn !== key) readBudget = balancedReadBudgets[control.status] ?? directReadLimit;
     }
     if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
-      state.parallel_bypass = { active, turn_key: promptHash, at: now() };
+      state.parallel_bypass = { active, turn_key: promptHash, host_turn: key, at: now() };
     }
     if (bypass && execEnabled && !state.bypass_turns?.[key]) {
       const at = now();
@@ -550,8 +578,29 @@ export async function handle(payload) {
     });
     const allow = { decision: 'allow' };
     const { name, input, toolName, command, segments, toolInput, dispatches } = request;
+    if (nativeTools.has(name) && !bypass && profile.native_subagents !== 'allow') {
+      const subagent = text(input.SubagentName ?? input.SubagentType ?? input.AgentName ?? input.Name
+        ?? input.Subagent ?? input.subagent_name ?? input.subagent_type ?? input.subagent ?? input.agent ?? input.name ?? input.type);
+      if (name === 'invoke_subagent' && hostSubagents.has(subagent)) return allow;
+      if (profile.native_subagents === 'host_only') {
+        return { decision: 'deny', reason: `[GemPT ${modeTag}] Native dispatch is limited to browser and image-generator.` };
+      }
+      const reserved = await updateState(conversationId, state => {
+        const count = state.native_subagent_count || 0;
+        if (count >= profile.native_subagent_limit) return false;
+        state.native_subagent_count = count + 1;
+        return true;
+      }, { requirePersistence: true });
+      return reserved ? allow : { decision: 'deny', reason: `[GemPT ${modeTag}] Native subagent quota used this turn.` };
+    }
+    if (leadMode && !bypass) {
+      const roots = dispatches.filter(([dispatch]) => dispatch === 'gpt_run').length;
+      if (roots > 1 || (roots === 1 && hasActiveRoot(conversationId))) {
+        return { decision: 'deny', reason: '[GemPT Autopilot] One active GPT lead per conversation. Use the current lead or wait for its receipt.' };
+      }
+    }
     for (const [dispatch, params] of dispatches) {
-      const policy = checkWorkSplitDispatch(ordinary, dispatch, params);
+      const policy = checkWorkSplitDispatch(ordinary, dispatch, params, { bypass });
       if (!policy.allowed) return { decision: 'deny', reason: policy.reason };
     }
     const inspectRuns = dispatches.filter(([dispatch, params]) => dispatch === 'gpt_run' && params.access === 'inspect').length;
@@ -593,7 +642,7 @@ export async function handle(payload) {
     const unhealthy = { decision: 'deny', reason: `[GemPT ${modeTag}] GemPT runner is unhealthy or unreachable. Use gpt_ctl(action="restart_server") or ask the user for an explicit override ("skip GemPT").` };
     const write = name === 'edit_file' || name === 'write_file';
     if (!write && name !== 'run_command' && !readTools.has(name)) return allow;
-    const strictShell = name === 'run_command' && ordinary === 'delegate';
+    const strictShell = name === 'run_command' && quotas.workspace_reads === 0 && quotas.non_metadata_commands === 0 && profile.native_subagents === 'host_only';
     if (name === 'run_command' && !strictShell) {
       if (!command || gemptCommand(command)) return allow;
       // Manual Swarm workers can pass a file as the goal on stdin without exempting arbitrary shell pipelines.
@@ -611,7 +660,7 @@ export async function handle(payload) {
     const exempt = (path) => exemptWorkspacePath(path, roots, readCwd);
     const targets = ['Path', 'TargetFile', 'AbsolutePath', 'file_path', 'absolute_path', 'path', 'SearchPath', 'DirectoryPath', 'Directory', 'SearchDirectory', 'DirectoryToList']
       .map((key) => text(input[key])).filter(Boolean);
-    if (ordinary === 'delegate' && (name === 'read_file' || name === 'view_file')) {
+    if (profile.native_subagents === 'host_only' && (name === 'read_file' || name === 'view_file')) {
       const range = readRange(input);
       const oversized = targets.find(path => {
         const absolute = resolve(readCwd || '.', path);
@@ -630,7 +679,7 @@ export async function handle(payload) {
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
       if (!await healthy(family, cfg)) return unhealthy;
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
-        + `Use gpt_run(access="change", workspace="inherit") or gpt_swarm with cwd=${JSON.stringify(cwd)} and access="change". ${concurrencyHint} ${waitHint}` };
+        + `Use gpt_run(access="change", workspace="inherit")${leadMode ? ' for the GPT lead' : ' or gpt_swarm'} with cwd=${JSON.stringify(cwd)} and access="change". ${leadMode ? '' : concurrencyHint} ${waitHint}` };
     }
     if (write) return allow;
     const checked = strictShell ? delegateSegments(command) : segments;
@@ -674,6 +723,7 @@ export async function handle(payload) {
     const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
+    if (leadMode) return { decision: 'deny', reason: `[GemPT Autopilot ${gate}] ${autopilotBanner} ${waitHint}` };
     return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
       + `${changeRoute} For repo work, use gpt_run(access="change", workspace="inherit") or gpt_ask(file_paths) (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint}` };
   }
@@ -730,7 +780,7 @@ export async function handle(payload) {
       const ratio = state.fresh_control;
       if (ratio && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
         state.fresh_note_shown = true;
-        const advice = ordinary === 'assist' && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
+        const advice = ['assist', 'copilot'].includes(ordinary) && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
         result.push({ systemMessage: {
           systemMessage: `[GemPT] This conversation's GPT fresh share status: ${ratio.status}.${advice} Never dispatch solely to pad metrics.`,
           metadata: { user_markdown: `[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).` },

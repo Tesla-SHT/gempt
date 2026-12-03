@@ -2,6 +2,28 @@ import { createScopeSelection, mountProfileBar } from './form.js';
 import { mountAdvancedSettings } from './advanced-settings.js';
 import { tr, locale, localizedFormat, errorText } from './i18n.js';
 
+export function orderRunFamily(items, select = (item) => item) {
+  const ids = new Set(items.map((item) => select(item).run_id).filter(Boolean));
+  const children = new Map();
+  const roots = [];
+  for (const item of items) {
+    const parentId = select(item).parent_run_id;
+    if (!ids.has(parentId)) roots.push(item);
+    else {
+      const siblings = children.get(parentId) || [];
+      siblings.push(item);
+      children.set(parentId, siblings);
+    }
+  }
+  return roots.flatMap((item) => [item, ...(children.get(select(item).run_id) || [])]);
+}
+
+export function formatRootRunTotals(totals) {
+  if (!totals) return '';
+  const tokens = localizedFormat(Intl.NumberFormat).format(totals.fresh_tokens);
+  return tr('{0} 未缓存 Token · 手下 {1} · 运行中 {2} · 未完成 {3}', tokens, totals.helpers, totals.active, totals.failed);
+}
+
 // Shared Console controller. Host adapters provide transport and host integration.
 export function mountConsole(root, transport, {
   onState, navigate, showToast, copyText, onLanguage, refreshGateway,
@@ -224,6 +246,7 @@ export function mountConsole(root, transport, {
         const isOff = id === 'gemini';
         const label = document.createElement('label');
         label.className = 'work-option';
+        label.title = tr(profile.detail || '');
         label.classList.toggle('is-off', isOff);
         const radio = document.createElement('input');
         radio.type = 'radio';
@@ -327,7 +350,7 @@ export function mountConsole(root, transport, {
     }
     if (metaEl) {
       metaEl.textContent = Number.isFinite(ratio.target_gpt_share)
-        ? tr(ratio.profile === 'delegate' ? '目标 ≥{0}%' : '目标 {0}%', ratio.target_gpt_share) : '';
+        ? tr('目标 {0}%', ratio.target_gpt_share) : '';
       metaEl.title = rolling.session ? rangeTitle : tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
         ratio.actual_gpt_work_share?.toFixed(1) ?? '—', ratio.actual_gpt_total_share?.toFixed(1) ?? '—');
     }
@@ -605,12 +628,13 @@ export function mountConsole(root, transport, {
     const count = $('activity-count');
     if (!list || !count) return;
 
-    const runs = (state.recent_runs || []).map((run) => ({
+    const runs = orderRunFamily(state.recent_runs || []).map((run) => ({
+      depth: run.depth,
       tone: run.remote_turn_unconfirmed ? 'err'
         : run.verification === 'passed' ? 'ok'
         : (run.state === 'failed' || run.verification === 'failed' ? 'err' : 'neutral'),
       text: tr("执行 · {0} · {1}", titleCaseTier(run.tier || 'exec'), run.title || run.cwd_name || run.run_id.slice(0, 8)),
-      meta: formatRunMeta(run),
+      meta: [formatRunMeta(run), formatRootRunTotals(run.root_totals)].filter(Boolean).join(' · '),
       runId: run.run_id, sessionId: run.session_id,
     }));
     const sessions = (state.recent_sessions || []).map((sess) => {
@@ -638,6 +662,7 @@ export function mountConsole(root, transport, {
     for (const item of rows) {
       const li = document.createElement('li');
       li.className = 'recent-row';
+      if (item.depth) li.dataset.helper = 'true';
 
       const left = document.createElement('span');
       left.className = 'recent-left';
@@ -1808,8 +1833,9 @@ export function mountConsole(root, transport, {
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     const focusedRunId = focused?.closest('[data-run-id]')?.dataset.runId;
     let restoreFocus;
-    list.replaceChildren(...runs.map((run) => {
+    list.replaceChildren(...orderRunFamily(runs).map((run) => {
       const row = node('li', 'active-run');
+      if (run.depth) row.dataset.helper = 'true';
       row.dataset.runId = run.run_id;
       const info = node('div', 'active-run-info');
       const head = node('div', 'active-run-meta');
@@ -1819,13 +1845,14 @@ export function mountConsole(root, transport, {
       const phase = run.progress?.phase;
       const phaseLabel = tr(phases[phase]) || phase;
       head.append(statusBadge(run), title);
+      if (run.root_totals) info.append(head, preview('run-preview', formatRootRunTotals(run.root_totals)));
       if (phaseLabel && phaseLabel !== (tr(statuses[status]) || status)) {
         head.append(node('span', 'run-phase', phaseLabel));
       }
       const elapsed = node('span', 'run-elapsed', runElapsed(run.started_at || run.created_at));
       elapsed.hidden = !elapsed.textContent;
       head.append(elapsed);
-      info.append(head);
+      if (!run.root_totals) info.append(head);
       const command = run.progress?.recent_commands?.at(-1);
       const snippet = (typeof command === 'string' ? command : command?.command) || run.progress?.last_message;
       if (snippet) info.append(preview('run-preview', snippet));

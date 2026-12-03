@@ -2,7 +2,7 @@
 
 > **双脑合流：Antigravity × GPT / 多 CLI 编排与并行蜂群工作台**
 >
-> 前台由 Gemini 陪你聊架构、看画面做验收，后台把重工程实现交给 GPT / Codex 及 11 种可插拔执行 CLI（支持隔离 Git Worktree 并行、原生线程分叉缓存复用、4 档双向硬门控与 Hive 像素蜂巢融合侧栏）。把执行交给蜂群，把判断留给自己。
+> 前台由 Gemini 陪你聊架构、看画面做验收，后台把重工程实现交给 GPT / Codex 及 11 种可插拔执行 CLI（支持隔离 Git Worktree 并行、原生线程分叉缓存复用、6 档分工与动态编排与 Hive 像素蜂巢融合侧栏）。把执行交给蜂群，把判断留给自己。
 
 [English Quick Start & Docs](./README.en.md) · [Antigravity Plugin README](./plugin/README.md) · [Releases](https://github.com/Tesla-SHT/gempt/releases) · [Third-Party Licenses](./THIRD_PARTY_LICENSES.txt)
 
@@ -100,7 +100,7 @@ gempt init --non-interactive
 
 - **原生 Swarm 内核与工作台。** 用 `gpt_swarm` 分配工位，用 `gpt_board` 按频道通信。普通对话的单任务自动归入当前会话工作台。可在消息板管理频道，在图谱中查看蜂巢或导出提及关系 GIF。手动 AGY `/swarm` 工位沿用相同工作分工。
 - **MCP 编排供 Antigravity 使用。** 在 `Plugins → GemPT` 为 Hydrogen、Neon、Carbon 选择当前 Magpie 网关列出的任意模型（含用户在 Magpie 自建的路由组 ID；仓库任务要求该模型支持 Responses 和工具调用），或选择「默认模型」以使用 Magpie 探测到的默认 Codex 订阅模型。面板同时提供思考强度、Swarm、执行权限和实际 Token 占比。用 `/gempt` 编排任务，用 `/gempt-chore` 做摘要、压缩和分类。
-- **工作分工。** 按 GPT 未缓存 Token（未缓存输入 + 输出）占比分工。`gemini`（0%）阻止新派单与工位唤醒。`assist`（约 15%，目标区间 10–20%）允许咨询，每个用户回合另可执行一次 `gpt_run(access="inspect", workspace="inherit")`。`balanced`（约 50%，45–55%）每回合允许两次工作区读取、搜索或目录探查和一条非元数据命令，源码修改交给 GPT。`delegate`（80% 以上）将工作区探查、所有写入（含文档和配置）及非元数据命令交给 GPT。将调查、修改与验证合并派单，通过 `@peer [handoff]` 交接复核。 现有工位仍可查看或中止。保留 `gemini_first`、`gpt`、`gpt_first` 旧配置别名。
+- **工作分工。** 按 GPT 未缓存输入与输出的占比分工。`gemini`（0%）只用 Gemini，`assist`（约 15%）增加咨询与每轮一次只读检查，`copilot`（约 35%）允许 Gemini 与 GPT 双方写入，`balanced`（约 50%）共享编排并由 GPT 负责写入，`delegate`（约 80%）由 GPT 执行且 Gemini 仍可编排多工位，`autopilot`（约 92%）由 Gemini 单点对接 GPT 老大，由老大派手下、等齐并验收。保留 `gemini_first`、`gpt`、`gpt_first` 旧配置别名。
 - **并发模式。** `routing_policy.concurrency` 独立于工作分工，控制活动 GPT 工位上限和助手深度（`max_depth`）。`solo` 最多 1 个活动工位，深度 0。`auto`（默认）最多 3 个活动工位，深度 1，局部任务用 0–1 个，可并行或高风险任务用 2–3 个。`parallel` 最多 6 个活动工位，深度 1，遇到可独立推进的任务主动分派 2–4 个。用户明确要求「请并行开多个工位」时，本轮可超出配置的活动工位上限，`solo` 也可加一层助手。
 - **按范围派单。** 审阅 1–5 个已知文件用同步 `gpt_ask(file_paths)`。单模块改动用 `gpt_run` 或一个 Swarm 工位。需要多工位时，用一对多 `gpt_swarm` 按文件或领域分工，各工位在 `gpt_board` 用 `@peer [handoff]` 自主交接。
 

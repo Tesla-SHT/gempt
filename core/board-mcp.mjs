@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { waitForChildren } from './wait.mjs';
+import { readRun, runCancelRequested, runDirectory } from './runs.mjs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
@@ -56,6 +59,7 @@ export const BOARD_TOOLS = [
     { since: { type: 'integer', minimum: 0 }, mentions_only: { type: 'boolean', default: true }, channel: { type: 'string' } }, ['since']),
   tool('board_publish_view', 'Publish the narrator Overview. Available only to a live narrator.',
     { view: { type: 'object' }, html: { type: ['string', 'null'] } }, ['view']),
+  tool('board_join', 'Wait for all helpers dispatched by this run and collect compact receipts.', {}),
   tool('board_swarm', 'Inspect this swarm, manage channels and add, kill or switch your own helpers.',
     Object.fromEntries(Object.entries(TOOLS.find((t) => t.name === 'gpt_swarm').inputSchema.properties)
       .filter(([key]) => ['action', 'op', 'channel', 'channels', 'topic', 'targets', 'name', 'brief', 'role', 'fork', 'tasks',
@@ -76,6 +80,15 @@ export async function handleBoardMcpTool(name, args = {}, env = process.env, ove
   const runId = overrides.runId || env.GEMPT_RUN_ID || null;
   const workerTurn = runId ? { runId, name: agentName } : undefined;
   const options = { ...overrides, sessionsDir, configPath, env, actor: agentName, workerTurn };
+  if (name === 'board_join') {
+    const member = await getWorker(swarmId, agentName, options);
+    if (!runId || member?.run_id !== runId || !['working', 'waiting_reply'].includes(member.state)) {
+      throw new Error('A current worker identity is required to join helpers.');
+    }
+    const record = readRun(runId, sessionsDir);
+    if (record.swarm_id !== swarmId || record.swarm_agent !== agentName) throw new Error('Worker identity does not match the run.');
+    return textResult(await waitForChildren(runId, { ...options, heartbeatSec: 0 }));
+  }
   if (name === 'board_publish_view') {
     const view = await withLiveNarrator(swarmId, agentName, () => publishNarratorView(sessionsDir, swarmId, args), options);
     return textResult({ ok: true, view });
@@ -97,6 +110,7 @@ export async function handleBoardMcpTool(name, args = {}, env = process.env, ove
     return textResult(result);
   }
   if (name === 'board_swarm') {
+    if (/^[a-f0-9]{32}$/.test(runId || '') && runCancelRequested(join(runDirectory(runId, sessionsDir), 'state.json'))) throw new Error('Worker run is being cancelled.');
     const schema = BOARD_TOOLS.find((t) => t.name === name).inputSchema;
     if (!schema.properties.action.enum.includes(args.action)) throw new Error('Unsupported worker swarm action.');
     const clean = Object.fromEntries(Object.entries(args).filter(([k]) => Object.hasOwn(schema.properties, k)));
@@ -112,10 +126,12 @@ export async function handleBoardMcpTool(name, args = {}, env = process.env, ove
     const mediaLines = Array.isArray(args.media_paths)
       ? args.media_paths.filter(Boolean).map((p) => `\nScreenshot: ${p} | attachment`).join('')
       : '';
+    const member = await getWorker(swarmId, agentName, options);
+    const owner = member?.parent_run_id ? member.added_by : 'coordinator';
     const message = await postBoardMessage(swarmId, {
       from: agentName,
       kind: 'question',
-      text: `@coordinator ${q}${ctxLine}${mediaLines}`,
+      text: `@${owner} ${q}${ctxLine}${mediaLines}`,
       meta: { ...(runId ? { run_id: runId } : {}), reason: args.reason || 'clarification' },
     }, { sessionsDir, hostConversationId: overrides.hostConversationId, workerTurn, parkForReply: true });
     const deliveries = await routeBoardDeliveries(swarmId, options);
