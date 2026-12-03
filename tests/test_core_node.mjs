@@ -629,7 +629,9 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   receipt('b', 'other-host', 500_000);
   assert.doesNotMatch(JSON.stringify(invoke(2, 0)), /fresh share/);
   transcript(18_000);
-  assert.match(invoke(2, 1).injectSteps[0].systemMessage.systemMessage, /10% \(on_target, target 15%\).*Never dispatch solely to pad metrics/);
+  const onTarget = invoke(2, 1).injectSteps[0].systemMessage;
+  assert.match(onTarget.systemMessage, /on_target.*Never dispatch solely to pad metrics/);
+  assert.match(onTarget.metadata.user_markdown, /10% \(on_target, target 15%\)/);
   writeFileSync(join(f.root, 'usage.jsonl'), JSON.stringify({ t: Date.now(), model: 'gpt', in: 80_000 }) + '\n');
   const api = async conversationId => (await dispatchPageApi({ method: 'GET', url: new URL('http://localhost/api/token-ratio') },
     { ...f, conversationId, magpieConfigDir: f.root })).body;
@@ -642,11 +644,22 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   assert.equal(current.actual_gpt_share, rolling.actual_gpt_share);
   assert.deepEqual(invoke(2, 3), {});
   transcript(38_000);
-  assert.match(invoke(8, 0).injectSteps[0].systemMessage.systemMessage, /5% \(under_target/);
+  const underTarget = invoke(8, 0).injectSteps[0].systemMessage;
+  assert.match(underTarget.systemMessage, /under_target/);
+  assert.match(underTarget.metadata.user_markdown, /5% \(under_target, target 15%\)/);
   assert.equal((await api('ratio-host')).session.actual_gpt_share, 5);
   receipt('a', 'ratio-host', 38_000);
   assert.deepEqual(invoke(8, 1), {});
-  assert.match(invoke(15, 0).injectSteps[0].systemMessage.systemMessage, /50% \(over_target/);
+  const overTarget = invoke(15, 0).injectSteps[0].systemMessage;
+  assert.match(overTarget.systemMessage, /over_target.*Keep consults compact.*Never dispatch solely to pad metrics/);
+  assert.match(overTarget.metadata.user_markdown, /50% \(over_target, target 15%\)/);
+  assert.doesNotMatch(onTarget.systemMessage + underTarget.systemMessage + overTarget.systemMessage, /\d+(?:\.\d+)?%/);
+
+  receipt('a', 'ratio-host', 50_800);
+  const stillOverTarget = invoke(20, 0).injectSteps[0].systemMessage;
+  assert.equal(stillOverTarget.systemMessage, overTarget.systemMessage);
+  assert.match(stillOverTarget.metadata.user_markdown, /57\.2% \(over_target, target 15%\)/);
+  assert.deepEqual(invoke(20, 1), {});
 });
 
 test('Node hook resets delegate counters cleanly when the user turn changes', (t) => {

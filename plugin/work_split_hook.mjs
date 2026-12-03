@@ -729,7 +729,10 @@ export async function handle(payload) {
       if (ratio && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
         state.fresh_note_shown = true;
         const advice = ordinary === 'assist' && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
-        result.push(step(`[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).${advice} Never dispatch solely to pad metrics.`));
+        result.push({ systemMessage: {
+          systemMessage: `[GemPT] This conversation's GPT fresh share status: ${ratio.status}.${advice} Never dispatch solely to pad metrics.`,
+          metadata: { user_markdown: `[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).` },
+        } });
       }
     }
     return result;
