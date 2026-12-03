@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { runDirectory, saveRun } from '../core/runs.mjs';
-import { ensureSwarm, postBoardMessage, setSwarmPlan, upsertWorker } from '../core/swarm-bus.mjs';
+import { ensureSwarm, postBoardMessage, setSwarmPlan, updateWorker, upsertWorker } from '../core/swarm-bus.mjs';
 import { readNativeSwarm } from '../core/swarm-native-reader.mjs';
 import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 
@@ -262,4 +262,22 @@ test('keeps pure GemPT SQLite sequence, pagination, Raw and list behavior when n
   assert.match(raw.content, /First/);
   assert.equal(raw.native, undefined);
   assert.deepEqual((await f.http('/api/swarm/list')).swarms.map(({ id }) => id), ['legacy']);
+});
+
+test('R8 Swarm snapshot updates the active badge count as worker states change', async (t) => {
+  const f = fixture(t, { native: false });
+  const opts = { sessionsDir: f.sessionsDir };
+  const swarmId = 'badge-count';
+  await ensureSwarm({ swarmId, hostConversationId: coordinator, cwd: f.cwd, ...opts });
+  for (const [name, state] of [
+    ['builder', 'working'], ['reviewer', 'waiting_reply'], ['idle', 'waiting'],
+  ]) await upsertWorker(swarmId, { name, state }, opts);
+
+  const first = await f.http('/api/swarm/snapshot');
+  assert.equal(first.swarms.find(({ id }) => id === swarmId).counts.active, 2);
+  await updateWorker(swarmId, 'builder', { state: 'waiting' }, opts);
+  await updateWorker(swarmId, 'reviewer', { state: 'killed' }, opts);
+  const next = await f.http('/api/swarm/snapshot', { etag: first.etag });
+  assert.equal(next.unchanged, false);
+  assert.equal(next.swarms.find(({ id }) => id === swarmId).counts.active, 0);
 });
