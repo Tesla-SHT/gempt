@@ -1,12 +1,196 @@
 import http from 'node:http';
 import https from 'node:https';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import {
   DEFAULT_MAGPIE_URL, DEFAULT_TIERS, DEFAULT_UTILITY, expandUser,
   isPairingModelId, normalizeGatewayUrl, readJsonSafe,
 } from './config.mjs';
+
+const MODEL_UNAVAILABLE_ERR_RE = /model_not_found|model_not_in_accessible_catalog|not supported when using|does not exist|no longer supported|model[^.\n]*not available|unknown model/i;
+const USAGE_TAIL_BYTES = 256 * 1024;
+
+function parseHostPort(rawUrl) {
+  let raw = String(rawUrl || '').trim();
+  if (!raw) return null;
+  if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
+  try {
+    const parsed = new URL(raw);
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = (rawHost === '127.0.0.1' || rawHost === 'localhost' || rawHost === '::1') ? 'loopback' : rawHost;
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    return { host, port };
+  } catch {
+    return null;
+  }
+}
+
+export function isLocalGatewayUrl(rawUrl) {
+  return parseHostPort(rawUrl)?.host === 'loopback';
+}
+
+export function matchesMagpieConfigDir(baseUrl, magpieConfigDir) {
+  if (!magpieConfigDir || !isLocalGatewayUrl(baseUrl)) return false;
+  const target = parseHostPort(baseUrl);
+  if (!target) return false;
+  const gw = readJsonSafe(join(magpieConfigDir, 'gateway.json'));
+  if (!gw?.addr) return true;
+  const local = parseHostPort(gw.addr);
+  return Boolean(local && local.host === target.host && local.port === target.port);
+}
+
+export function magpieCatalogFingerprint(magpieConfigDir, baseUrl = DEFAULT_MAGPIE_URL) {
+  if (!matchesMagpieConfigDir(baseUrl, magpieConfigDir)) return '';
+  return ['gateway.json', 'providers.json', 'logins.json', 'usage.jsonl'].map((name) => {
+    try {
+      const st = statSync(join(magpieConfigDir, name));
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return '-';
+    }
+  }).join('|');
+}
+
+function readTailText(filePath, maxBytes = USAGE_TAIL_BYTES) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const size = fstatSync(fd).size;
+    if (!size) return '';
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    if (start > 0) {
+      const nl = text.indexOf('\n');
+      return nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    return text;
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function readMagpieLocalAvailability(magpieConfigDir) {
+  const noModelsProviders = new Set();
+  const delistedModels = new Set();
+  const keyedProviders = new Set();
+  const groups = new Map();
+  const deadProviders = new Set();
+  const latestActiveByProvider = new Map();
+  const unavailableModels = new Set();
+
+  if (!magpieConfigDir) {
+    return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups };
+  }
+
+  const providersDoc = readJsonSafe(join(magpieConfigDir, 'providers.json'));
+  if (Array.isArray(providersDoc?.providers)) {
+    for (const provider of providersDoc.providers) {
+      const pid = typeof provider?.id === 'string' ? provider.id.trim() : '';
+      if (!pid) continue;
+      if (provider.noModels === true) noModelsProviders.add(pid);
+      if (typeof provider.key === 'string' && provider.key.trim()) keyedProviders.add(pid);
+      if (Array.isArray(provider.delisted)) {
+        for (const model of provider.delisted) {
+          const mid = String(model || '').trim();
+          if (mid) delistedModels.add(mid.includes('/') ? mid : `${pid}/${mid}`);
+        }
+      }
+    }
+  }
+  if (Array.isArray(providersDoc?.groups)) {
+    for (const group of providersDoc.groups) {
+      const gid = typeof group?.id === 'string' ? group.id.trim() : '';
+      if (!gid) continue;
+      const members = Array.isArray(group.members)
+        ? group.members.map((m) => String(m || '').trim()).filter(Boolean)
+        : [];
+      groups.set(`group/${gid}`, members);
+    }
+  }
+
+  try {
+    const loginsRaw = JSON.parse(readFileSync(join(magpieConfigDir, 'logins.json'), 'utf8'));
+    if (Array.isArray(loginsRaw)) {
+      const loginState = new Map();
+      for (const entry of loginsRaw) {
+        const agent = typeof entry?.agent === 'string' ? entry.agent.trim() : '';
+        if (!agent) continue;
+        const pid = agent.startsWith('plugin:') ? agent.slice(7) : agent;
+        if (!pid) continue;
+        const state = loginState.get(pid) || { hasActive: false, latestActiveAt: 0 };
+        const active = entry.on !== false && !entry.lapsed && !entry.refused;
+        if (active) {
+          state.hasActive = true;
+          for (const field of [entry.renewed, entry.seen]) {
+            const ts = Date.parse(String(field || ''));
+            if (Number.isFinite(ts) && ts > state.latestActiveAt) state.latestActiveAt = ts;
+          }
+        }
+        loginState.set(pid, state);
+      }
+      for (const [pid, state] of loginState) {
+        if (!state.hasActive && !keyedProviders.has(pid)) deadProviders.add(pid);
+        if (state.latestActiveAt > 0) latestActiveByProvider.set(pid, state.latestActiveAt);
+      }
+    }
+  } catch {
+    // logins.json may not exist or be unreadable.
+  }
+
+  const tail = readTailText(join(magpieConfigDir, 'usage.jsonl'));
+  if (tail) {
+    const latestOutcome = new Map();
+    const record = (key, ok, ts, provider) => {
+      if (!key) return;
+      const prev = latestOutcome.get(key);
+      if (!prev || ts >= prev.ts) latestOutcome.set(key, { ok, ts, provider });
+    };
+    for (const line of tail.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let entry;
+      try { entry = JSON.parse(trimmed); } catch { continue; }
+      const ts = Date.parse(String(entry?.t || ''));
+      if (!Number.isFinite(ts)) continue;
+      const status = Number(entry?.status);
+      const isOk = status >= 200 && status < 300;
+      const isPermanentFail = (status === 400 || status === 404) && MODEL_UNAVAILABLE_ERR_RE.test(String(entry?.err || ''));
+      if (!isOk && !isPermanentFail) continue;
+      const reqId = typeof entry?.req === 'string' ? entry.req.trim() : '';
+      const prov = typeof entry?.provider === 'string' ? entry.provider.trim() : '';
+      const rawModel = typeof entry?.model === 'string' ? entry.model.trim() : '';
+      const backendId = prov && rawModel ? (rawModel.includes('/') ? rawModel : `${prov}/${rawModel}`) : '';
+      record(reqId, isOk, ts, prov);
+      if (backendId && backendId !== reqId) record(backendId, isOk, ts, prov);
+    }
+    for (const [modelId, outcome] of latestOutcome) {
+      if (outcome.ok) continue;
+      const pid = modelId.includes('/') ? modelId.split('/')[0] : '';
+      const providers = new Set([pid, outcome.provider].filter(Boolean));
+      if (pid === 'group' && groups.has(modelId)) {
+        for (const member of groups.get(modelId)) {
+          if (member.includes('/')) providers.add(member.split('/')[0]);
+        }
+      }
+      let activeAt = 0;
+      for (const p of providers) {
+        const t = latestActiveByProvider.get(p) || 0;
+        if (t > activeAt) activeAt = t;
+      }
+      if (outcome.ts > activeAt) unavailableModels.add(modelId);
+    }
+  }
+
+  return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups };
+}
 
 export function defaultGatewayFromEnv() {
   let raw = String(process.env.MAGPIE_ADDR || process.env.MAGPIE_GATEWAY || '').trim();
@@ -206,6 +390,7 @@ function emptyProbeResult(url, error) {
     url,
     total_models: 0,
     models: [],
+    unavailable_models: [],
     codex_models: [],
     openai_models: [],
     gemini_models: [],
@@ -215,8 +400,9 @@ function emptyProbeResult(url, error) {
   };
 }
 
-export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs = 2000, excludedTokens = []) {
+export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs = 2000, excludedTokens = [], options = {}) {
   const cleanedUrl = String(baseUrl || DEFAULT_MAGPIE_URL).replace(/\/+$/, '');
+  const magpieConfigDir = typeof options?.magpieConfigDir === 'string' ? options.magpieConfigDir.trim() : '';
   let parsed;
   try {
     parsed = new URL(`${cleanedUrl}/v1/models`);
@@ -266,14 +452,70 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
             const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
             if (totalBytes > maxBytes || !Array.isArray(body?.data)) throw new Error('Invalid model catalog');
             const models = body.data;
+            const availability = matchesMagpieConfigDir(cleanedUrl, magpieConfigDir)
+              ? readMagpieLocalAvailability(magpieConfigDir)
+              : null;
+            const candidates = [];
+            for (const item of models) {
+              const id = typeof item?.id === 'string' ? item.id : '';
+              if (!id || (apiKey && (id === apiKey || (apiKey.length >= 8 && id.includes(apiKey)))) || isExcludedModel(id, excludedTokens)) continue;
+              candidates.push({ item, id });
+            }
+
+            const survivingIds = new Set();
+            const unavailableSet = new Set();
+            const groupCandidates = [];
+            for (const { id } of candidates) {
+              if (id.startsWith('group/')) {
+                groupCandidates.push(id);
+                continue;
+              }
+              const providerId = id.includes('/') ? id.split('/')[0] : '';
+              const blocked = Boolean(
+                availability && (
+                  availability.noModelsProviders.has(providerId)
+                  || availability.deadProviders.has(providerId)
+                  || availability.delistedModels.has(id)
+                  || availability.unavailableModels.has(id)
+                ),
+              );
+              if (blocked) unavailableSet.add(id);
+              else survivingIds.add(id);
+            }
+
+            if (groupCandidates.length) {
+              let pending = groupCandidates.filter((id) => {
+                if (availability?.unavailableModels.has(id)) {
+                  unavailableSet.add(id);
+                  return false;
+                }
+                return true;
+              });
+              let progressed = true;
+              while (pending.length && progressed) {
+                progressed = false;
+                const nextPending = [];
+                for (const id of pending) {
+                  const members = availability?.groups.get(id);
+                  if (!members || !members.length || members.some((m) => survivingIds.has(m))) {
+                    survivingIds.add(id);
+                    progressed = true;
+                  } else {
+                    nextPending.push(id);
+                  }
+                }
+                pending = nextPending;
+              }
+              for (const id of pending) unavailableSet.add(id);
+            }
+
             const visibleIds = [];
             const codexSet = new Set();
             const openaiSet = new Set();
             const geminiSet = new Set();
             const utilSet = new Set();
-            for (const item of models) {
-              const id = typeof item?.id === 'string' ? item.id : '';
-              if (!id || (apiKey && (id === apiKey || (apiKey.length >= 8 && id.includes(apiKey)))) || isExcludedModel(id, excludedTokens)) continue;
+            for (const { item, id } of candidates) {
+              if (!survivingIds.has(id)) continue;
               const owned = String(item?.owned_by || '').toLowerCase();
               const label = String(item?.magpie_label || '').toLowerCase();
               const isGroup = id.startsWith('group/') || id.startsWith('auto/') || label.includes('routing group');
@@ -304,6 +546,7 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
               url: cleanedUrl,
               total_models: visibleIds.length,
               models: visibleIds,
+              unavailable_models: [...unavailableSet],
               codex_models: codexModels,
               openai_models: openaiModels,
               gemini_models: geminiModels,

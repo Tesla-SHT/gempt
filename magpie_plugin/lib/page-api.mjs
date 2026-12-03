@@ -147,7 +147,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     return reply(200, state);
   }
   if (method === 'POST' && pathname === '/api/init') {
-    const result = await initSubscriptionConfig({ configPath, probeTimeoutMs });
+    const result = await initSubscriptionConfig({ configPath, magpieConfigDir, probeTimeoutMs });
     return reply(result.status, result);
   }
   if (method === 'POST' && (pathname === '/api/probe-gateway' || pathname === '/api/reset-settings')) {
@@ -165,7 +165,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     if (!options.sidecarJson && !options.conversationId) options = { ...options, conversationId };
     const scope = requestedScope(requested);
     if (!scope) return reply(400, { error: 'Invalid or unbound settings scope.' });
-    const target = { configPath, probeTimeoutMs, conversationId: options.conversationId, scope };
+    const target = { configPath, magpieConfigDir, probeTimeoutMs, conversationId: options.conversationId, scope };
     let result;
     if (pathname === '/api/profiles') result = changeProfile(settings, target);
     else if (pathname === '/api/tier' && scope === 'global') result = setDefaultTier(settings.tier, target);

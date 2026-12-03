@@ -359,6 +359,7 @@ export function mountConsole(root, transport, {
   function renderPairings(state) {
     const list = $('pairing-options');
     const models = state.magpie?.models || [];
+    const unavailable = new Set(state.magpie?.unavailable_models || []);
     for (const [family, current] of Object.entries(state.pairings || {})) {
       let select = list.querySelector(`[name="pair-${family}"]`);
       if (!select) {
@@ -372,14 +373,22 @@ export function mountConsole(root, transport, {
       }
       const defaultModel = state.mcp_default_model;
       const defaultLabel = defaultModel ? tr("默认模型 · {0}", humanizeModel(defaultModel)) : tr('默认模型');
-      const choices = [[defaultLabel, 'default'], ...models.map((id) => [id, id])];
+      const choices = [[defaultLabel, 'default', false], ...models.map((id) => [id, id, false])];
       if (current !== 'default' && !models.includes(current)) {
-        choices.push([current + tr('（未检测到）'), current]);
+        const suffix = unavailable.has(current) ? tr('（不可用）') : tr('（未检测到）');
+        choices.push([current + suffix, current, true]);
       }
       const key = JSON.stringify(choices);
       if (select.dataset.key !== key) {
         select.dataset.key = key;
-        select.replaceChildren(...choices.map(([label, value]) => new Option(label, value)));
+        select.replaceChildren(...choices.map(([label, value, stale]) => {
+          const option = new Option(label, value);
+          if (stale) {
+            option.disabled = true;
+            option.hidden = true;
+          }
+          return option;
+        }));
       }
       select.value = current;
       select.disabled = settingsReadOnly || !scopeReady || choices.length < 2 || pendingSettings.has(select.name);

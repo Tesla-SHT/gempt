@@ -4142,3 +4142,93 @@ test('public ask preserves large responses, complete files and native output bud
   headers = { 'content-length': 128 * 1024 * 1024 + 1 };
   await assert.rejects(ask.execute(question), /response exceeds 134217728 bytes/);
 });
+
+test('probeMagpie and readMagpieStatus filter unavailable local Magpie models and invalidate on catalog changes', async (t) => {
+  const { probeMagpie } = await import('../core/magpie.mjs');
+  const { readMagpieStatus } = await import('../magpie_plugin/lib/backend.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'gempt-magpie-avail-'));
+  const magpieDir = join(root, 'magpie');
+  const configPath = join(root, 'config.json');
+  mkdirSync(magpieDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const served = [
+    'codex/gpt-6.2-sol',
+    'codex/gpt-6.2-astra',
+    'codex/gpt-5.6-luna',
+    'antigravity/gemini-4-hydrogen',
+    'opendesign/design-v1',
+    'expired-oauth/model-a',
+    'westlake-a/deepseek-flash',
+    'group/gempt-harness-sonnet',
+    'group/gempt-harness-fable',
+    'group/westlake-ds',
+  ];
+  const gateway = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/models') {
+      res.end(JSON.stringify({ data: served.map((id) => ({ id })) }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => gateway.listen(0, '127.0.0.1', r));
+  t.after(() => gateway.close());
+  const port = gateway.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  writeFileSync(configPath, JSON.stringify({ version: 1, magpie: { base_url: baseUrl } }));
+
+  writeFileSync(join(magpieDir, 'gateway.json'), JSON.stringify({ addr: `127.0.0.1:${port}` }));
+  writeFileSync(join(magpieDir, 'providers.json'), JSON.stringify({
+    providers: [
+      { id: 'opendesign', noModels: true },
+      { id: 'antigravity', delisted: ['gemini-4-hydrogen'] },
+      { id: 'codex', models: ['gpt-5.6-luna'] },
+      { id: 'westlake-a', key: 'sk-test', models: ['deepseek-flash'] },
+    ],
+    groups: [
+      { id: 'gempt-harness-sonnet', members: ['codex/gpt-6.2-sol'] },
+      { id: 'gempt-harness-fable', members: ['codex/gpt-6.2-astra'] },
+      { id: 'westlake-ds', members: ['westlake-a/deepseek-flash'] },
+    ],
+  }));
+  writeFileSync(join(magpieDir, 'logins.json'), JSON.stringify([
+    { agent: 'codex', user: 'revoked@example.com', on: true, lapsed: 'sign-in was revoked' },
+    { agent: 'codex', user: 'free@example.com', on: true, renewed: '2026-12-03T10:00:00Z' },
+    { agent: 'plugin:expired-oauth', user: 'old@example.com', on: true, lapsed: 'expired' },
+  ]));
+  writeFileSync(join(magpieDir, 'usage.jsonl'), [
+    JSON.stringify({ t: '2026-12-03T12:00:00Z', provider: 'codex', model: 'gpt-6.2-sol', req: 'codex/gpt-6.2-sol', status: 400, err: "Codex: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." }),
+    JSON.stringify({ t: '2026-12-03T12:01:00Z', provider: 'codex', model: 'gpt-6.2-astra', req: 'group/gempt-harness-fable', status: 400, err: "Codex: The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account." }),
+    JSON.stringify({ t: '2026-12-03T12:02:00Z', provider: 'codex', model: 'gpt-5.6-luna', req: 'codex/gpt-5.6-luna', status: 429, err: 'rate limit exceeded' }),
+    JSON.stringify({ t: '2026-12-03T12:03:00Z', provider: 'codex', model: 'gpt-5.6-luna', req: 'codex/gpt-5.6-luna', status: 200 }),
+  ].join('\n') + '\n');
+
+  const filtered = await readMagpieStatus({ configPath, magpieConfigDir: magpieDir, probeTimeoutMs: 2000 });
+  assert.equal(filtered.reachable, true);
+  assert.deepEqual(filtered.models, ['codex/gpt-5.6-luna', 'westlake-a/deepseek-flash', 'group/westlake-ds']);
+  assert.ok(filtered.unavailable_models.includes('codex/gpt-6.2-sol'));
+  assert.ok(filtered.unavailable_models.includes('codex/gpt-6.2-astra'));
+  assert.ok(filtered.unavailable_models.includes('group/gempt-harness-sonnet'));
+  assert.ok(filtered.unavailable_models.includes('group/gempt-harness-fable'));
+  assert.ok(filtered.unavailable_models.includes('antigravity/gemini-4-hydrogen'));
+  assert.ok(filtered.unavailable_models.includes('opendesign/design-v1'));
+  assert.ok(filtered.unavailable_models.includes('expired-oauth/model-a'));
+
+  // Re-signing in with a newer active login timestamp automatically clears the old 400 block and invalidates probeCache.
+  writeFileSync(join(magpieDir, 'logins.json'), JSON.stringify([
+    { agent: 'codex', user: 'pro@example.com', on: true, seen: '2026-12-03T13:00:00Z' },
+    { agent: 'plugin:expired-oauth', user: 'old@example.com', on: true, lapsed: 'expired' },
+  ]));
+  const recovered = await readMagpieStatus({ configPath, magpieConfigDir: magpieDir, probeTimeoutMs: 2000 });
+  assert.ok(recovered.models.includes('codex/gpt-6.2-sol'));
+  assert.ok(recovered.models.includes('codex/gpt-6.2-astra'));
+  assert.ok(recovered.models.includes('group/gempt-harness-sonnet'));
+  assert.ok(recovered.models.includes('group/gempt-harness-fable'));
+
+  // Mismatched gateway.json port never cross-contaminates another local gateway.
+  writeFileSync(join(magpieDir, 'gateway.json'), JSON.stringify({ addr: '127.0.0.1:3425' }));
+  const unmatched = await probeMagpie(baseUrl, '', 2000, [], { magpieConfigDir: magpieDir });
+  assert.equal(unmatched.models.length, served.length);
+  assert.deepEqual(unmatched.unavailable_models, []);
+});

@@ -585,23 +585,46 @@ export async function handleSwarmAction(args = {}, options = {}) {
   }
   if (action === 'models') {
     const detected = detectAvailableRunners(cfg, ctx.env);
+    const catalog = await readMagpieStatus({
+      configPath: ctx.configPath,
+      magpieConfigDir: ctx.magpieConfigDir,
+      probeTimeoutMs: ctx.probeTimeoutMs,
+    });
+    const gatewayReachable = catalog.reachable;
+    const liveModels = new Set(catalog.models || []);
+    const unavailableModels = new Set(catalog.unavailable_models || []);
     const tiers = TIER_ORDER.map((id) => buildTierView(id, cfg.tiers?.[id], cfg.routing_policy?.default_tier || 'sonnet'));
     const models = new Map();
-    const add = (id, tier) => {
+    const add = (id, tier, { configured = false } = {}) => {
       if (!id || typeof id !== 'string') return;
-      const item = models.get(id) || { id, model: id, cli: preferredRunnerForModel(id), tiers: [] };
+      if (gatewayReachable && unavailableModels.has(id)) return;
+      if (gatewayReachable && !configured && !liveModels.has(id)) return;
+      const item = models.get(id) || {
+        id,
+        model: id,
+        cli: preferredRunnerForModel(id),
+        tiers: [],
+        ...(gatewayReachable ? { available: liveModels.has(id) } : {}),
+      };
       if (tier && !item.tiers.includes(tier)) item.tiers.push(tier);
       models.set(id, item);
     };
     for (const tier of tiers) {
-      add(tier.exec_model || tier.consult_model, tier.id);
-      if (args.all) for (const id of [tier.consult_model, tier.escalate_model, ...tier.fallback_models]) add(id, tier.id);
+      const rawTier = cfg.tiers?.[tier.id];
+      const execConfigured = Boolean(rawTier?.exec_model || rawTier?.consult_model);
+      add(tier.exec_model || tier.consult_model, tier.id, { configured: execConfigured });
+      if (args.all) {
+        add(tier.consult_model, tier.id, { configured: Boolean(rawTier?.consult_model) });
+        if (tier.escalate_model) add(tier.escalate_model, tier.id, { configured: Boolean(rawTier?.escalate_model) });
+        for (const id of tier.fallback_models) {
+          add(id, tier.id, { configured: Array.isArray(rawTier?.fallback_models) && rawTier.fallback_models.includes(id) });
+        }
+      }
     }
-    let gatewayReachable;
     if (args.all) {
-      add(cfg.utility?.model || DEFAULT_UTILITY.model, 'chore');
-      const catalog = await readMagpieStatus({ configPath: ctx.configPath, probeTimeoutMs: ctx.probeTimeoutMs });
-      gatewayReachable = catalog.reachable;
+      add(cfg.utility?.model || DEFAULT_UTILITY.model, 'chore', { configured: Boolean(cfg.utility?.model) });
+      for (const id of catalog.models || []) add(id);
+    } else if (gatewayReachable && !models.size) {
       for (const id of catalog.models || []) add(id);
     }
     const runners = args.all ? detected : detected.filter((runner) => runner.available);

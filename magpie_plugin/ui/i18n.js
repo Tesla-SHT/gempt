@@ -232,6 +232,7 @@ const english = {
   "仅观测实际消耗": "Observational usage only",
   "默认模型 · {0}": "Default model · {0}",
   "默认模型": "Default model",
+  "（不可用）": " (unavailable)",
   "（未检测到）": " (not detected)",
   "已就绪": "Ready",
   "Codex 订阅": "Codex subscription",

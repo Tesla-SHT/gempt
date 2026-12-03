@@ -17,7 +17,7 @@ import {
 } from '../../core/config.mjs';
 import { detectAvailableRunners } from '../../core/runners/registry.mjs';
 import {
-  dedupe, defaultGatewayFromEnv, findApiBackup, pickDelegatePlan, pickSubscriptionPlan,
+  dedupe, defaultGatewayFromEnv, findApiBackup, magpieCatalogFingerprint, pickDelegatePlan, pickSubscriptionPlan,
   probeMagpie, resolveExcludedTokens, resolveMagpieApiKey,
 } from '../../core/magpie.mjs';
 import { findCodexCli } from './app-server-manager.mjs';
@@ -168,15 +168,17 @@ function gateway(configPath) {
   return { path, config, url };
 }
 
-function gatewayIdentity(config, url) {
+function gatewayIdentity(config, url, magpieConfigDir) {
   const key = resolveMagpieApiKey({ magpie: { ...config?.magpie, base_url: url } });
   const excluded = resolveExcludedTokens(config);
-  return { key, excluded, id: JSON.stringify([url, key, excluded]) };
+  const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
+  const catalogStamp = magpieCatalogFingerprint(resolvedMagpieDir, url);
+  return { key, excluded, magpieConfigDir: resolvedMagpieDir, id: JSON.stringify([url, key, excluded, resolvedMagpieDir, catalogStamp]) };
 }
 
-function cachedProbe(path, url, config) {
+function cachedProbe(path, url, config, magpieConfigDir) {
   const entry = probeCache.get(path);
-  return entry?.url === url && entry.id === gatewayIdentity(config, url).id ? entry.result : undefined;
+  return entry?.url === url && entry.id === gatewayIdentity(config, url, magpieConfigDir).id ? entry.result : undefined;
 }
 
 function pagePolicy(raw, conversationId, scope) {
@@ -193,11 +195,11 @@ function savedScopes(data) {
   return Object.fromEntries(['profiles', 'conversation_bindings'].filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]]));
 }
 
-export function readRoutingSummary({ configPath, conversationId, scope } = {}) {
+export function readRoutingSummary({ configPath, magpieConfigDir, conversationId, scope } = {}) {
   const { path, config, url } = gateway(configPath);
   const policy = pagePolicy(config, conversationId, scope);
   const profile = getWorkSplit(policy.config);
-  const result = cachedProbe(path, url, config);
+  const result = cachedProbe(path, url, config, magpieConfigDir);
   return {
     ui: { language: getUiLanguage(config) },
     ...policy.fields,
@@ -206,9 +208,9 @@ export function readRoutingSummary({ configPath, conversationId, scope } = {}) {
   };
 }
 
-export async function readMagpieStatus({ configPath, force = false, probeTimeoutMs = 600 } = {}) {
+export async function readMagpieStatus({ configPath, magpieConfigDir, force = false, probeTimeoutMs = 600 } = {}) {
   const { path, config, url } = gateway(configPath);
-  const { key, excluded, id } = gatewayIdentity(config, url);
+  const { key, excluded, magpieConfigDir: resolvedMagpieDir, id } = gatewayIdentity(config, url, magpieConfigDir);
   let entry = probeCache.get(path);
   if (entry?.id !== id) entry = undefined;
   if (entry?.pending) return entry.pending;
@@ -217,7 +219,7 @@ export async function readMagpieStatus({ configPath, force = false, probeTimeout
     if (!probeCache.has(path) && probeCache.size >= 32) probeCache.delete(probeCache.keys().next().value);
     probeCache.set(path, entry = { id, url });
   }
-  entry.pending = probeMagpie(url, key, Math.min(probeTimeoutMs, 600), excluded).then((result) => {
+  entry.pending = probeMagpie(url, key, Math.min(probeTimeoutMs, 600), excluded, { magpieConfigDir: resolvedMagpieDir }).then((result) => {
     entry.result = result;
     entry.checkedAt = Date.now();
     return result;
@@ -310,10 +312,10 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
   const baseUrl = String(rawCfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
   let magpie;
   if (overview) {
-    magpie = cachedProbe(resolvedConfigPath, baseUrl, rawCfg) ?? { reachable: null, url: baseUrl };
+    magpie = cachedProbe(resolvedConfigPath, baseUrl, rawCfg, resolvedMagpieDir) ?? { reachable: null, url: baseUrl };
   } else {
-    const { key, excluded } = gatewayIdentity(rawCfg, baseUrl);
-    magpie = await probeMagpie(baseUrl, key, probeTimeoutMs, excluded);
+    const { key, excluded } = gatewayIdentity(rawCfg, baseUrl, resolvedMagpieDir);
+    magpie = await probeMagpie(baseUrl, key, probeTimeoutMs, excluded, { magpieConfigDir: resolvedMagpieDir });
   }
   const { subscription, ...gatewayFields } = overviewGatewayFields(magpie, rawCfg);
   const recommended = subscription.recommended;
@@ -417,11 +419,12 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
   };
 }
 
-export async function initSubscriptionConfig({ configPath, probeTimeoutMs = 2000, sandbox,
+export async function initSubscriptionConfig({ configPath, magpieConfigDir, probeTimeoutMs = 2000, sandbox,
   utilityModel, failover, dryRun = false,
   chooseSettings,
 } = {}) {
   const resolvedConfigPath = resolveConfigPath(configPath);
+  const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
   const existing = readJsonSafe(resolvedConfigPath) || {};
   const existingMagpie = existing.magpie && typeof existing.magpie === 'object' ? existing.magpie : {};
   const existingCodex = existing.codex && typeof existing.codex === 'object' ? existing.codex : {};
@@ -432,7 +435,7 @@ export async function initSubscriptionConfig({ configPath, probeTimeoutMs = 2000
   const apiKey = resolveMagpieApiKey({ magpie: { ...existingMagpie, base_url: baseUrl } });
   const excludedTokens = resolveExcludedTokens(existing);
 
-  const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, excludedTokens);
+  const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, excludedTokens, { magpieConfigDir: resolvedMagpieDir });
   if (!probe.reachable) {
     return {
       ok: false,
@@ -538,7 +541,7 @@ export function setFailoverMode(mode, options) {
   return updateSettings({ failover_mode: mode }, options);
 }
 
-export async function updateSettings(settings, { configPath, scope, conversationId, probeTimeoutMs = 2000, candidate, probe } = {}) {
+export async function updateSettings(settings, { configPath, magpieConfigDir, scope, conversationId, probeTimeoutMs = 2000, candidate, probe } = {}) {
   if (scope != null && !['global', 'conversation'].includes(scope)) return { ok: false, status: 400, error: 'Invalid settings scope.' };
   const scoped = scope === 'conversation' || (!scope && Boolean(conversationId));
   const policySections = ['routing_policy', 'execution', 'tiers'];
@@ -650,7 +653,7 @@ export async function updateSettings(settings, { configPath, scope, conversation
     if (!result.probeInputs) return result;
     // Probe without the config lock, then plan again with the latest on-disk settings.
     const [url, key, excluded] = result.probeInputs;
-    probe = await probeMagpie(url, key, probeTimeoutMs, excluded);
+    probe = await probeMagpie(url, key, probeTimeoutMs, excluded, { magpieConfigDir: resolveMagpieConfigDir(magpieConfigDir) });
     probeKey = result.probeKey;
   }
 }
@@ -786,16 +789,17 @@ function planFailover(current, normalized, probe) {
   return { ok: true, config: { ...current, routing_policy: nextPolicy, tiers: nextTiers } };
 }
 
-export async function probeGatewaySettings(draft, { configPath, probeTimeoutMs = 2000 } = {}) {
+export async function probeGatewaySettings(draft, { configPath, magpieConfigDir, probeTimeoutMs = 2000 } = {}) {
   const { config, url } = gateway(configPath);
   const result = editAdvancedSettings({ data: config || {} }, 'magpie', draft, url);
   if (!result.next) return result;
   const baseUrl = result.next.magpie.base_url || url;
   const key = resolveMagpieApiKey({ magpie: { ...result.next.magpie, base_url: baseUrl } });
+  const excluded = resolveExcludedTokens(config);
   const started = performance.now();
-  const probe = await probeMagpie(baseUrl, key, probeTimeoutMs);
+  const probe = await probeMagpie(baseUrl, key, probeTimeoutMs, excluded, { magpieConfigDir: resolveMagpieConfigDir(magpieConfigDir) });
   return { ok: true, status: 200, reachable: probe.reachable, latency_ms: Math.round(performance.now() - started),
-    models: probe.models, total_models: probe.models.length, error: probe.error };
+    models: probe.models, unavailable_models: probe.unavailable_models || [], total_models: probe.models.length, error: probe.error };
 }
 
 export function resetSettings(body, { configPath } = {}) {

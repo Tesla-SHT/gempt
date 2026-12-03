@@ -534,8 +534,9 @@ function formatSummaryHeader({ mode, tier, model, effort, sessionId, elapsedSec,
   return `[${parts.join(' | ')}]`;
 }
 
-async function resolveRuntimeConfig({ configPath, hostConversationId, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = {}) {
+async function resolveRuntimeConfig({ configPath, magpieConfigDir, hostConversationId, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = {}) {
   const resolvedConfigPath = resolveConfigPath(configPath);
+  const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
   const rawCfg = readJsonSafe(resolvedConfigPath);
   const baseUrl = String(rawCfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
   const trusted = String(env?.GEMPT_TRUSTED_GATEWAY || DEFAULT_MAGPIE_URL).replace(/\/+$/, '');
@@ -548,6 +549,7 @@ async function resolveRuntimeConfig({ configPath, hostConversationId, tierForPro
       configured: true,
       configSource: 'config',
       configPath: resolvedConfigPath,
+      magpieConfigDir: resolvedMagpieDir,
       baseUrl,
       apiKey,
       cfg: resolveEffectiveConfig(rawCfg, hostConversationId),
@@ -555,7 +557,7 @@ async function resolveRuntimeConfig({ configPath, hostConversationId, tierForPro
   }
 
   const excluded = resolveExcludedTokens({});
-  const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, excluded);
+  const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, excluded, { magpieConfigDir: resolvedMagpieDir });
   if (!probe.reachable) {
     throw new Error(`Cannot reach local Magpie gateway at ${baseUrl}: ${probe.error || 'offline'}`);
   }
@@ -571,6 +573,7 @@ async function resolveRuntimeConfig({ configPath, hostConversationId, tierForPro
     configured: false,
     configSource: probe.codex_ready ? 'auto_subscription' : 'auto_magpie',
     configPath: resolvedConfigPath,
+    magpieConfigDir: resolvedMagpieDir,
     baseUrl,
     apiKey,
     probe,
@@ -607,7 +610,7 @@ async function pairedModel(runtime, args, session, probeTimeoutMs) {
   let model = session?.paired_model || getPairing(cfg.routing_policy, family);
   const excluded = resolveExcludedTokens(cfg);
   if (model === 'default') {
-    const probe = runtime.probe ?? await probeMagpie(runtime.baseUrl, runtime.apiKey, probeTimeoutMs, excluded);
+    const probe = runtime.probe ?? await probeMagpie(runtime.baseUrl, runtime.apiKey, probeTimeoutMs, excluded, { magpieConfigDir: runtime.magpieConfigDir });
     model = pickDelegatePlan(probe)?.tiers.sonnet.consult_model;
     if (!model) throw new Error('Select a Magpie delegate in GemPT.');
   }
@@ -840,7 +843,7 @@ export function createExecutionTools({
         const apiKey = rawCfg
           ? resolveMagpieApiKey({ magpie: { ...rawCfg.magpie, base_url: baseUrl } }, baseUrl)
           : (isLoopbackUrl(baseUrl) ? resolveMagpieApiKey({ magpie: { base_url: baseUrl } }) : '');
-        const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, resolveExcludedTokens(rawCfg || {}));
+        const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, resolveExcludedTokens(rawCfg || {}), { magpieConfigDir: resolvedMagpieDir });
         const subPlan = pickSubscriptionPlan(probe);
         const codexPath = findCodexCli(codexCliPath || rawCfg?.codex?.cli_path || '', env);
         const runners = detectAvailableRunners(rawCfg || {}, env);
@@ -855,6 +858,7 @@ export function createExecutionTools({
             url: probe.url,
             total_models: probe.total_models,
             models: probe.models,
+            unavailable_models: probe.unavailable_models || [],
             codex_models: probe.codex_models,
             openai_models: probe.openai_models || [],
             gemini_models: probe.gemini_models,
@@ -947,7 +951,7 @@ export function createExecutionTools({
           if (host && getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), host)) === 'autopilot') policyHost = host;
         }
         const runtime = await resolveRuntimeConfig({
-          configPath, hostConversationId: policyHost,
+          configPath, magpieConfigDir: resolvedMagpieDir, hostConversationId: policyHost,
           tierForProbe: args?.tier ?? priorSession?.tier,
           allowUtilityOnly: true,
           probeTimeoutMs,
@@ -1204,7 +1208,7 @@ export function createExecutionTools({
 
         const policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
         const runtime = await resolveRuntimeConfig({
-          configPath, hostConversationId: policyHost,
+          configPath, magpieConfigDir: resolvedMagpieDir, hostConversationId: policyHost,
           tierForProbe: args?.tier,
           allowUtilityOnly: false,
           probeTimeoutMs,

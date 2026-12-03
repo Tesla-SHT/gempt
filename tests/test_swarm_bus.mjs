@@ -2490,7 +2490,8 @@ test('models tools expose installed-runner metadata and desired model switches a
   const catalog = JSON.parse((await handleTool('gpt_swarm', { action: 'models', all: true }, {}, opts)).content[0].text);
   assert.ok(catalog.models.some(({ id, cli, tiers }) => id === 'claude/custom-sonnet' && cli === 'claude' && tiers.includes('sonnet')));
   assert.ok(catalog.models.some(({ id }) => id === 'codex/example'));
-  assert.ok(catalog.models.some(({ id }) => id === 'openai/catalog-example'));
+  assert.ok(catalog.models.some(({ id, available }) => id === 'openai/catalog-example' && available === true));
+  assert.equal(catalog.models.some(({ id }) => id === 'codex/gpt-6.2-sol' || id === 'codex/gpt-6.2-astra'), false);
   assert.equal(catalog.gateway_reachable, true);
   const asAlice = { ...opts, swarmId: 'models', agentName: 'alice' };
   const workerCatalog = JSON.parse((await handleBoardMcpTool('board_swarm', { action: 'models', all: true }, {}, asAlice)).content[0].text);
