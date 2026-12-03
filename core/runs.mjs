@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
+import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from './config.mjs';
 import { turnFreshControl, turnQuotas } from './host-fresh.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
@@ -749,9 +749,10 @@ function canReuseSession(session, run, target, workSplit, allowUpgrade) {
       || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
       || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway
       || Date.now() - Date.parse(run.finished_at) > WARM_SESSION_TTL_MS) return false;
-  if (workSplit === 'assist' && (session.access === 'change' || session.sandbox !== 'read-only' || target.sandbox !== 'read-only')) return false;
-  if (session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
-  if (session.sandbox === 'read-only' && target.sandbox !== 'read-only' && !allowUpgrade) return false;
+  if (workSplit === 'assist' && (session.access === 'change' || (!target.unrestrictedInspect
+      && (session.sandbox !== 'read-only' || target.sandbox !== 'read-only')))) return false;
+  if (!target.unrestrictedInspect && session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
+  if (!target.unrestrictedInspect && session.sandbox === 'read-only' && target.sandbox !== 'read-only' && !allowUpgrade) return false;
   const turns = Object.values(session.turn_details || {});
   if (turns.at(-1)?.run_id !== run.run_id) return false;
   let tokens = 0;
@@ -859,8 +860,9 @@ export async function dispatchRun(args, {
         ? checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' })
         : checkWorkSplitDispatch(workSplit, 'gpt_run', args);
       if (!gate.allowed) throw new Error(gate.reason);
+      const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
       if (workSplit === 'assist' && prior && (prior.worktree_path || prior.workspace === 'share'
-          || prior.access === 'change' || prior.sandbox !== 'read-only')) {
+          || prior.access === 'change' || (!unrestrictedInspect && prior.sandbox !== 'read-only'))) {
         throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
       }
       if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {

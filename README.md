@@ -122,6 +122,7 @@ gempt print-mcp --installed
 - **本地数据**：配置与会话默认位于 `~/.config/gempt/`（可用 `GEMPT_CONFIG`、`GEMPT_SESSIONS_DIR` 覆盖）。
 - **工作区边界**：Antigravity stdio `gpt_run` 默认 `access="change"` 并沿用配置的 Codex 沙箱（推荐 `workspace-write`）。建议在外部/敏感环境中配置环境变量 `GEMPT_WORKSPACE_ROOT` 限定允许访问的根目录。
 - **只读与 Worktree 隔离**：`access="inspect"` 严格禁止搭配 `workspace="share"`；`workspace="share"` 从已提交的 `HEAD` 检出（工作区未提交改动不会自动带入），创建时禁用目标仓库 Git hooks，并校验 worktree 归属。
+- **执行权限与联网**：两项设置默认关闭。`codex.unrestricted_inspect: true` 让检查任务也采用 `codex.default_sandbox`，包括续聊和派生。设为 `danger-full-access` 时，检查任务拥有当前用户的读写权限。`codex.network_access: true` 为 Codex 的只读和工作区沙箱开启联网，并允许 OpenCode 的网页工具。Codex 实时搜索由其 `config.toml` 中的 `web_search = "live"` 控制。
 - **回环鉴权**：Magpie 控制面板仅监听 `127.0.0.1:3498`，校验 Host/Origin、`x-gempt-key` 及本机身份文件；共享 Codex `app-server` 仅监听回环并启用 capability-token 认证。
 - **Live 会话隔离**：GemPT 默认按当前绑定的宿主会话过滤（`scope="session"`），未绑定时默认不跨会话泄露历史运行，需显式切到 `scope="all"` 查看全部。
 

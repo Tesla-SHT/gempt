@@ -1315,6 +1315,7 @@ async function appFixture(t, f, controls = {}) {
         }
         result = openThread(method, params);
         if (method === 'thread/resume' && controls.resumeSandbox) result.sandbox.type = controls.resumeSandbox;
+        if (method === 'thread/fork' && controls.forkSandbox) result.sandbox.type = controls.forkSandbox;
         if (method === 'thread/resume' && controls.completeOnRejoin) {
           setImmediate(() => send({ method: 'turn/completed', params: { threadId: params.threadId,
             turn: { id: 'turn-1', status: 'completed', items: [{ type: 'agentMessage', id: 'final', text: 'after reconnect' }] } } }));
@@ -1867,6 +1868,54 @@ test('sandbox upgrade requires app-server confirmation before starting a turn', 
   await assert.rejects(dispatchRun({ goal: 'Edit', access: 'change', cwd: f.cwd, session_id: first.session_id },
     { ...f, waitSec: 5 }), /did not confirm the requested workspace, sandbox/);
   assert.equal(packets.filter(p => p.method === 'turn/start').length, 1);
+});
+
+test('network access and unrestricted inspection apply to new, resumed and forked Codex turns', async (t) => {
+  const f = fixture(t);
+  const controls = {};
+  const packets = await appFixture(t, f, controls);
+  const config = JSON.parse(readFileSync(f.configPath, 'utf8'));
+  Object.assign(config.codex, { default_sandbox: 'danger-full-access', approval_policy: 'never', network_access: true });
+  const saveConfig = () => writeFileSync(f.configPath, JSON.stringify(config));
+  const run = (args = {}, options = {}) => dispatchRun({ goal: 'Inspect runtime policy', cwd: f.cwd,
+    access: 'inspect', ...args }, { ...f, waitSec: 5, ...options });
+  const turnParams = () => packets.findLast(({ method }) => method === 'turn/start').params;
+  saveConfig();
+
+  const restricted = await run();
+  assert.equal(restricted.sandbox, 'read-only');
+  assert.deepEqual(turnParams().sandboxPolicy, { type: 'readOnly', networkAccess: true });
+  const workspaceWrite = await run({ access: 'change', sandbox: 'workspace-write' });
+  assert.equal(workspaceWrite.sandbox, 'workspace-write');
+  assert.deepEqual(turnParams().sandboxPolicy, { type: 'workspaceWrite', networkAccess: true });
+
+  config.codex.unrestricted_inspect = true;
+  saveConfig();
+  const full = await run({ sandbox: 'read-only' });
+  assert.equal(full.sandbox, 'danger-full-access');
+  assert.equal(full.access, 'inspect');
+  assert.equal(turnParams().approvalPolicy, 'never');
+  assert.deepEqual(turnParams().sandboxPolicy, { type: 'dangerFullAccess' });
+
+  for (const prior of [restricted, workspaceWrite]) {
+    const resumed = await run({ session_id: prior.session_id });
+    assert.equal(resumed.sandbox, 'danger-full-access');
+    assert.equal(resumed.codex_thread_id, prior.codex_thread_id);
+    assert.equal(packets.findLast(({ method }) => method === 'thread/resume').params.sandbox, 'danger-full-access');
+  }
+  const forkOptions = { swarmFork: { source: { cli: 'codex', model: full.model, id: restricted.codex_thread_id },
+    prompt: 'Native fork context' } };
+  const child = await run({}, forkOptions);
+  assert.equal(child.fork_mode, 'native');
+  assert.equal(child.sandbox, 'danger-full-access');
+  assert.equal(packets.findLast(({ method }) => method === 'thread/fork').params.sandbox, 'danger-full-access');
+  controls.forkSandbox = 'readOnly';
+  const fallback = await run({}, forkOptions);
+  assert.equal(fallback.fork_mode, 'summary_fallback');
+  assert.equal(fallback.sandbox, 'danger-full-access');
+  assert.deepEqual(turnParams().sandboxPolicy, { type: 'dangerFullAccess' });
+  controls.resumeSandbox = 'workspaceWrite';
+  await assert.rejects(run({ session_id: full.session_id }), /did not confirm the requested workspace, sandbox/);
 });
 
 test('automatic exec continuation matches host, directory, CLI and model, honors fresh, token budget and expiry', async (t) => {

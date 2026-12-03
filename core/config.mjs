@@ -49,6 +49,18 @@ export function getExecutionConfig(cfg) {
   return { default_cli, cli_paths };
 }
 
+export function getExecSandboxConfig(cfg, { access, sandbox } = {}) {
+  const codex = cfg?.codex;
+  const defaultSandbox = VALID_SANDBOXES.includes(codex?.default_sandbox) ? codex.default_sandbox : 'workspace-write';
+  const unrestrictedInspect = access === 'inspect' && codex?.unrestricted_inspect === true;
+  return {
+    defaultSandbox,
+    sandbox: access === 'inspect' ? (unrestrictedInspect ? defaultSandbox : 'read-only') : sandbox,
+    unrestrictedInspect,
+    networkAccess: codex?.network_access === true,
+  };
+}
+
 export const hasRuntimeConfig = (cfg) => Boolean(cfg && Object.keys(cfg).some((key) => !['ui', 'profiles', 'conversation_bindings', 'scope_meta'].includes(key)));
 export const getUiLanguage = (cfg) => UI_LANGUAGES.includes(cfg?.ui?.language) ? cfg.ui.language : 'auto';
 

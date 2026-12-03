@@ -16,7 +16,7 @@ import { readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 export { TurnInterrupted };
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
-  effort, sandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, sandboxUpgraded, interruptConfirmMs = 3000,
+  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, sandboxUpgraded, interruptConfirmMs = 3000,
   sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
@@ -385,7 +385,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       const actual = sandboxTypes.indexOf(thread.sandbox?.type);
       const requested = sandboxTypes.indexOf(SANDBOX_TYPES[sandbox]);
       if (!thread.cwd || fold(thread.cwd) !== fold(cwd) || actual < 0 || actual > requested
-          || (sandboxUpgraded && actual !== requested) || thread.modelProvider !== PROVIDER) {
+          || ((requireExactSandbox || sandboxUpgraded) && actual !== requested) || thread.modelProvider !== PROVIDER) {
         throw new Error('Codex app-server did not confirm the requested workspace, sandbox and Magpie provider.');
       }
       return actual;
@@ -454,8 +454,10 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     armTimeout();
     // A matching turn event proves start even when the RPC acknowledgement is delayed.
     // The short RPC timer can only fail startup before that proof arrives.
+    const sandboxPolicy = { type: SANDBOX_TYPES[sandbox] };
+    if (networkAccess && (sandbox === 'workspace-write' || sandbox === 'read-only')) sandboxPolicy.networkAccess = true;
     const acknowledgement = client.request('turn/start', { threadId: progress.thread_id, input: textInput(prompt), model, effort,
-      cwd, approvalPolicy, sandboxPolicy: { type: SANDBOX_TYPES[sandbox] } }, 15_000).then(({ turn }) => turn.id);
+      cwd, approvalPolicy, sandboxPolicy }, 15_000).then(({ turn }) => turn.id);
     try {
       const startedTurnId = await Promise.race([observedTurn, acknowledgement, completion.then((turn) => turn.id)]);
       identity(progress.thread_id, startedTurnId);

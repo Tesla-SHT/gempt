@@ -175,6 +175,8 @@ export const codexRunner = {
       model: ctx.model,
       effort: ctx.effort,
       sandbox: ctx.sandbox,
+      networkAccess: ctx.networkAccess,
+      requireExactSandbox: ctx.requireExactSandbox,
       approvalPolicy: ctx.approvalPolicy,
       threadId: ctx.threadId,
       nativeFork: ctx.nativeFork,

@@ -35,16 +35,21 @@ const inspectPermissions = {
   edit: 'deny', bash: 'deny', write: 'deny', patch: 'deny', webfetch: 'deny',
   read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
 };
-// An existing external serve process cannot inherit this turn's OPENCODE_CONFIG_CONTENT.
-const inspectMessageOptions = {
-  agent: 'plan',
-  tools: Object.fromEntries(Object.entries(inspectPermissions).map(([name, action]) => [name, action === 'allow'])),
-};
+function permissionsForTurn(sandbox, networkAccess) {
+  const inspect = sandbox === 'read-only' ? inspectPermissions : {};
+  return networkAccess ? { ...inspect, webfetch: 'allow', websearch: 'allow' } : inspect;
+}
 
-function buildOpenCodeConfigContent({ gatewayUrl, apiKey, model, swarmId, swarmAgent, sessionsDir, configPath, env, sandbox }) {
+// An existing external serve process cannot inherit this turn's OPENCODE_CONFIG_CONTENT.
+function inspectMessageOptions(networkAccess) {
+  const permissions = permissionsForTurn('read-only', networkAccess);
+  return { agent: 'plan', tools: Object.fromEntries(Object.entries(permissions).map(([name, action]) => [name, action === 'allow'])) };
+}
+
+function buildOpenCodeConfigContent({ gatewayUrl, apiKey, model, swarmId, swarmAgent, sessionsDir, configPath, env, sandbox, networkAccess }) {
   const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
   const config = {};
-  if (sandbox === 'read-only') config.permission = inspectPermissions;
+  if (sandbox === 'read-only' || networkAccess) config.permission = permissionsForTurn(sandbox, networkAccess);
   if (cleanGateway) {
     const modelId = model || 'codex/gpt-6.2-sol';
     config.provider = {
@@ -278,7 +283,8 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           title: ctx.sessionId || 'gempt-opencode', ...agent,
-          ...(inspect ? { permission: Object.entries(inspectPermissions).map(([permission, action]) => ({ permission, pattern: '*', action })) } : {}),
+          ...(inspect || ctx.networkAccess ? { permission: Object.entries(permissionsForTurn(ctx.sandbox, ctx.networkAccess))
+            .map(([permission, action]) => ({ permission, pattern: '*', action })) } : {}),
         }),
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
       });
@@ -297,7 +303,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     const prefix = BigInt.asUintN(48, BigInt(Date.now()) << 12n).toString(16).padStart(12, '0');
     const messageId = 'msg_' + prefix + randomBytes(7).toString('hex');
     journal.setIdentity(ocSessionId, undefined, { server_url: baseUrl, session_id: ocSessionId,
-      message_id: messageId, message_started_at: Date.now() });
+      message_id: messageId, message_started_at: Date.now(), ...(ctx.networkAccess && { network_access: true }) });
 
     let resolveIdle;
     let rejectStream;
@@ -329,7 +335,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     try {
       const messagePayload = {
         messageID: messageId,
-        ...(inspect ? inspectMessageOptions : {}),
+        ...(inspect ? inspectMessageOptions(ctx.networkAccess) : {}),
         ...(ctx.effort ? { variant: ctx.effort } : {}),
         parts: [{ type: 'text', text: String(prompt || '') }],
         ...(ctx.model ? { model: { providerID: 'magpie', modelID: ctx.model } } : {}),
@@ -628,6 +634,7 @@ export const opencodeRunner = {
 
     const configContent = buildOpenCodeConfigContent({
       sandbox: ctx.sandbox,
+      networkAccess: ctx.networkAccess,
       gatewayUrl: ctx.gatewayUrl,
       apiKey: ctx.apiKey,
       model: ctx.model,
@@ -733,7 +740,7 @@ export const opencodeRunner = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions : {}),
+            ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions(record.runner_meta?.network_access) : {}),
             ...(record.applied_effort ? { variant: record.applied_effort } : {}),
             parts: [{ type: 'text', text: String(message) }],
           }),

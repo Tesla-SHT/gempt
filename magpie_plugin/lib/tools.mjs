@@ -24,7 +24,7 @@ import { upsertRunLineage } from '../../core/swarm-bus.mjs';
 import { validateSessionId } from '../../core/state.mjs';
 import { foldCase, isSameOrInside, normalizeWorkspaceCwd, realOrResolve } from '../../core/workspace-cwd.mjs';
 import { TOOLS, outputTokensSchema, timeoutSchema } from '../../core/tool-schemas.mjs';
-import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getMcpEffort, getPairing, withDispatchPolicy, checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
+import { configuredConsultTimeoutSec, CLI_CHOICES, codexAppServerExtraArgs, getExecSandboxConfig, getMcpEffort, getPairing, withDispatchPolicy, checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, hasRuntimeConfig, isPairingModelId } from '../../core/config.mjs';
 import { pickDelegatePlan } from '../../core/magpie.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, openSync, readFileSync, readSync, rmSync, statSync, closeSync } from 'node:fs';
@@ -759,10 +759,12 @@ export async function warmExecTarget(args, options) {
   const runtime = await resolveRuntimeConfig(options);
   const { resolved } = await resolveGptTarget(runtime, args, null, options);
   const model = resolved.execModel || resolved.model;
-  const sandbox = args.access === 'inspect' ? 'read-only' : args.sandbox || runtime.cfg.codex?.default_sandbox || 'workspace-write';
+  const settings = getExecSandboxConfig(runtime.cfg, args);
+  const sandbox = settings.sandbox || settings.defaultSandbox;
   const runner = execRunner(String(args.cli || '').trim().toLowerCase(), model, args.access, sandbox,
     runtime.cfg, options.configPath, options.env);
-  return runner.ok ? { cli: runner.cli, model, gateway: runtime.baseUrl, sandbox } : null;
+  return runner.ok ? { cli: runner.cli, model, gateway: runtime.baseUrl, sandbox,
+    unrestrictedInspect: settings.unrestrictedInspect } : null;
 }
 
 export function createGemptTools({ options = {}, env = process.env, ...host } = {}) {
@@ -1200,18 +1202,15 @@ export function createExecutionTools({
         });
 
         runtime.cfg = withDispatchPolicy(runtime.cfg, dispatchPolicy);
-        const hostDefaultSandbox = VALID_SANDBOXES.includes(runtime.cfg?.codex?.default_sandbox)
-          ? runtime.cfg.codex.default_sandbox
-          : 'workspace-write';
+        const { defaultSandbox: hostDefaultSandbox, sandbox, unrestrictedInspect, networkAccess } = getExecSandboxConfig(runtime.cfg, args);
 
         if (priorSession?.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
           throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
         }
 
-        const sandbox = args.access === 'inspect' ? 'read-only' : args.sandbox;
         const requestedSandbox = sandbox || hostDefaultSandbox;
-        const sandboxUpgraded = Boolean(allowSandboxUpgrade && priorSession?.sandbox === 'read-only'
-          && ['workspace-write', 'danger-full-access'].includes(requestedSandbox));
+        const sandboxUpgraded = Boolean(priorSession && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[requestedSandbox]
+          && (unrestrictedInspect || (allowSandboxUpgrade && priorSession.sandbox === 'read-only')));
         const ceiling = priorSession && !sandboxUpgraded && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[hostDefaultSandbox]
           ? priorSession.sandbox : hostDefaultSandbox;
         let effectiveSandbox = ceiling;
@@ -1281,7 +1280,8 @@ export function createExecutionTools({
             if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
             return [entry?.goal, entry?.reply ?? entry?.text].filter((text) => typeof text === 'string');
           });
-          const heading = sandboxUpgraded ? 'Carryover from the prior read-only Codex thread (for context):'
+          const heading = sandboxUpgraded && priorSession.sandbox === 'read-only'
+            ? 'Carryover from the prior read-only Codex thread (for context):'
             : 'Carryover from the prior execution thread (for context):';
           return buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
             .filter(Boolean).join('\n\n') });
@@ -1304,6 +1304,7 @@ export function createExecutionTools({
         const explicitWorker = Boolean(boardId && boardAgent);
         const priorHasDynamicBoardTools = Boolean(canResumeRunner && priorSession?.codex_dynamic_board_tools === true);
         const forkSourceHasDynamicBoardTools = Boolean(swarmFork?.source?.dynamic_board_tools === true);
+        const access = args.access === 'inspect' || effectiveSandbox === 'read-only' ? 'inspect' : 'change';
         const session = {
           ...(priorSession || {}),
           ...(resolvedCli === 'codex' ? { codex_dynamic_board_tools:
@@ -1311,7 +1312,7 @@ export function createExecutionTools({
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
           host_conversation_id: hostId, policy_conversation_id: policyHost,
           paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: resolved.tier, model: targetModel,
-          work_split: getWorkSplit(runtime.cfg), access: effectiveSandbox === 'read-only' ? 'inspect' : 'change',
+          work_split: getWorkSplit(runtime.cfg), access,
           reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
           ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
@@ -1319,7 +1320,7 @@ export function createExecutionTools({
         if (projection) {
           const { updateWorker } = await import('../../core/swarm-bus.mjs');
           await updateWorker(projection.swarm_id, projection.swarm_agent, {
-            cli: resolvedCli, model: targetModel, tier: resolved.tier, access: effectiveSandbox === 'read-only' ? 'inspect' : 'change',
+            cli: resolvedCli, model: targetModel, tier: resolved.tier, access,
           }, { sessionsDir: resolvedSessionsDir, expectedRun: args.run_id });
         }
         const source = swarmFork?.source;
@@ -1360,6 +1361,8 @@ export function createExecutionTools({
             model: targetModel,
             effort,
             sandbox: effectiveSandbox,
+            networkAccess,
+            requireExactSandbox: unrestrictedInspect || sandboxUpgraded,
             threadId: canResumeRunner ? resumeId : undefined,
             runnerSessionId: canResumeRunner ? resumeId : undefined,
             sandboxUpgraded,

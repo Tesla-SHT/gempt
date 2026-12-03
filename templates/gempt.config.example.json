@@ -10,6 +10,8 @@
     "cli_path": "",
     "default_sandbox": "workspace-write",
     "approval_policy": "never",
+    "unrestricted_inspect": false,
+    "network_access": false,
     "model_provider": "",
     "extra_args": [],
     "timeout_sec": null

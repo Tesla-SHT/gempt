@@ -828,6 +828,35 @@ if (sub === 'serve') {
   assert.ok(events.some((e) => e.mode === 'serve' && e.action === 'abort'));
   assert.ok(events.some((e) => e.mode === 'run' && e.args.includes('--format') && e.args.includes('json')));
 
+  await t.test('network opt-in opens web tools and unrestricted inspect skips the plan agent', async () => {
+    const originalConfig = readFileSync(configPath, 'utf8');
+    const config = JSON.parse(originalConfig);
+    const saveConfig = () => writeFileSync(configPath, JSON.stringify(config));
+    const readCalls = () => readFileSync(logFile, 'utf8').trim().split('\n').map(JSON.parse);
+    Object.assign(config.codex ??= {}, { default_sandbox: 'danger-full-access', network_access: true });
+    saveConfig();
+    try {
+      const offset = readCalls().length;
+      await dispatchRun({ goal: 'Inspect with network', cwd, cli: 'opencode', access: 'inspect' }, { configPath, sessionsDir, env });
+      const calls = readCalls().slice(offset);
+      const { body, ocConfig } = calls.find(({ action }) => action === 'create_session');
+      assert.equal(ocConfig.permission.edit, 'deny');
+      assert.ok(body.permission.some(({ permission, action }) => permission === 'webfetch' && action === 'allow'));
+      assert.equal(calls.find(({ action }) => action === 'message').body.tools.webfetch, true);
+
+      config.codex.unrestricted_inspect = true;
+      saveConfig();
+      const full = await dispatchRun({ goal: 'Inspect with full access', cwd, cli: 'opencode', access: 'inspect' },
+        { configPath, sessionsDir, env: { ...env, GEMPT_OPENCODE_FORCE_RUN: '1' } });
+      assert.equal(full.sandbox, 'danger-full-access');
+      const cliCall = readCalls().findLast(({ mode }) => mode === 'run');
+      assert.ok(!cliCall.args.includes('--agent'));
+      assert.deepEqual(cliCall.ocConfig.permission, { webfetch: 'allow', websearch: 'allow' });
+    } finally {
+      writeFileSync(configPath, originalConfig);
+    }
+  });
+
   const runServeTurn = (prompt, extraEnv) => {
     const turnDir = makeTmp(t, 'gempt-opencode-turn-');
     const runFile = join(turnDir, 'state.json');
