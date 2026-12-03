@@ -10,7 +10,7 @@ const [
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
-  { turnFreshControl, turnQuotas, withRunReceipts },
+  { readRunReceiptSnapshot, turnFreshControl, turnQuotas },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
   import(`${runtime}core/host-context.mjs`),
@@ -279,15 +279,14 @@ const workSplitBanners = {
   balanced: 'Use the 2 workspace reads/searches per turn only as a spot-check ceiling. Offload multi-file reads early. Gemini can run 1 non-metadata command. Delegate source edits and engineering to one worker through investigation, edits and tests by default.',
   delegate: 'Default to one worker for discovery, edits and tests. Gemini gets 0 workspace reads, writes, or non-metadata commands per turn.',
 };
-function hasActiveRoot(host) {
-  return withRunReceipts(resolveSessionsDir(), (scan, read) => scan.some(file => {
-    const run = read(file);
-    if (!run || run.parent_run_id || (run.host_conversation_id || null) !== (host || null)
+function hasActiveRoot(host, snapshot) {
+  return snapshot.receipts.some(run => {
+    if (run.parent_run_id || (run.host_conversation_id || null) !== (host || null)
         || !['queued', 'running', 'waiting_gemini'].includes(run.state)) return false;
-    if (!run.pid) return Date.now() - file.stat.mtimeMs < 60_000;
+    if (!run.pid) return Date.now() - run.mtimeMs < 60_000;
     try { process.kill(run.pid, 0); return true; }
     catch (error) { return error.code === 'EPERM'; }
-  }));
+  });
 }
 
 const modeTags = {
@@ -384,7 +383,7 @@ function updateTurn(state, payload, event, promptHash) {
   return state.turn_key;
 }
 
-async function healthy(family, cfg) {
+async function healthy(family, cfg, getRunSnapshot) {
   const [{ resolveRunnerId }, { pidAlive }] = await Promise.all([
     import(`${runtime}core/runners/registry.mjs`),
     import(`${runtime}magpie_plugin/lib/app-server-process.mjs`),
@@ -408,27 +407,18 @@ async function healthy(family, cfg) {
     if (state?.status !== 'running' || state.healthy === false || !state.ws_url || !pidAlive(pid)) return false;
   }
   try {
-    return withRunReceipts(resolveSessionsDir(), (scan, read) => {
-      const files = [];
-      for (const file of scan) {
-        const mtime = file.stat.mtimeMs;
-        if (files.length === 10 && mtime <= files[9].stat.mtimeMs) continue;
-        const index = files.findIndex(item => item.stat.mtimeMs < mtime);
-        files.splice(index < 0 ? files.length : index, 0, file);
-        if (files.length > 10) files.pop();
-      }
-      const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
-      const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
-      let failures = 0;
-      for (const file of files) {
-        const record = read(file);
-        if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
-        const finished = typeof record.finished_at === 'number' ? record.finished_at : file.stat.mtimeMs / 1000;
-        if (now() - finished > window || record.state === 'finished') break;
-        if (++failures >= 2) return false;
-      }
-      return true;
-    }, { strict: true });
+    const { latest, strictError } = getRunSnapshot();
+    if (strictError) return true;
+    const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
+    const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
+    let failures = 0;
+    for (const record of latest) {
+      if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
+      const finished = typeof record.finished_at === 'number' ? record.finished_at : record.mtimeMs / 1000;
+      if (now() - finished > window || record.state === 'finished') break;
+      if (++failures >= 2) return false;
+    }
+    return true;
   } catch {
     return true;
   }
@@ -545,7 +535,9 @@ export async function handle(payload) {
   const explicitBypass = override.test(userInput);
   let bypass = explicitBypass;
   const promptHash = userInput.trim() ? createHash('sha1').update(userInput.trim()).digest('hex').slice(0, 16) : '';
-  const freshOptions = { profile: ordinary, transcriptPath: payload.transcriptPath };
+  let runSnapshot;
+  const getRunSnapshot = () => runSnapshot ??= readRunReceiptSnapshot(resolveSessionsDir());
+  const freshOptions = { profile: ordinary, transcriptPath: payload.transcriptPath, getRunSnapshot };
   const prepareTurn = state => {
     const active = parallelOverride.test(userInput);
     if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
@@ -595,7 +587,7 @@ export async function handle(payload) {
     }
     if (leadMode && !bypass) {
       const roots = dispatches.filter(([dispatch]) => dispatch === 'gpt_run').length;
-      if (roots > 1 || (roots === 1 && hasActiveRoot(conversationId))) {
+      if (roots > 1 || (roots === 1 && hasActiveRoot(conversationId, getRunSnapshot()))) {
         return { decision: 'deny', reason: '[GemPT Autopilot] One active GPT lead per conversation. Use the current lead or wait for its receipt.' };
       }
     }
@@ -677,7 +669,7 @@ export async function handle(payload) {
     const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);
     const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
-      if (!await healthy(family, cfg)) return unhealthy;
+      if (!await healthy(family, cfg, getRunSnapshot)) return unhealthy;
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
         + `Use gpt_run(access="change", workspace="inherit")${leadMode ? ' for the GPT lead' : ' or gpt_swarm'} with cwd=${JSON.stringify(cwd)} and access="change". ${leadMode ? '' : concurrencyHint} ${waitHint}` };
     }
@@ -689,7 +681,7 @@ export async function handle(payload) {
       charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
     }
     if (!charges.explore_count && !charges.cmd_count) return allow;
-    if (!await healthy(family, cfg)) return unhealthy;
+    if (!await healthy(family, cfg, getRunSnapshot)) return unhealthy;
     let readBytes = 0;
     if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name)) {
       const range = readRange(input);
@@ -771,7 +763,7 @@ export async function handle(payload) {
       } else if (ordinary === 'assist' && !bypass) {
         rememberRouting(state);
         result.push(step(`[GemPT Assist] ${assistBanner}${bindingHint}`));
-      } else if (execEnabled && !bypass && await healthy(family, cfg)) {
+      } else if (execEnabled && !bypass && await healthy(family, cfg, getRunSnapshot)) {
         rememberRouting(state);
         result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
       }

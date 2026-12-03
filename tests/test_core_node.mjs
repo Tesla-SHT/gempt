@@ -459,6 +459,130 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   }
 });
 
+test('hook breaker and fresh meter share one legacy receipt observation per invocation', async t => {
+  const f = fixture(t);
+  const health = join(f.root, 'app-server.json');
+  const transcriptPath = join(f.root, 'transcript.jsonl');
+  const conversationId = 'shared-receipt-view';
+  const runs = join(f.sessionsDir, 'runs');
+  const newest = join(runs, 'newest', 'state.json');
+  const older = join(runs, 'older', 'state.json');
+  const blocked = join(runs, 'blocked', 'state.json');
+  const receiptPaths = [newest, older, blocked];
+  const observedAt = Math.trunc(Date.now() / 1000) - 10;
+  mkdirSync(dirname(f.configPath));
+  writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'delegate' } }));
+  writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
+  writeFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini', input_tokens: 20_000 }) + '\n');
+  const record = (file, state, input_tokens, mtime) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ state, host_conversation_id: conversationId,
+      model: 'gpt-example', result: { usage: { input_tokens } } }));
+    utimesSync(file, mtime, mtime);
+  };
+  record(newest, 'failed', 20_000, observedAt);
+  record(older, 'outcome_unknown', 0, observedAt - 1);
+  record(blocked, 'running', 0, observedAt - 2);
+
+  const env = { GEMPT_CONFIG: f.configPath, GEMPT_SESSIONS_DIR: f.sessionsDir, GEMPT_APP_SERVER_STATE: health,
+    GEMPT_CIRCUIT_WINDOW_SEC: '600' };
+  const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const originalStat = fs.statSync;
+  const originalRead = fs.readFileSync;
+  const observations = new Map();
+  let unreadable = false;
+  let recoverOnHealthCheck = true;
+  const statMock = t.mock.method(fs, 'statSync', (file, ...args) => {
+    if (receiptPaths.includes(file)) observations.set(file, (observations.get(file) ?? 0) + 1);
+    if (unreadable && file === blocked) throw Object.assign(new Error('receipt inaccessible'), { code: 'EACCES' });
+    return originalStat(file, ...args);
+  });
+  const readMock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (recoverOnHealthCheck && file === health) {
+      recoverOnHealthCheck = false;
+      record(newest, 'finished', 60_000, observedAt);
+    }
+    return originalRead(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const { handle } = await import('../plugin/work_split_hook.mjs?receipt-observation');
+    const payload = { hookEventName: 'PreToolUse', conversationId, agentRole: 'coordinator', cwd: f.cwd, transcriptPath };
+    const invoke = async (turnId, expectedReason, expectedShare) => {
+      observations.clear();
+      const result = await handle({ ...payload, turnId, toolCall: { name: 'read_file', args: { Path: 'app.mjs' } } });
+      assert.match(result.reason, expectedReason);
+      const saved = JSON.parse(readFileSync(hookStatePath(f.configPath, conversationId), 'utf8'));
+      assert.equal(saved.fresh_control.share, expectedShare);
+      assert.deepEqual(receiptPaths.map(file => observations.get(file)), [1, 1, 1]);
+    };
+    await invoke(1, /runner is unhealthy/, 50);
+    assert.equal(recoverOnHealthCheck, false);
+    await invoke(2, /Explore Stop-Loss/, 75);
+    observations.clear();
+    assert.deepEqual(await handle({ ...payload, turnId: 2, toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }),
+      { decision: 'allow' });
+    assert.equal(observations.size, 0);
+
+    record(newest, 'failed', 20_000, observedAt);
+    record(blocked, 'running', 70_000, observedAt - 2);
+    unreadable = true;
+    await invoke(3, /Explore Stop-Loss/, 50);
+    unreadable = false;
+    await invoke(4, /runner is unhealthy/, 81.8);
+
+    writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'autopilot' } }));
+    const dispatch = turnId => handle({ ...payload, turnId, toolCall: { name: 'gpt_run', args: { access: 'change' } } });
+    observations.clear();
+    assert.match((await dispatch(5)).reason, /One active GPT lead/);
+    assert.deepEqual(receiptPaths.map(file => observations.get(file)), [1, 1, 1]);
+    record(blocked, 'interrupted', 70_000, observedAt - 2);
+    assert.deepEqual(await dispatch(6), { decision: 'allow' });
+  } finally {
+    statMock.mock.restore();
+    readMock.mock.restore();
+    syncBuiltinESMExports();
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('hook breaker preserves top-ten mtime ties, invalid slots and stop conditions', t => {
+  const f = fixture(t);
+  mkdirSync(dirname(f.configPath));
+  writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'delegate' } }));
+  const health = join(f.root, 'app-server.json');
+  writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
+  const runs = join(f.sessionsDir, 'runs');
+  for (let index = 0; index < 11; index++) mkdirSync(join(runs, `legacy-${index}`), { recursive: true });
+  const files = readdirSync(runs, { withFileTypes: true }).map(({ name }) => join(runs, name, 'state.json'));
+  const observedAt = Math.trunc(Date.now() / 1000) - 10;
+  const receipt = (index, record, mtime = observedAt) => {
+    writeFileSync(files[index], record ? JSON.stringify(record) : '{');
+    utimesSync(files[index], mtime, mtime);
+  };
+  for (let index = 0; index < files.length; index++) receipt(index, null);
+  receipt(8, { state: 'failed' });
+  receipt(10, { state: 'outcome_unknown' });
+  const invoke = () => jsonProcess(process.execPath, [hookPath], {
+    env: { ...f.env, GEMPT_APP_SERVER_STATE: health, GEMPT_CIRCUIT_WINDOW_SEC: '600' },
+    input: JSON.stringify({ hookEventName: 'PreToolUse', cwd: f.cwd,
+      toolCall: { name: 'read_file', args: { Path: 'app.mjs' } } }),
+  });
+  assert.match(invoke().reason, /Explore Stop-Loss/);
+  receipt(9, { state: 'failed' });
+  assert.match(invoke().reason, /runner is unhealthy/);
+  receipt(9, { state: 'finished' }, observedAt + 1);
+  assert.match(invoke().reason, /Explore Stop-Loss/);
+  receipt(9, { state: 'failed', finished_at: observedAt - 601 }, observedAt + 1);
+  assert.match(invoke().reason, /Explore Stop-Loss/);
+  receipt(9, { state: 'failed' }, observedAt + 1);
+  assert.match(invoke().reason, /runner is unhealthy/);
+});
+
 test('balanced direct reads require a bounded range above 32 KiB', t => {
   const f = fixture(t);
   mkdirSync(dirname(f.configPath));
