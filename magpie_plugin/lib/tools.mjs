@@ -975,7 +975,7 @@ export function createExecutionTools({
           const guardAttachments = workSplit === 'assist' || (hostId && readHostFreshRatio(hostId, {
             sessionsDir: resolvedSessionsDir, brainDir: env.GEMPT_AGY_BRAIN_DIR, configPath: runtime.configPath, profile: workSplit,
           }).status === 'over_target');
-          if (guardAttachments) limits.max_total_context_bytes = 24 * 1024;
+          if (guardAttachments) limits.max_total_context_bytes = (workSplit === 'assist' ? 16 : 24) * 1024;
         }
         const { blocks, warnings } = readContextFiles([...fileList].sort(), validatedCwd, limits);
 

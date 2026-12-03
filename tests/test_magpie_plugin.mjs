@@ -4011,31 +4011,32 @@ test('public ask guards total attachment bytes in assist and over-target convers
   const setMode = (work_split, max_total_context_bytes) => writeFileSync(configPath, JSON.stringify({ version: 1,
     magpie: { base_url: gateway.url }, tiers: { sonnet: { consult_model: 'codex/gpt-6.2-sol' } },
     routing_policy: { work_split }, limits: { max_total_context_bytes } }));
-  const first = 'a'.repeat(20 * 1024), second = 'b'.repeat(20 * 1024);
+  const first = 'a'.repeat(12 * 1024), second = 'b'.repeat(20 * 1024);
   writeFileSync(join(cwd, 'first'), first);
   writeFileSync(join(cwd, 'second'), second);
   const question = host_conversation_id => ask.execute({ goal: 'Review', cwd, tier: 'sonnet', host_conversation_id,
     file_paths: ['first', 'second'] });
-  async function checkBudget(host, capped) {
+  async function checkBudget(host, secondBytes = second.length) {
     const { warnings } = await question(host);
     const input = gateway.requests.at(-1).body.input[0].content;
     assert.ok(input.includes(first));
-    assert.equal(input.includes(second), !capped);
-    if (capped) {
+    assert.ok(input.includes(second.slice(0, secondBytes)));
+    if (secondBytes < second.length) {
+      assert.ok(!input.includes(second.slice(0, secondBytes + 1)));
       assert.equal(warnings.length, 1);
-      assert.match(warnings[0], /second: truncated at 4096 bytes of 20480 total bytes/);
+      assert.ok(warnings[0].endsWith(`second: truncated at ${secondBytes} bytes of ${second.length} total bytes`));
     } else assert.deepEqual(warnings, []);
   }
   setMode('assist');
-  await checkBudget('assist-host', true);
+  await checkBudget('assist-host', 4 * 1024);
   setMode('assist', 40 * 1024);
-  await checkBudget('assist-host', false);
+  await checkBudget('assist-host');
   writeFileSync(join(sessionsDir, 'consult-seed.json'), JSON.stringify({ mode: 'consult', turn_details: {
     1: { host_conversation_id: 'heavy-host', served_model: 'codex/gpt-6.2-sol', usage: { input_tokens: 25000 } },
   } }));
   setMode('balanced');
-  await checkBudget('heavy-host', true);
-  await checkBudget('other-host', false);
+  await checkBudget('heavy-host', 12 * 1024);
+  await checkBudget('other-host');
   const { hookStatePath } = await import('../core/config.mjs');
   const { turnFreshControl } = await import('../core/host-fresh.mjs');
   const transcriptPath = join(cwd, 'transcript.jsonl');
@@ -4046,11 +4047,11 @@ test('public ask guards total attachment bytes in assist and over-target convers
   const statePath = hookStatePath(configPath, 'switch-host');
   mkdirSync(dirname(statePath), { recursive: true });
   writeFileSync(statePath, JSON.stringify(state));
-  await checkBudget('switch-host', false);
+  await checkBudget('switch-host');
   appendFileSync(transcriptPath, receipt('codex/gpt-6.2-sol', 25000));
-  await checkBudget('switch-host', true);
+  await checkBudget('switch-host', 12 * 1024);
   setMode('delegate');
-  await checkBudget('heavy-host', false);
+  await checkBudget('heavy-host');
 });
 
 test('public ask preserves large responses, complete files and native output budgets', async (t) => {
