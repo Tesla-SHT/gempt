@@ -1,20 +1,162 @@
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { appendFileSync, closeSync, fstatSync, fsyncSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { codexRequestContextTokens, normalizeUsage } from './token-usage.mjs';
 
-import { atomicJson } from './state.mjs';
+import { atomicJson, withLockSync } from './state.mjs';
 
 const writeRetry = new Int32Array(new SharedArrayBuffer(4));
+const receiptJournals = new Map();
+const receiptIndexPath = runs => join(dirname(runs), '.fresh-cursors', 'run-receipts-v1.jsonl');
 
-export function saveRun(file, record) {
+function writeJson(path, record, flush) {
   for (let attempt = 0; ; attempt++) {
     try {
-      atomicJson(file, record);
+      atomicJson(path, record, { flush });
       return;
     } catch (error) {
       if (attempt === 4 || process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
       Atomics.wait(writeRetry, 0, 0, 20);
     }
   }
+}
+
+export function classifyRatioModel(model, provider = '') {
+  const name = String(model || '').trim().toLowerCase();
+  const source = String(provider || '').trim().toLowerCase();
+  if (name.includes('gpt') || name.startsWith('codex/') || name.startsWith('openai/') || ['codex', 'openai'].includes(source)) return 'gpt';
+  if (name.includes('gemini') || ['gemini', 'google', 'vertex', 'antigravity'].includes(source)) return 'gemini';
+  return 'other';
+}
+
+export function addReceipt(tokens, model, provider, raw) {
+  const family = classifyRatioModel(model, model ? '' : provider);
+  if (family === 'other' || !raw) return;
+  const usage = normalizeUsage(raw);
+  tokens[family] += Math.max(0, (usage.input_tokens ?? 0) - (usage.cached_input_tokens ?? 0)) + (usage.output_tokens ?? 0);
+}
+
+export function summarizeRunReceipt(run, stat) {
+  const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+  const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
+  const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid, gpt: 0, gemini: 0 };
+  const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
+  addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage);
+  return receipt;
+}
+
+function syncDirectory(path) {
+  if (process.platform === 'win32') return;
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+const journalStat = path => statSync(path, { bigint: true, throwIfNoEntry: false });
+const sameJournalFile = (left, right) => left?.ino === right.ino && left?.dev === right.dev;
+const sameJournalVersion = (left, right) => sameJournalFile(left, right) && left.size === right.size &&
+  left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+
+function validEvent(event) {
+  if (!Array.isArray(event) || event.length !== 2 || typeof event[0] !== 'string') return false;
+  const receipt = event[1];
+  return receipt === null || (receipt && ['mtimeMs', 'ctimeMs', 'ino', 'dev', 'size', 'gpt', 'gemini']
+    .every(key => Number.isFinite(receipt[key])));
+}
+
+export function readRunReceiptJournal(runs) {
+  const path = receiptIndexPath(runs);
+  const prior = receiptJournals.get(path);
+  const current = journalStat(path);
+  if (!current) {
+    receiptJournals.delete(path);
+    return null;
+  }
+  if (sameJournalVersion(prior?.version, current)) return { ...prior, bytesRead: 0 };
+  const fd = openSync(path, 'r');
+  try {
+    const version = fstatSync(fd, { bigint: true });
+    const append = sameJournalFile(prior?.version, version) && version.size > prior.version.size;
+    const start = append ? prior.offset : 0;
+    const bytes = Buffer.allocUnsafe(Number(version.size) - start);
+    let count = 0;
+    while (count < bytes.length) {
+      const read = readSync(fd, bytes, count, bytes.length - count, start + count);
+      if (!read) throw new Error('Incomplete run receipt journal read');
+      count += read;
+    }
+    const end = bytes.lastIndexOf(10) + 1;
+    let entries = append ? prior.entries : new Map();
+    const events = [];
+    for (const line of bytes.toString('utf8', 0, end).split('\n')) {
+      if (!line) continue;
+      const value = JSON.parse(line);
+      if (Array.isArray(value?.checkpoint) && start === 0 && events.length === 0 && value.checkpoint.every(validEvent)) {
+        entries = new Map(value.checkpoint);
+        continue;
+      }
+      if (!validEvent(value)) throw new SyntaxError('Invalid run receipt journal event');
+      events.push(value);
+    }
+    for (const [id, receipt] of events) entries.set(id, receipt);
+    const journal = { path, version, entries, offset: start + end, bytesRead: count };
+    if (!prior && receiptJournals.size >= 8) receiptJournals.delete(receiptJournals.keys().next().value);
+    receiptJournals.set(path, journal);
+    return journal;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function runReceiptJournalCurrent(journal) {
+  const current = journalStat(journal.path);
+  return Boolean(current && sameJournalVersion(journal.version, current));
+}
+
+function appendReceiptGeneration(path, id, receipt) {
+  const line = '\n' + JSON.stringify([id, receipt]);
+  const options = { mode: 0o600, flush: true };
+  if (receipt === null) appendFileSync(path, line + '\n', options);
+  else {
+    appendFileSync(path, line, { mode: options.mode });
+    appendFileSync(path, '\n', options);
+  }
+}
+
+// Writers of managed state.json files must all use saveRun. The durable pending
+// event makes readers consult state.json until a writer publishes its projection.
+// A separate newline commits the clean payload after its staging write succeeds.
+// Keep existing receipts without a generation on the legacy path, even after a save.
+export function saveRun(file, record) {
+  const directory = dirname(file);
+  const runs = dirname(directory);
+  if (basename(file) !== 'state.json' || basename(runs) !== 'runs') return writeJson(file, record, false);
+  const path = receiptIndexPath(runs);
+  const index = dirname(path);
+  const id = basename(directory);
+  withLockSync(path + '.lock', () => {
+    let journal;
+    try { journal = readRunReceiptJournal(runs); } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      writeJson(path, { checkpoint: [] }, true);
+      syncDirectory(index);
+    }
+    if (!journal?.entries.has(id) && statSync(file, { throwIfNoEntry: false })) return writeJson(file, record, false);
+    if (!journal || BigInt(journal.offset) < journal.version.size ||
+        journal.version.size > BigInt(Math.max(262_144, journal.entries.size * 2048))) {
+      const directories = journal && new Set(readdirSync(runs, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name));
+      const checkpoint = journal ? [...journal.entries].filter(([name]) => directories.has(name)) : [];
+      writeJson(path, { checkpoint }, true);
+      syncDirectory(index);
+      if (!journal) syncDirectory(dirname(runs));
+    }
+    appendReceiptGeneration(path, id, null);
+    writeJson(file, record, true);
+    try {
+      syncDirectory(directory);
+      syncDirectory(runs);
+      const receipt = summarizeRunReceipt(record, statSync(file));
+      appendReceiptGeneration(path, id, receipt);
+    } catch { /* The canonical receipt is already published. Leave its generation pending. */ }
+  });
 }
 
 export function visitJournal(fd, size, offset, visit) {

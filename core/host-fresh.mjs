@@ -4,16 +4,10 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
+import { addReceipt, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
 import { atomicJson, isValidSessionId } from './state.mjs';
-import { normalizeUsage } from './token-usage.mjs';
 
-export function classifyRatioModel(model, provider = '') {
-  const name = String(model || '').trim().toLowerCase();
-  const source = String(provider || '').trim().toLowerCase();
-  if (name.includes('gpt') || name.startsWith('codex/') || name.startsWith('openai/') || ['codex', 'openai'].includes(source)) return 'gpt';
-  if (name.includes('gemini') || ['gemini', 'google', 'vertex', 'antigravity'].includes(source)) return 'gemini';
-  return 'other';
-}
+export { classifyRatioModel } from './run-journal.mjs';
 
 export function freshShares(gpt, gemini) {
   const combined = gpt + gemini;
@@ -37,13 +31,6 @@ export function freshTarget(profile, { combined_fresh: total, gpt_fresh_tokens: 
 
 function entries(path) {
   try { return readdirSync(path, { withFileTypes: true }); } catch { return []; }
-}
-
-function addReceipt(tokens, model, provider, raw) {
-  const family = classifyRatioModel(model, model ? '' : provider);
-  if (family === 'other' || !raw) return;
-  const usage = normalizeUsage(raw);
-  tokens[family] += Math.max(0, (usage.input_tokens ?? 0) - (usage.cached_input_tokens ?? 0)) + (usage.output_tokens ?? 0);
 }
 
 function addLines(tokens, data) {
@@ -149,74 +136,145 @@ function isTerminalRun(receipt) {
   return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(receipt?.state);
 }
 
-let lastHost, lastRunScan;
+let lastHost, lastLegacyReceipts;
+const validatedWindowsReceipts = new WeakSet();
+const snapshotRows = new WeakMap();
+const receiptVersion = receipt => [receipt.dev, receipt.ino, receipt.size, receipt.mtimeMs, receipt.ctimeMs].join(':');
 
 function saveCache(path, data) {
   try { atomicJson(path, data); } catch { /* A read-only session can still use the in-memory cache. */ }
 }
 
-export function withRunReceipts(sessions, visit, { strict = false } = {}) {
+function snapshotRow(id, source, receipt) {
+  let row = snapshotRows.get(receipt);
+  if (row?.id !== id || row.source !== source) {
+    row = Object.freeze({ id, source, ...receipt });
+    snapshotRows.set(receipt, row);
+  }
+  return row;
+}
+
+function addLatest(latest, receipt) {
+  if (latest.length === 10 && receipt.mtimeMs <= latest[9].mtimeMs) return;
+  const index = latest.findIndex(item => item.mtimeMs < receipt.mtimeMs);
+  latest.splice(index < 0 ? latest.length : index, 0, receipt);
+  if (latest.length > 10) latest.pop();
+}
+
+function directoryVersion(path) {
+  const { dev, ino, nlink, ctimeNs, mtimeNs } = statSync(path, { bigint: true });
+  return [dev, ino, nlink, ctimeNs, mtimeNs].join(':');
+}
+
+function listRunDirectories(runs, previous) {
+  const root = directoryVersion(runs);
+  return previous?.root === root ? previous : { root, entries: readdirSync(runs, { withFileTypes: true }) };
+}
+
+function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, validation) {
+  const changedRoot = root !== validation?.root;
+  const rejected = (!changedRoot && validation?.rejected) || new Map();
+  const receipts = [], latest = [], files = Object.create(null);
+  const counts = { managed: 0, legacy: 0, pending: 0 };
+  let strictError = null, changed = false, terminal = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const id = 'run/' + entry.name;
+    const path = runs + sep + entry.name + sep + 'state.json';
+    const managed = journal?.entries.get(entry.name);
+    const cached = prior.files[id];
+    let stat, receipt = managed, source = 'managed';
+    if (!receipt || changedRoot || (rejected.has(id) && rejected.get(id) === receiptVersion(receipt)) ||
+        (process.platform === 'win32' && !validatedWindowsReceipts.has(receipt))) {
+      diagnostics.stateStats++;
+      try { stat = statSync(path, { throwIfNoEntry: false }); } catch (error) { strictError ??= error; }
+      if (stat && sameFile(receipt, stat)) {
+        rejected.delete(id);
+        if (process.platform === 'win32') validatedWindowsReceipts.add(receipt);
+      } else {
+        if (receipt) rejected.set(id, receiptVersion(receipt));
+        receipt = null;
+      }
+      if (!stat) continue;
+    }
+    if (!receipt) {
+      source = managed === null ? 'pending' : 'legacy';
+      counts.legacy++;
+      if (source === 'pending') counts.pending++;
+      if (sameFile(cached, stat) && Number.isFinite(cached.gpt) && Number.isFinite(cached.gemini)) receipt = cached;
+      else {
+        diagnostics.stateReads++;
+        const run = readJsonSafe(path);
+        if (run) receipt = summarizeRunReceipt(run, stat);
+        if (isTerminalRun(cached) || isTerminalRun(receipt)) changed = true;
+      }
+      if (receipt) {
+        files[id] = receipt;
+        if (isTerminalRun(receipt)) terminal++;
+      }
+    } else counts.managed++;
+    const row = receipt ? snapshotRow(id, source, receipt) : { id, source, mtimeMs: stat.mtimeMs, invalid: true };
+    addLatest(latest, row);
+    receipts.push(row);
+  }
+  return { snapshot: { receipts, latest, counts, diagnostics, strictError }, files, terminal, changed, validation: { root, rejected } };
+}
+
+export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
   const runs = join(sessions, 'runs');
-  const previous = lastRunScan?.runs === runs ? lastRunScan : null;
-  let directory, paths;
-  try {
-    directory = statSync(runs);
-    paths = sameFile(previous?.directory, directory) ? previous.paths
-      : readdirSync(runs, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(({ name }) =>
-        ({ id: 'run/' + name, path: runs + sep + name + sep + 'state.json' }));
-  } catch (error) {
-    if (strict) throw error;
-    return visit([], () => null);
-  }
   const cachePath = join(sessions, '.fresh-cursors', 'runs.json');
+  const validationPath = join(sessions, '.fresh-cursors', 'run-root-v1.json');
+  const diagnostics = { stateStats: 0, stateReads: 0, journalBytes: 0, journalFallback: false };
+  const previous = lastLegacyReceipts?.runs === runs ? lastLegacyReceipts : null;
+  let listing;
+  try { listing = listRunDirectories(runs, previous?.listing); } catch (strictError) {
+    if (strict) throw strictError;
+    return { receipts: [], latest: [], counts: { managed: 0, legacy: 0, pending: 0 }, diagnostics, strictError };
+  }
   const files = previous?.files ?? readJsonSafe(cachePath) ?? {};
-  let changed = false;
-  if (paths !== previous?.paths) {
-    const ids = new Set(paths.map(file => file.id));
-    for (const id of Object.keys(files)) {
-      if (ids.has(id)) continue;
-      if (isTerminalRun(files[id])) changed = true;
-      delete files[id];
+  const prior = previous ?? { files, terminal: Object.values(files).filter(isTerminalRun).length };
+  let result, checkedJournal = false, validation = previous?.validation;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const journal = readRunReceiptJournal(runs);
+      if (!journal) break;
+      checkedJournal = true;
+      diagnostics.journalBytes += journal.bytesRead;
+      const { root, entries } = listing;
+      if (!validation) {
+        const saved = readJsonSafe(validationPath);
+        if (saved?.root === root) validation = { root, rejected: new Map(Object.entries(saved.rejected ?? {})) };
+      }
+      const candidate = receiptSnapshot(runs, entries, journal, prior, diagnostics, root, validation);
+      if (root === directoryVersion(runs) && runReceiptJournalCurrent(journal)) {
+        result = candidate;
+        if (root !== validation?.root) saveCache(validationPath, { root, rejected: Object.fromEntries(result.validation.rejected) });
+        break;
+      }
+      listing = listRunDirectories(runs, listing);
     }
+  } catch { checkedJournal = true; }
+  diagnostics.journalFallback = checkedJournal && !result;
+  result ??= receiptSnapshot(runs, listing.entries, null, prior, diagnostics);
+  const { snapshot, terminal, changed } = result;
+  if (changed || terminal !== prior.terminal) {
+    const rows = Object.entries(result.files).filter(([, receipt]) => isTerminalRun(receipt));
+    saveCache(cachePath, Object.fromEntries(rows));
   }
-  const scan = [];
-  for (const { id, path } of paths) {
-    let stat;
-    try { stat = statSync(path, { throwIfNoEntry: false }); } catch (error) { if (strict) throw error; }
-    if (stat) scan.push({ id, path, stat });
-    else if (files[id]) {
-      if (isTerminalRun(files[id])) changed = true;
-      delete files[id];
-    }
-  }
-  const result = visit(scan, ({ id, path, stat }) => {
-    const item = files[id];
-    if (sameFile(item, stat)) return item;
-    if (isTerminalRun(item)) changed = true;
-    const run = readJsonSafe(path);
-    if (!run) {
-      delete files[id];
-      return null;
-    }
-    const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-    const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
-    const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid, gpt: 0, gemini: 0 };
-    const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
-    addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage);
-    if (isTerminalRun(receipt)) changed = true;
-    return files[id] = receipt;
-  });
-  if (changed) {
-    const terminal = Object.entries(files).filter(([, receipt]) => isTerminalRun(receipt) &&
-      (typeof receipt.finished_at !== 'number' || Number.isFinite(receipt.finished_at)));
-    saveCache(cachePath, Object.fromEntries(terminal));
-  }
-  lastRunScan = { runs, directory, paths, files };
-  return result;
+  lastLegacyReceipts = { runs, listing, files: result.files, terminal,
+    validation: result.validation.root ? result.validation : undefined };
+  if (strict && snapshot.strictError) throw snapshot.strictError;
+  return snapshot;
+}
+
+export function withRunReceipts(sessions, visit, options) {
+  const { receipts } = readRunReceiptSnapshot(sessions, options);
+  return visit(receipts.map(receipt => ({ id: receipt.id, path: join(sessions, 'runs', receipt.id.slice(4), 'state.json'), stat: receipt,
+    receipt: receipt.invalid ? null : receipt })), file => file.receipt);
 }
 
 function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
-  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath }) {
+  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot }) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
     const sessions = resolveSessionsDir(sessionsDir);
@@ -228,14 +286,12 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
     const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
     const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
     if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
-    withRunReceipts(sessions, (scan, read) => {
-      for (const file of scan) {
-        const receipt = read(file);
-        if (receipt?.host_conversation_id !== conversationId) continue;
-        tokens.gpt += receipt.gpt;
-        tokens.gemini += receipt.gemini;
-      }
-    });
+    const snapshot = runSnapshot ?? getRunSnapshot?.() ?? readRunReceiptSnapshot(sessions);
+    for (const receipt of snapshot.receipts) {
+      if (receipt.host_conversation_id !== conversationId) continue;
+      tokens.gpt += receipt.gpt;
+      tokens.gemini += receipt.gemini;
+    }
     const files = Object.create(null);
     let fileCount = 0;
     let changed = false;

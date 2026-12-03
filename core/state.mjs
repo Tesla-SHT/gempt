@@ -74,12 +74,12 @@ export function lockStaleMsForBudget(timeoutSec) {
   return Math.max(DEFAULT_LOCK_STALE_MS, budgetMs);
 }
 
-export function atomicJson(path, data, { exclusive = false } = {}) {
+export function atomicJson(path, data, { exclusive = false, flush = false } = {}) {
   const parent = dirname(path);
   mkdirSync(parent, { recursive: true });
   const temp = join(parent, `.gempt-${randomUUID()}.tmp`);
   try {
-    writeFileSync(temp, JSON.stringify(data) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    writeFileSync(temp, JSON.stringify(data) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx', flush });
     if (exclusive) linkSync(temp, path);
     else renameSync(temp, path);
   } finally {
