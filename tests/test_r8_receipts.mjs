@@ -72,6 +72,30 @@ test('a shared snapshot uses incremental managed generations and validates legac
   assert.equal(fs.readdirSync(f.runs).length, 2);
 });
 
+test('a stable legacy snapshot skips absent journal probes and discovers a new managed receipt', t => {
+  const f = fixture(t);
+  const file = f.file('new-run');
+  fs.mkdirSync(dirname(file), { recursive: true });
+  let probes = 0;
+  const stat = fs.statSync;
+  const patched = t.mock.method(fs, 'statSync', (path, ...args) => {
+    if (path === f.index) probes++;
+    return stat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(f.ratio(f.snapshot()), 0);
+    assert.equal(f.ratio(f.snapshot()), 0);
+    assert.equal(probes, 1);
+    saveRun(file, run(42));
+    assert.equal(f.ratio(f.snapshot()), 43);
+    assert.equal(f.snapshot().counts.managed, 1);
+  } finally {
+    patched.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('directory replacement forces managed candidates to revalidate and restores portable tie order', t => {
   const f = fixture(t);
   saveRun(f.file('reused'), run(20));

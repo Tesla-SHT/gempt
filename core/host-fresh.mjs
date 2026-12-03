@@ -176,7 +176,7 @@ function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, valid
   const rejected = (!changedRoot && validation?.rejected) || new Map();
   const receipts = [], latest = [], files = Object.create(null);
   const counts = { managed: 0, legacy: 0, pending: 0 };
-  let strictError = null, changed = false, terminal = 0;
+  let strictError = null, changed = false, receiptChanged = false, terminal = 0;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const id = 'run/' + entry.name;
@@ -203,6 +203,7 @@ function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, valid
       if (source === 'pending') counts.pending++;
       if (sameFile(cached, stat) && Number.isFinite(cached.gpt) && Number.isFinite(cached.gemini)) receipt = cached;
       else {
+        receiptChanged = true;
         diagnostics.stateReads++;
         const run = readJsonSafe(path);
         if (run) receipt = summarizeRunReceipt(run, stat);
@@ -217,7 +218,7 @@ function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, valid
     addLatest(latest, row);
     receipts.push(row);
   }
-  return { snapshot: { receipts, latest, counts, diagnostics, strictError }, files, terminal, changed, validation: { root, rejected } };
+  return { snapshot: { receipts, latest, counts, diagnostics, strictError }, files, terminal, changed, receiptChanged, validation: { root, rejected } };
 }
 
 export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
@@ -233,9 +234,10 @@ export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
   }
   const files = previous?.files ?? readJsonSafe(cachePath) ?? {};
   const prior = previous ?? { files, terminal: Object.values(files).filter(isTerminalRun).length };
+  const journalMissing = previous?.journalMissing && previous.listing === listing;
   let result, checkedJournal = false, validation = previous?.validation;
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; !journalMissing && attempt < 2; attempt++) {
       const journal = readRunReceiptJournal(runs);
       if (!journal) break;
       checkedJournal = true;
@@ -262,7 +264,7 @@ export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
     saveCache(cachePath, Object.fromEntries(rows));
   }
   lastLegacyReceipts = { runs, listing, files: result.files, terminal,
-    validation: result.validation.root ? result.validation : undefined };
+    journalMissing: !checkedJournal && !result.receiptChanged, validation: result.validation.root ? result.validation : undefined };
   if (strict && snapshot.strictError) throw snapshot.strictError;
   return snapshot;
 }
