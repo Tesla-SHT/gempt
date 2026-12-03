@@ -3306,6 +3306,10 @@ test('wait surfaces reply commands for a single run and returns early for pendin
   assert.equal(receipt.reply_command, expected);
   assert.deepEqual(receipt.reply_commands, [call, second].map(({ call_id }) => ({ call_id,
     reply_command: `gempt reply-tool ${asking} ${call_id} "<answer>"` })));
+  const full = wait('--full', asking);
+  assert.deepEqual(full.pending_tool_call, call);
+  assert.deepEqual(full.pending_tool_calls, [call, second]);
+  assert.deepEqual(full.reply_commands, receipt.reply_commands);
   for (const options of [[], ['--all']]) {
     const batch = wait(...options, `${asking},${running}`);
     assert.deepEqual(batch.ready, [asking]);
@@ -3314,38 +3318,87 @@ test('wait surfaces reply commands for a single run and returns early for pendin
   }
 });
 
-test('wait receipts preserve full text, changes, commands and failed verification output', (t) => {
+test('full wait receipts preserve final text, changes and failed verification evidence', (t) => {
   const f = fixture(t);
   const id = 'a'.repeat(32);
-  const text = '检查😀'.repeat(3000);
-  const files = Array.from({ length: 31 }, (_, i) => 'M file-' + i);
-  const commands = Array.from({ length: 7 }, (_, i) => ({ command: i + text, exit_code: 1 }));
+  const output = '检查😀\n"'.repeat(3000) + '最后一条诊断';
+  const text = `Earlier note.\n\n${output}`;
+  const files = Array.from({ length: 31 }, (_, index) => 'M file-' + index);
+  const commands = Array.from({ length: 7 }, (_, index) => ({ command: index + text, exit_code: 1 }));
+  const verification = { status: 'failed', requested: 'verify', checks: [{ command: 'verify', exit_code: 1, output }] };
   state(f, id, { state: 'finished', goal: text, text, before: { status: '' }, after: { status: files.join('\n') },
-    progress: { last_message: text, recent_commands: commands },
-    result: { text, verification: { status: 'failed', checks: [{ command: 'verify', exit_code: 1, output: text }] } } });
+    progress: { last_message: output, recent_commands: commands }, result: { text, verification }, error: 'verify failed' });
   const receipt = jsonProcess(process.execPath, [cliPath, 'wait', '--full', id], { env: f.env });
-  assert.deepEqual([receipt.text, receipt.goal, receipt.progress.last_message, receipt.result.text], Array(4).fill(text));
+  assert.equal(receipt.result.text, text);
+  assert.equal(receipt.goal, text);
+  assert.equal(receipt.text, undefined);
+  assert.equal(receipt.progress.last_message, undefined);
   assert.deepEqual(receipt.changed_files, files);
-  assert.deepEqual(receipt.progress.recent_commands, commands);
-  assert.equal(receipt.result.verification.checks[0].output_tail, text);
+  assert.equal(receipt.error, 'verify failed');
+  assert.equal(receipt.progress.recent_commands.length, commands.length);
+  for (const [index, entry] of receipt.progress.recent_commands.entries()) {
+    assert.equal(entry.exit_code, 1);
+    assert.equal(entry.command_bytes, Buffer.byteLength(commands[index].command));
+    assert.ok(commands[index].command.startsWith(entry.command) && entry.command.isWellFormed());
+    assert.ok(Buffer.byteLength(JSON.stringify(entry.command)) <= 1026);
+  }
+  const { checks: [check], ...details } = receipt.result.verification;
+  assert.deepEqual(details, { status: 'failed', requested: 'verify' });
+  assert.equal(check.output, undefined);
+  assert.equal(check.output_bytes, Buffer.byteLength(output));
+  assert.ok(output.endsWith(check.output_tail) && check.output_tail.endsWith('最后一条诊断') && check.output_tail.isWellFormed());
+  assert.ok(Buffer.byteLength(JSON.stringify(check.output_tail)) <= 2050);
+  const raw = jsonProcess(process.execPath, [cliPath, 'wait', '--raw', id], { env: f.env });
+  assert.equal(raw.progress.last_message, output);
+  assert.equal(raw.result.verification.checks[0].output, output);
+  assert.equal(raw.result.verification.checks[0].output_tail, output);
 });
 
-test('fullRunReceipt summarizes only streaming stdout and retains the raw record', () => {
+test('fullRunReceipt retains distinct progress and failures seen only in progress', () => {
   const command = { command: 'check', exit_code: 1, output: 'é😀', phase: 'testing' };
   const partial = { command: 'build', exit_code: null, output: 'partial', output_bytes: 1234 };
+  const extra = { command: 'preflight', exit_code: 2, output: 'failed before the final result' };
+  const listed = { command: 'listed error', exit_code: 1, output: 'already reported' };
   const commands = [command, partial, null, { command: 'queued' }];
-  const record = { result: { text: 'done', commands }, failed_commands: [command],
-    progress: { last_message: 'checked', recent_commands: commands } };
+  const record = { result: { text: 'done', commands },
+    failed_commands: [{ command: listed.command, exit_code: listed.exit_code, output_tail: listed.output }],
+    progress: { last_message: 'checked', recent_commands: [...commands, extra, listed] } };
   const expected = structuredClone(record);
   const receipt = fullRunReceipt(record);
-  assert.deepEqual(receipt.result, expected.result);
+  assert.deepEqual(receipt.result, { text: 'done', commands: [
+    { command: 'check', exit_code: 1, phase: 'testing', output_bytes: 6, output_tail: 'é😀' },
+    { command: 'build', exit_code: null, output_bytes: 1234 }, null, { command: 'queued' },
+  ] });
   assert.deepEqual(receipt.failed_commands, expected.failed_commands);
   assert.deepEqual(receipt.progress, { last_message: 'checked', recent_commands: [
     { command: 'check', exit_code: 1, phase: 'testing', output_bytes: 6 },
     { command: 'build', exit_code: null, output_bytes: 1234 }, null, { command: 'queued' },
+    { command: 'preflight', exit_code: 2, output_bytes: Buffer.byteLength(extra.output), output_tail: extra.output },
+    { command: listed.command, exit_code: listed.exit_code, output_bytes: Buffer.byteLength(listed.output) },
   ] });
   assert.deepEqual(fullRunReceipt(record, { raw: true }), expected);
   assert.deepEqual(record, expected);
+  assert.equal(fullRunReceipt({ progress: record.progress }).progress.last_message, 'checked');
+});
+
+test('compact wait returns medium conclusions in one receipt', t => {
+  const fixtureData = fixture(t);
+  const id = 'd'.repeat(32);
+  for (const repeats of [250, 460]) {
+    const text = '检查 😀\n"\\'.repeat(repeats);
+    state(fixtureData, id, { state: 'finished', result: { text } });
+    const compact = jsonProcess(process.execPath, [cliPath, 'wait', '--compact', id], { env: fixtureData.env });
+    assert.equal(compact.text, text);
+    assert.equal(compact.truncated, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(compact)) <= 16 * 1024);
+  }
+  const second = 'e'.repeat(32);
+  state(fixtureData, second, { state: 'finished', result: { text: '检查 😀\n"\\'.repeat(460) } });
+  const batch = jsonProcess(process.execPath, [cliPath, 'wait', '--compact', '--all', `${id},${second}`], { env: fixtureData.env });
+  for (const receipt of Object.values(batch.runs)) {
+    assert.equal(receipt.truncated, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(receipt)) <= 6144);
+  }
 });
 
 test('compact waits and single-run status bound terminal output and preserve the full run', async t => {
@@ -3354,7 +3407,7 @@ test('compact waits and single-run status bound terminal output and preserve the
   const output = '一行结果😀\n'.repeat(3000) + 'failed here';
   const commands = [{ command: 'npm test', exit_code: 1, output }, { command: 'ls', exit_code: 0, output }];
   const text = 'English 中文😀\n"\\'.repeat(1500);
-  state(fixtureData, id, { state: 'finished', after: { status: 'M file\nM file' }, goal: text,
+  state(fixtureData, id, { state: 'finished', after: { status: 'M file\nM file' },
     progress: { last_message: 'progress', recent_commands: commands, touched_files: ['file', 'other', 'other'] },
     result: { text, usage: { output_tokens: 25 }, commands, verification: { checks: commands } } });
   const args = [cliPath, 'wait'];
@@ -3375,7 +3428,7 @@ test('compact waits and single-run status bound terminal output and preserve the
   assert.ok(list.recent.every(item => !('msg' in item)));
   assert.deepEqual(slim, jsonProcess(process.execPath, [...args, '--compact', id], options));
   const full = jsonProcess(process.execPath, [...args, '--full', id], options);
-  assert.ok(Buffer.byteLength(JSON.stringify(slim)) < Buffer.byteLength(JSON.stringify(full)) / 4);
+  assert.ok(Buffer.byteLength(JSON.stringify(slim)) < Buffer.byteLength(JSON.stringify(full)));
   assert.ok(Buffer.byteLength(JSON.stringify(slim)) <= 6144);
   assert.equal(slim.truncated, true);
   assert.equal(slim.full_command, `gempt-wait --full ${id}`);
@@ -3392,12 +3445,17 @@ test('compact waits and single-run status bound terminal output and preserve the
   assert.deepEqual(slim.changed_files, ['M file']);
   assert.deepEqual(slim.touched_files, ['other']);
   assert.equal(slim.files_total, 2);
-  assert.deepEqual(full.result.commands, commands);
+  assert.equal(full.result.text, text);
+  assert.equal(full.result.commands[0].output, undefined);
+  assert.ok(full.result.commands[0].output_tail.endsWith('failed here'));
+  assert.deepEqual(full.result.commands[1], { command: 'ls', exit_code: 0, output_bytes: Buffer.byteLength(output) });
   assert.deepEqual(full.progress.recent_commands, commands.map(({ command, exit_code, output }) =>
     ({ command, exit_code, output_bytes: Buffer.byteLength(output) })));
   const raw = jsonProcess(process.execPath, [...args, '--raw', id], options);
   assert.deepEqual(raw.progress.recent_commands, commands);
-  assert.deepEqual({ ...raw, progress: full.progress }, full);
+  assert.deepEqual(raw.result.commands, commands);
+  assert.equal(raw.result.text, full.result.text);
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) < Buffer.byteLength(JSON.stringify(raw)) / 4);
 });
 
 test('gpt_run validates wait_sec, prefers explicit waits and returns immediately in background', async t => {

@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { buildReplyCommand, changedFiles, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
+import { ACTIVE_STATES, buildReplyCommand, changedFiles, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
 import { visitJournal } from './run-journal.mjs';
@@ -13,6 +13,9 @@ import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 
 const HEARTBEAT_SEC = 30;
 const STALE_SEC = 0;
+const COMPLETE_COMPACT_BYTES = 16 * 1024;
+const FULL_COMMAND_BYTES = 1024;
+const FULL_OUTPUT_TAIL_BYTES = 2048;
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
 export const waitUsage = (command) => `Usage: ${command} [--all] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
@@ -119,23 +122,75 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
   };
 }
 
+function compactWaitReceipt(record, stall) {
+  const receipt = compactRunReceipt(record, stall);
+  if (!receipt.truncated || stall || ACTIVE_STATES.has(record.state)) return receipt;
+  const text = record.result?.text || record.progress?.last_message || '';
+  if (text.length > COMPLETE_COMPACT_BYTES) return receipt;
+  const { truncated, ...complete } = receipt;
+  complete.text = text;
+  return Buffer.byteLength(JSON.stringify(complete)) <= COMPLETE_COMPACT_BYTES ? complete : receipt;
+}
+
+function commandExcerpt(value, limit, tail = false) {
+  if (value.length <= limit && Buffer.byteLength(JSON.stringify(value)) <= limit + 2) return value;
+  const chars = Array.from(tail ? value.slice(-limit) : value.slice(0, limit));
+  if (tail) chars.reverse();
+  let length = 0;
+  for (const char of chars) {
+    limit -= Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (limit < 0 || !char.isWellFormed()) break;
+    length++;
+  }
+  const kept = chars.slice(0, length);
+  return (tail ? kept.reverse() : kept).join('');
+}
+
+function summarizeCommand(entry, reportedFailures = []) {
+  if (!entry) return entry;
+  const { output, output_tail, ...summary } = entry;
+  const { command } = summary;
+  if (typeof command === 'string') {
+    summary.command = commandExcerpt(command, FULL_COMMAND_BYTES);
+    if (summary.command !== command) summary.command_bytes ??= Buffer.byteLength(command);
+  }
+  if (typeof output === 'string') summary.output_bytes ??= Buffer.byteLength(output);
+  const failure = output_tail || output;
+  if (Number.isInteger(entry.exit_code) && entry.exit_code !== 0 && typeof failure === 'string' && failure
+      && !reportedFailures.some(other => other?.command === command && other?.exit_code === entry.exit_code
+        && (other.output_tail || other.output) === failure)) {
+    summary.output_tail = commandExcerpt(failure, FULL_OUTPUT_TAIL_BYTES, true);
+  }
+  return summary;
+}
+
 export function fullRunReceipt(record, { raw = false } = {}) {
   const { before, after, config_path, source, pid, ...receipt } = record;
   const files = changedFiles(record);
   if (files) receipt.changed_files = files;
-  if (!raw && Array.isArray(record.progress?.recent_commands)) {
-    const recent_commands = record.progress.recent_commands.map(entry => {
-      if (typeof entry?.output !== 'string') return entry;
-      const { output, ...summary } = entry;
-      return { ...summary, output_bytes: summary.output_bytes ?? Buffer.byteLength(output) };
-    });
-    receipt.progress = { ...record.progress, recent_commands };
-  }
-  const verification = record.result?.verification;
+  const { result, progress } = record;
+  const verification = result?.verification;
   if (Array.isArray(verification?.checks)) {
-    const checks = verification.checks.map((check) => check.exit_code && check.output
-      ? { ...check, output_tail: check.output } : check);
-    receipt.result = { ...receipt.result, verification: { ...verification, checks } };
+    const checks = raw ? verification.checks.map(check => check?.exit_code && check.output
+      ? { ...check, output_tail: check.output } : check) : verification.checks.map(check => summarizeCommand(check));
+    receipt.result = { ...result, verification: { ...verification, checks } };
+  }
+  if (!raw) {
+    const commands = Array.isArray(result?.commands) ? result.commands : [];
+    if (commands.length) receipt.result = { ...receipt.result, commands: commands.map(entry => summarizeCommand(entry)) };
+    if (progress) {
+      const { last_message, recent_commands } = progress;
+      receipt.progress = { ...progress };
+      if (typeof result?.text === 'string' && last_message && result.text.endsWith(last_message)) {
+        delete receipt.progress.last_message;
+      }
+      if (Array.isArray(recent_commands)) {
+        const reportedFailures = [commands, record.failed_commands, verification?.checks]
+          .filter(Array.isArray).flat().filter(entry => Number.isInteger(entry?.exit_code) && entry.exit_code !== 0);
+        receipt.progress.recent_commands = recent_commands.map(entry => summarizeCommand(entry, reportedFailures));
+      }
+    }
+    if (result?.text && receipt.text === result.text) delete receipt.text;
   }
   return { ...receipt, ...replyFields(record) };
 }
@@ -345,12 +400,14 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
         return stalls.size > 0 || entries.some(([, record]) => pendingToolCalls(record).length > 0);
       }),
     });
-    const runs = Object.fromEntries(Object.entries(result.runs).map(([id, record]) => {
-      if (wait && !legacy && !values.full && !values.raw) return [id, compactRunReceipt(record, stalls.get(id))];
+    const entries = Object.entries(result.runs);
+    const single = !values['run-ids'] && entries.length === 1;
+    const compactReceipt = single ? compactWaitReceipt : compactRunReceipt;
+    const runs = Object.fromEntries(entries.map(([id, record]) => {
+      if (wait && !legacy && !values.full && !values.raw) return [id, compactReceipt(record, stalls.get(id))];
       return [id, { ...(wait ? fullRunReceipt(record, { raw: legacy || values.raw }) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
     }));
     const records = Object.values(runs);
-    const single = !values['run-ids'] && records.length === 1;
     console.log(JSON.stringify(single ? records[0] : { ...result, runs, ...stalls.values().next().value }));
     const checked = (single || waitAll) ? records : result.ready.map((id) => runs[id]).filter(Boolean);
     return Number(Boolean(stalls.size || (wait && checked.some(({ state }) => ['failed', 'interrupted', 'outcome_unknown'].includes(state)))));
