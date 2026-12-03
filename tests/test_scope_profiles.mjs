@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -278,6 +278,66 @@ test('hook banners, MCP gates and persisted Swarm owners consume the same scoped
   await add('two', 'first', b);
   await add('two', 'second', b);
   assert.equal(spawned.at(-1).cli, 'auto');
+});
+
+test('delegate budgets generated tool output by actual requested bytes', async t => {
+  const { configPath, cwd, env } = fixture(t, { routing_policy: { work_split: 'delegate' } });
+  const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
+  const agy = join(cwd, '.gemini', 'antigravity');
+  const mode = work_split => writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split } }));
+  const output = (path, content) => {
+    mkdirSync(dirname(path), { recursive: true });
+    const line = 'error: test fixture'.padEnd(63) + '\n';
+    writeFileSync(path, typeof content === 'number' ? line.repeat(Math.ceil(content / line.length)).slice(0, content) : content);
+    return path;
+  };
+  const hook = (name, args, lastUserInput = 'Check the test error') => JSON.parse(execFileSync(process.execPath, [hookPath], {
+    env: { ...env, GEMPT_DISABLE_CIM: '1', GEMPT_WORKSPACE_ROOT: cwd }, encoding: 'utf8', timeout: 15_000,
+    input: JSON.stringify({ hookEventName: 'PreToolUse', conversationId: 'output-budget', cwd, workspacePaths: [cwd],
+      lastUserInput, toolCall: { name, args } }),
+  }));
+
+  for (const [conversation, step, size] of [['49a77601', '10', 87_679], ['93888a21', '11', 56_845]]) {
+    await t.test(`${conversation} · ${size} bytes`, () => {
+      const Path = output(join(agy, 'brain', conversation, '.system_generated', 'steps', step, 'output.txt'), size);
+      for (const range of [{}, { StartLine: 1, EndLine: 300 }, { ByteOffset: 46_080 }, { StartLine: 1 }]) {
+        const denied = hook('read_file', { Path, ...range });
+        assert.equal(denied.decision, 'deny');
+        assert.match(denied.reason, /8 KiB.*StartLine\/EndLine.*gpt_run/);
+      }
+      assert.equal(hook('read_file', { Path, ByteOffset: 0, StartLine: 1, EndLine: 10 }).decision, 'allow');
+      assert.equal(hook('view_file', { AbsolutePath: Path, StartLine: 301, EndLine: 428 }).decision, 'allow');
+      assert.equal(hook('view_file', { AbsolutePath: Path, StartLine: 301, EndLine: 429 }).decision, 'deny');
+      assert.equal(hook('Read', { file_path: relative(cwd, Path), byte_offset: 20_000, byte_limit: 8192 }).decision, 'allow');
+      assert.equal(hook('Read', { file_path: relative(cwd, Path), byte_offset: 20_000, byte_limit: 8193 }).decision, 'deny');
+    });
+  }
+
+  const brain = join(agy, 'brain', 'other');
+  const small = output(join(brain, '.system_generated', 'steps', '1', 'output.txt'), 8192);
+  assert.equal(hook('read_file', { Path: small }).decision, 'allow');
+  const log = output(join(brain, '.system_generated', 'tasks', 'check.log'), 8193);
+  assert.equal(hook('view_file', { AbsolutePath: log }).decision, 'deny');
+  assert.equal(hook('view_file', { AbsolutePath: log, StartLine: 1, EndLine: 10 }).decision, 'allow');
+  const json = JSON.stringify({ output: '界'.repeat(47_000) });
+  const longLine = output(join(brain, '.system_generated', 'steps', '6', 'output.txt'),
+    'short\r\n'.repeat(5) + json + '\n' + 'short\n'.repeat(1500));
+  assert.equal(hook('read_file', { Path: longLine, StartLine: 1, EndLine: 10 }).decision, 'deny');
+  assert.equal(hook('view_file', { AbsolutePath: longLine, start_line: 6, end_line: 6 }).decision, 'deny');
+  assert.equal(hook('read_file', { Path: longLine, StartLine: 1, EndLine: 5 }).decision, 'allow');
+  assert.equal(hook('read_file', { Path: longLine, StartLine: 7, EndLine: 306 }).decision, 'allow');
+  for (const artifact of ['implementation_plan.md', 'walkthrough.md', '.system_generated/steps/1/notes.md']) {
+    assert.equal(hook('read_file', { Path: output(join(brain, artifact), 56_845) }).decision, 'allow');
+  }
+  assert.equal(hook('read_file', { Path: output(join(cwd, 'SKILL.md'), 56_845) }).decision, 'allow');
+  assert.equal(hook('read_file', { Path: output(join(agy, 'mcp', 'schema.json'), 56_845) }).decision, 'allow');
+  assert.equal(hook('read_file', { Path: log }, 'skip GemPT').decision, 'allow');
+  assert.equal(hook('gpt_run', { access: 'inspect', workspace: 'inherit' }).decision, 'allow');
+
+  for (const profile of ['balanced', 'assist', 'gemini']) {
+    mode(profile);
+    assert.equal(hook('read_file', { Path: log }).decision, 'allow', profile);
+  }
 });
 
 test('native and MCP consult use explicit or persisted conversation, sharing cwd never selects another policy', async t => {

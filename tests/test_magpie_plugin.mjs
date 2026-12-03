@@ -3740,8 +3740,8 @@ test('host fresh cursor reads only boundaries and appended rows, and rejects rew
   assert.equal(fresh(), withPartial);
 });
 
-test('terminal run and consult receipts are reused and refreshed after rewrites', async t => {
-  const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
+test('run and consult receipts refresh after progress, continuation, truncation and replacement', async t => {
+  const { readHostFreshRatio, withRunReceipts } = await import('../core/host-fresh.mjs');
   const { default: fs } = await import('node:fs');
   const { syncBuiltinESMExports } = await import('node:module');
   const sessionsDir = mkdtempSync(join(tmpdir(), 'gempt-host-receipts-'));
@@ -3750,10 +3750,10 @@ test('terminal run and consult receipts are reused and refreshed after rewrites'
   const consult = join(sessionsDir, 'consult-first.json');
   mkdirSync(dirname(run), { recursive: true });
   const record = input_tokens => ({ host_conversation_id: 'host', model: 'gpt', usage: { input_tokens } });
-  const runData = count => JSON.stringify({ state: 'finished', ...record(count) });
+  const runData = count => JSON.stringify({ state: 'finished', ...record(count), result: { usage: { input_tokens: count } } });
   const consultData = count => JSON.stringify({ mode: 'consult', turn_details: { 1: record(count) } });
   const fresh = () => readHostFreshRatio('host', { sessionsDir, brainDir: '' }).gpt_fresh_tokens;
-  writeFileSync(run, runData(100));
+  writeFileSync(run, JSON.stringify({ state: 'running', ...record(100), progress: { last_message: 'large'.repeat(70_000) } }));
   writeFileSync(consult, consultData(200));
   utimesSync(run, 1000, 1000);
   assert.equal(fresh(), 300);
@@ -3762,15 +3762,27 @@ test('terminal run and consult receipts are reused and refreshed after rewrites'
   syncBuiltinESMExports();
   try {
     assert.equal(fresh(), 300);
+    const cachedRun = withRunReceipts(sessionsDir, (files, read) => read(files[0]));
+    assert.equal(cachedRun.state, 'running');
     assert.ok(reader.mock.calls.every(call => ![run, consult].includes(call.arguments[0])));
   } finally {
     reader.mock.restore();
     syncBuiltinESMExports();
   }
+  writeFileSync(run, JSON.stringify({ state: 'running', ...record(150) }));
+  assert.equal(fresh(), 350);
+  writeFileSync(run, runData(400));
+  assert.equal(fresh(), 600);
+  writeFileSync(consult, JSON.stringify({ mode: 'consult', turn_details: { 1: record(200), 2: record(500) } }));
+  assert.equal(fresh(), 1100);
+  writeFileSync(run, '');
+  assert.equal(fresh(), 700);
+  writeFileSync(consult, '');
+  assert.equal(fresh(), 0);
   writeFileSync(run + '.new', runData(400));
   utimesSync(run + '.new', 1000, 1000);
   renameSync(run + '.new', run);
-  assert.equal(fresh(), 600);
+  assert.equal(fresh(), 400);
   writeFileSync(consult, consultData(900));
   utimesSync(consult, 1000, 1000);
   assert.equal(fresh(), 1300);

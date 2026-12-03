@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
@@ -10,7 +10,7 @@ const [
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
-  { turnFreshControl, turnQuotas },
+  { turnFreshControl, turnQuotas, withRunReceipts },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
   import(`${runtime}core/host-context.mjs`),
@@ -23,6 +23,8 @@ const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
 const readTools = new Set('read_file view_file view_file_outline view_code_item grep_search list_dir find_by_name'.split(' '));
 const directReadLimit = 32 * 1024;
+const delegateOutputReadLimit = 8 * 1024;
+const generatedToolOutput = /\/\.system_generated\/(?:steps\/[^/]+\/output\.txt|tasks\/[^/]+\.log)$/;
 const balancedReadBudgets = { under_target: 12 * 1024, over_target: 48 * 1024 };
 const estimatedBytesPerLine = 64;
 const assetExts = new Set('png jpg jpeg webp gif bmp ico svg avif heic tif tiff mp4 mov webm mkv avi wav mp3 ogg flac m4a pdf'.split(' '));
@@ -145,7 +147,8 @@ function readRange(input) {
   const count = end.endsWith('limit') ? last : last - first + 1;
   if (count <= 0 || (!bytes && start !== 'offset' && first === 0)) return null;
   return bytes ? { offset: first, bytes: count, narrow: count <= directReadLimit }
-    : { offset: 0, bytes: count * estimatedBytesPerLine, narrow: count <= 200 };
+    : { offset: 0, bytes: count * estimatedBytesPerLine, narrow: count <= 200,
+      skipLines: start === 'offset' ? first : first - 1, lines: count };
 }
 
 function estimateReadBytes(path, cwd, range) {
@@ -155,6 +158,45 @@ function estimateReadBytes(path, cwd, range) {
     if (stat.size > directReadLimit && !range?.narrow) return Infinity;
     return range ? Math.min(range.bytes, Math.max(0, stat.size - range.offset)) : stat.size;
   } catch { return 0; }
+}
+
+function lineReadExceedsBudget(fd, { skipLines, lines }, budget) {
+  const buffer = Buffer.allocUnsafe(budget + 1);
+  let bytes = 0;
+  while (true) {
+    const length = readSync(fd, buffer, 0, buffer.length - bytes, null);
+    if (!length) return false;
+    const chunk = buffer.subarray(0, length);
+    let start = 0;
+    while (skipLines > 0) {
+      const newline = chunk.indexOf(10, start);
+      if (newline === -1) break;
+      start = newline + 1;
+      skipLines--;
+    }
+    if (skipLines) continue;
+    let end = start;
+    while (lines > 0) {
+      const newline = chunk.indexOf(10, end);
+      if (newline === -1) break;
+      end = newline + 1;
+      lines--;
+    }
+    bytes += (lines ? length : end) - start;
+    if (!lines || bytes > budget) return bytes > budget;
+  }
+}
+
+function generatedReadExceedsBudget(path, range) {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size <= delegateOutputReadLimit) return false;
+    if (!range) return true;
+    if (!range.lines) return Math.min(range.bytes, Math.max(0, stat.size - range.offset)) > delegateOutputReadLimit;
+    const fd = openSync(path, 'r');
+    try { return lineReadExceedsBudget(fd, range, delegateOutputReadLimit); }
+    finally { closeSync(fd); }
+  } catch { return false; }
 }
 
 function exemptWorkspacePath(target, roots, cwd) {
@@ -341,32 +383,31 @@ async function healthy(family, cfg) {
     if (state?.status !== 'running' || state.healthy === false || !state.ws_url || !(pid > 0)) return false;
     try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
   }
-  const runs = join(resolveSessionsDir(), 'runs');
-  const files = [];
   try {
-    for (const entry of readdirSync(runs, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const path = join(runs, entry.name, 'state.json');
-      const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs;
-      if (mtime === undefined || (files.length === 10 && mtime <= files[9].mtime)) continue;
-      const index = files.findIndex(item => item.mtime < mtime);
-      files.splice(index < 0 ? files.length : index, 0, { path, mtime });
-      if (files.length > 10) files.pop();
-    }
+    return withRunReceipts(resolveSessionsDir(), (scan, read) => {
+      const files = [];
+      for (const file of scan) {
+        const mtime = file.stat.mtimeMs;
+        if (files.length === 10 && mtime <= files[9].stat.mtimeMs) continue;
+        const index = files.findIndex(item => item.stat.mtimeMs < mtime);
+        files.splice(index < 0 ? files.length : index, 0, file);
+        if (files.length > 10) files.pop();
+      }
+      const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
+      const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
+      let failures = 0;
+      for (const file of files) {
+        const record = read(file);
+        if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
+        const finished = typeof record.finished_at === 'number' ? record.finished_at : file.stat.mtimeMs / 1000;
+        if (now() - finished > window || record.state === 'finished') break;
+        if (++failures >= 2) return false;
+      }
+      return true;
+    }, { strict: true });
   } catch {
     return true;
   }
-  const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
-  const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
-  let failures = 0;
-  for (const { path, mtime } of files) {
-    const record = readJsonSafe(path);
-    if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
-    const finished = typeof record.finished_at === 'number' ? record.finished_at : mtime / 1000;
-    if (now() - finished > window || record.state === 'finished') break;
-    if (++failures >= 2) return false;
-  }
-  return true;
 }
 
 function normalizedPath(path) {
@@ -568,6 +609,18 @@ export async function handle(payload) {
     const exempt = (path) => exemptWorkspacePath(path, roots, readCwd);
     const targets = ['Path', 'TargetFile', 'AbsolutePath', 'file_path', 'absolute_path', 'path', 'SearchPath', 'DirectoryPath', 'Directory', 'SearchDirectory', 'DirectoryToList']
       .map((key) => text(input[key])).filter(Boolean);
+    if (ordinary === 'delegate' && (name === 'read_file' || name === 'view_file')) {
+      const range = readRange(input);
+      const oversized = targets.find(path => {
+        const absolute = resolve(readCwd || '.', path);
+        return generatedToolOutput.test(normalizedPath(absolute)) && generatedReadExceedsBudget(absolute, range);
+      });
+      if (oversized) {
+        return { decision: 'deny', reason: `[GemPT Delegate] Generated tool output ${JSON.stringify(oversized)} exceeds the 8 KiB direct-read budget. `
+          + 'Retry with StartLine/EndLine covering at most 8 KiB or an explicit byte range up to 8 KiB, '
+          + 'or give the absolute path to the active GPT worker or gpt_run(access="inspect", workspace="inherit") and ask for a short error summary with line references.' };
+      }
+    }
     if (name !== 'run_command' && targets.length && targets.every(exempt)) return allow;
     const cwd = readCwd || (targets[0] && dirname(targets[0])) || '.';
     const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);

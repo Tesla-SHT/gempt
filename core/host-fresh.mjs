@@ -140,19 +140,79 @@ function addConsult(tokens, session, host) {
   }
 }
 
-function addRun(tokens, run, host) {
-  if (run.host_conversation_id === host) {
-    const result = run.result;
-    const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
-    addReceipt(tokens, result?.served_model || result?.model || run.model, run.cli, usage);
-  }
-  return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(run.state);
+function sameFile(prior, stat) {
+  return prior && prior.ino === stat.ino && prior.dev === stat.dev && prior.size === stat.size &&
+    prior.mtimeMs === stat.mtimeMs && prior.ctimeMs === stat.ctimeMs;
 }
 
-let lastHost;
+function isTerminalRun(receipt) {
+  return ['finished', 'failed', 'interrupted', 'outcome_unknown', 'stopped'].includes(receipt?.state);
+}
+
+let lastHost, lastRunScan;
 
 function saveCache(path, data) {
   try { atomicJson(path, data); } catch { /* A read-only session can still use the in-memory cache. */ }
+}
+
+export function withRunReceipts(sessions, visit, { strict = false } = {}) {
+  const runs = join(sessions, 'runs');
+  const previous = lastRunScan?.runs === runs ? lastRunScan : null;
+  let directory, paths;
+  try {
+    directory = statSync(runs);
+    paths = sameFile(previous?.directory, directory) ? previous.paths
+      : readdirSync(runs, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(({ name }) =>
+        ({ id: 'run/' + name, path: runs + sep + name + sep + 'state.json' }));
+  } catch (error) {
+    if (strict) throw error;
+    return visit([], () => null);
+  }
+  const cachePath = join(sessions, '.fresh-cursors', 'runs.json');
+  const files = previous?.files ?? readJsonSafe(cachePath) ?? {};
+  let changed = false;
+  if (paths !== previous?.paths) {
+    const ids = new Set(paths.map(file => file.id));
+    for (const id of Object.keys(files)) {
+      if (ids.has(id)) continue;
+      if (isTerminalRun(files[id])) changed = true;
+      delete files[id];
+    }
+  }
+  const scan = [];
+  for (const { id, path } of paths) {
+    let stat;
+    try { stat = statSync(path, { throwIfNoEntry: false }); } catch (error) { if (strict) throw error; }
+    if (stat) scan.push({ id, path, stat });
+    else if (files[id]) {
+      if (isTerminalRun(files[id])) changed = true;
+      delete files[id];
+    }
+  }
+  const result = visit(scan, ({ id, path, stat }) => {
+    const item = files[id];
+    if (sameFile(item, stat)) return item;
+    if (isTerminalRun(item)) changed = true;
+    const run = readJsonSafe(path);
+    if (!run) {
+      delete files[id];
+      return null;
+    }
+    const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+    const { host_conversation_id, state, finished_at, result } = run;
+    const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, state, finished_at, gpt: 0, gemini: 0 };
+    const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
+    addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage);
+    if (isTerminalRun(receipt)) changed = true;
+    return files[id] = receipt;
+  });
+  if (changed) {
+    const terminal = Object.entries(files).filter(([, receipt]) => isTerminalRun(receipt) &&
+      (typeof receipt.finished_at !== 'number' || Number.isFinite(receipt.finished_at)));
+    saveCache(cachePath, Object.fromEntries(terminal));
+  }
+  lastRunScan = { runs, directory, paths, files };
+  return result;
 }
 
 function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
@@ -168,53 +228,39 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
     const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
     const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
     if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
+    withRunReceipts(sessions, (scan, read) => {
+      for (const file of scan) {
+        const receipt = read(file);
+        if (receipt?.host_conversation_id !== conversationId) continue;
+        tokens.gpt += receipt.gpt;
+        tokens.gemini += receipt.gemini;
+      }
+    });
     const files = Object.create(null);
     let fileCount = 0;
-    const active = new Set();
     let changed = false;
-    const collect = (path, id, visit) => {
-      if (prior.active?.has(id)) {
-        const row = readJsonSafe(path);
-        if (row && !visit(tokens, row, conversationId)) active.add(id);
-        return;
-      }
-      let stat;
-      try { stat = statSync(path); } catch { return; }
-      let item = prior.files?.[id];
-      if (!item || item.ino !== stat.ino || item.dev !== stat.dev || item.size !== stat.size ||
-        item.mtimeMs !== stat.mtimeMs || item.ctimeMs !== stat.ctimeMs || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
-        const row = readJsonSafe(path);
-        if (!row) return;
-        const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-        item = { dev, ino, size, mtimeMs, ctimeMs, gpt: 0, gemini: 0 };
-        if (visit(item, row, conversationId)) {
-          files[id] = item;
-          fileCount++;
-          changed = true;
-        } else active.add(id);
-      } else {
-        files[id] = item;
-        fileCount++;
-      }
-      tokens.gpt += item.gpt;
-      tokens.gemini += item.gemini;
-    };
-    const runs = join(sessions, 'runs');
-    const runPrefix = runs + sep;
-    const stateSuffix = sep + 'state.json';
-    for (const entry of entries(runs)) {
-      if (!entry.isDirectory()) continue;
-      collect(runPrefix + entry.name + stateSuffix, `run/${entry.name}`, addRun);
-    }
     for (const entry of entries(sessions)) {
       if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('exec-')) continue;
-      collect(join(sessions, entry.name), `session/${entry.name}`, (sum, session) => {
-        if ((session.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult') addConsult(sum, session, conversationId);
-        return true;
-      });
+      const id = 'session/' + entry.name;
+      const path = join(sessions, entry.name);
+      let stat;
+      try { stat = statSync(path); } catch { continue; }
+      let item = prior.files?.[id];
+      if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
+        const row = readJsonSafe(path);
+        if (!row) continue;
+        const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+        item = { dev, ino, size, mtimeMs, ctimeMs, gpt: 0, gemini: 0 };
+        if ((row.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult') addConsult(item, row, conversationId);
+        changed = true;
+      }
+      files[id] = item;
+      fileCount++;
+      tokens.gpt += item.gpt;
+      tokens.gemini += item.gemini;
     }
     if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts.json', files);
-    lastHost = { cachePath, transcript, files, fileCount, active };
+    lastHost = { cachePath, transcript, files, fileCount };
   }
   return tokens;
 }
