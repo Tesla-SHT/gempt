@@ -21,7 +21,7 @@ const access = { type: 'string', enum: ['change', 'inspect'], default: 'change',
 
 export const TOOLS = [
   tool('gpt_run',
-    "Run a paired coding CLI. Returns run_id, session_id and wait_command. Execute it via run_command(WaitMsBeforeAsync=500) for a compact receipt. Details: `gempt-wait --full <run_id>`. Use workspace='share' for parallel edits, session_id to resume.",
+    "Paired CLI returns run_id, session_id, wait_command. Use run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800) for a compact receipt. Full: `gempt-wait --full <run_id>`. workspace='share' for parallel edits, session_id to resume.",
     {
       goal: { type: 'string', description: 'Objective, constraints and checks.' },
       cwd: { type: 'string', description: 'Required if no host workspace root.' },

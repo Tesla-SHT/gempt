@@ -50,7 +50,7 @@ const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
   assert.equal(createHash('sha256').update(contract).digest('hex'), '37b6bce18c0151009905e186393bcd368726d3ae028e9cdae61a908172818baf');
-  const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500)', "workspace='share'", 'gempt-wait --full <run_id>'],
+  const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {
     for (const hint of hints[name] ?? []) assert.ok(description.includes(hint), `${name} missing ${hint}`);
@@ -235,7 +235,7 @@ test('Node hook emits entry banners and one user-only alert per context mileston
       assert.match(banner, /balanced\/delegate tasks.*gpt_run\(access="change", workspace="inherit"\).*investigates, edits and verifies/);
       assert.match(banner, /gpt_run\(access="inspect", workspace="inherit"\) only for purely read-only reviews or audits where no edits or test runs are expected/);
       assert.match(banner, /one worker through investigation, edits and tests.*2–3 workers only for independent parallel modules or a high-risk independent verifier/);
-      assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=600/);
+      assert.match(banner, /scout only for parallel forks.*@peer \[handoff\] on gpt_board.*NotificationTimeoutSeconds=1800/);
       if (expected === 'delegate') {
         assert.match(banner, /0 workspace reads, writes, or non-metadata commands per turn/);
       } else {
@@ -380,7 +380,7 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   set('balanced');
   assert.match(edit().reason, /unhealthy.*restart_server/);
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
-  assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+  assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
   assert.doesNotMatch(edit().reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
   assert.equal(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(15)).decision, 'allow');
   assert.match(edit(join(f.cwd, 'app.json'), 'line\n'.repeat(16)).reason, /Write Gate/);
@@ -398,7 +398,7 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   for (const profile of ['delegate', 'gpt', 'gpt_first']) {
     set(profile);
     const turn = { lastUserInput: profile };
-    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=600/);
+    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
     assert.doesNotMatch(edit(undefined, undefined, turn).reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
     assert.equal(allow('run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag' }, turn).decision, 'allow');
     for (const file of ['README.md', 'config.json', '.env', 'LICENSE']) assert.equal(edit(join(f.cwd, file), '', turn).decision, 'deny');
@@ -3289,6 +3289,29 @@ test('CLI prints exact usage and accepts status selectors and all reply forms', 
   assert.match(cli(['reply-tool', runId, 'call_a']).stderr, /Expected a reply body.*\nUsage: gempt reply-tool/);
   state(f, runId, { state: 'finished' });
   assert.match(cli(['reply-tool', runId, '--text', 'Late']).stderr, /no pending.*\nUsage: gempt reply-tool/);
+});
+
+test('ordinary wait exits for ready states and exited workers with default monitoring', async (t) => {
+  const f = fixture(t);
+  const waitScript = fileURLToPath(new URL('../core/wait.mjs', import.meta.url));
+  const cases = [
+    [{ state: 'finished' }, 'finished', 0],
+    [{ state: 'failed' }, 'failed', 1],
+    [{ state: 'interrupted' }, 'interrupted', 1],
+    [{ state: 'outcome_unknown', cli: 'codex', codex_thread_id: 'fixture-thread' }, 'outcome_unknown', 1],
+    [{ state: 'waiting_gemini' }, 'waiting_gemini', 0],
+    [{ source: 'magpie_exec', pid: 2147483000, cli: 'claude' }, 'failed', 1, 'worker_pid_exited'],
+  ];
+  await Promise.all(cases.map(async ([fields, expectedState, code, reason], index) => {
+    const id = String(index).repeat(32);
+    state(f, id, fields);
+    const result = await execFileAsync(process.execPath, [waitScript, id], { env: f.env, timeout: 4000 })
+      .then((output) => ({ ...output, code: 0 }), (error) => error);
+    assert.equal(result.code, code, `${expectedState}: ${result.stderr || result.message || ''}`);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.state, expectedState);
+    assert.equal(receipt.reason, reason);
+  }));
 });
 
 test('wait surfaces reply commands for a single run and returns early for pending asks in a batch', (t) => {
