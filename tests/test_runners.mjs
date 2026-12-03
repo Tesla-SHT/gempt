@@ -136,6 +136,34 @@ async function startMockGateway(t, models = ['codex/gpt-6.2-sol', 'claude/claude
   return `http://127.0.0.1:${server.address().port}`;
 }
 
+test('runner resolution probes only eligible candidates and observes live executable changes', (t) => {
+  const firstDir = makeTmp(t, 'gempt-runner-path-');
+  const secondDir = makeTmp(t, 'gempt-runner-path-');
+  const claude = makeFakeBin(firstDir, 'claude');
+  makeFakeBin(firstDir, 'gemini');
+  const otherClaude = makeFakeBin(secondDir, 'claude');
+  const env = { PATH: firstDir };
+  const cfg = { execution: { default_cli: 'auto' } };
+  const route = () => resolveRunnerId({ model: 'claude/sonnet', cfg, env, opts: { includeFallbackDirs: false } });
+  const unusedProbe = t.mock.method(getRunner('qoder'), 'detect');
+
+  assert.equal(route().path, claude);
+  env.PATH = secondDir;
+  assert.equal(route().path, otherClaude);
+  cfg.execution.cli_paths = { claude };
+  assert.equal(route().path, claude);
+  rmSync(claude);
+  assert.equal(route().path, otherClaude);
+  env.PATH = firstDir;
+  assert.equal(route().cli, 'gemini');
+  assert.equal(route().reason, 'priority_fallback');
+  makeFakeBin(firstDir, 'claude');
+  assert.equal(route().path, claude);
+  cfg.execution.default_cli = 'gemini';
+  assert.equal(route().cli, 'gemini');
+  assert.equal(unusedProbe.mock.callCount(), 0);
+});
+
 test('all 11 hcom-parity CLIs register, detect cross-platform, route by model affinity, and degrade gracefully with zero CLIs', (t) => {
   assert.deepEqual([...RUNNER_IDS], EXPECTED_11);
   assert.deepEqual([...CLI_CHOICES], ['auto', ...EXPECTED_11]);

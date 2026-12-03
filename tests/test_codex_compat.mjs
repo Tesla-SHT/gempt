@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -94,6 +94,26 @@ test('Windows npm shim identifies the native package even when the shim does not
   assert.match(detectCodexBinary(join(f.root, 'nope'), f.env).error, /nope.*not found/);
   assert.equal(detectCodexBinary(process.execPath, f.env).cli, '');
   assert.match(detectCodexBinary(process.execPath, f.env).error, /--ws-token-file/);
+});
+
+test('Codex capability probe detects a replacement with the same size and mtime', (t) => {
+  const f = setup(t);
+  const timestamp = new Date('2025-01-01T00:00:00Z');
+  utimesSync(f.executable, timestamp, timestamp);
+  const original = statSync(f.executable);
+  assert.equal(detectCodexBinary(f.executable, f.env).cli, realpathSync(f.executable));
+
+  const content = readFileSync(f.executable, 'utf8');
+  const replacement = join(f.root, 'replacement.mjs');
+  writeFileSync(replacement, content.replace('--ws-token-file', '--xx-token-file'), { mode: 0o755 });
+  utimesSync(replacement, timestamp, timestamp);
+  renameSync(replacement, f.executable);
+  const current = statSync(f.executable);
+  assert.equal(current.size, original.size);
+  assert.equal(current.mtimeMs, original.mtimeMs);
+  const detected = detectCodexBinary(f.executable, f.env);
+  assert.equal(detected.cli, '');
+  assert.match(detected.error, /--ws-token-file/);
 });
 
 function fakeChild() {

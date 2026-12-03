@@ -22,6 +22,7 @@ import { gzip } from 'node:zlib';
 import { withLockSync } from '../../core/state.mjs';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir, warmPageTelemetry } from './backend.mjs';
 import { createAppServerManager, resolveProxyTarget } from './app-server-manager.mjs';
+import { pidAlive } from './app-server-process.mjs';
 import { CACHE_PROXY_PATH, createThreadCacheKeys, PROXY_PATH, proxyCodexRequest } from './codex-proxy.mjs';
 import { dispatchPageApi } from './page-api.mjs';
 import { readPageAsset } from './page-assets.mjs';
@@ -51,10 +52,6 @@ const PKG = (() => {
 })();
 
 const BUILD_ID = `${PKG.version || '0.11.2'}-${Math.trunc(statSync(THIS_FILE).mtimeMs)}`;
-const pidAlive = (pid) => {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
-};
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 function readJsonBody(req, maxBytes = MAX_POST_BYTES) {
   return new Promise((resolveBody, rejectBody) => {

@@ -77,7 +77,14 @@ export async function launchDetached(bin, args, options) {
 
 export function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+  try { process.kill(pid, 0); } catch (err) { if (err.code !== 'EPERM') return false; }
+  if (process.platform === 'linux') {
+    let stat;
+    try { stat = readFileSync('/proc/' + pid + '/stat', 'utf8'); } catch { return true; }
+    const commEnd = stat.lastIndexOf(')');
+    if (commEnd >= 0 && /^ [ZXx] /.test(stat.slice(commEnd + 1))) return false;
+  }
+  return true;
 }
 
 export async function matchesAppServerProcess(pid, marker) {

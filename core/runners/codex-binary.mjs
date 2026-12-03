@@ -51,8 +51,10 @@ function inspectCli(cli, options) {
   const { env, platform } = options;
   const bin = codexBinary(cli, env, platform);
   const stat = statSync(bin);
+  const fingerprint = JSON.stringify([stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size,
+    platform, env.PATH || env.Path || '']);
   const cached = metadata.get(bin);
-  if (cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  if (cached?.fingerprint === fingerprint) return cached.result;
   const launch = resolveCodexInvocation(bin, env, platform);
   const home = mkdtempSync(join(tmpdir(), 'gempt-codex-probe-'));
   try {
@@ -74,7 +76,7 @@ function inspectCli(cli, options) {
       error = 'Codex app-server must support ' + flags.join(', ');
     }
     const result = { path: bin, mtimeMs: stat.mtimeMs, size: stat.size, version, error };
-    metadata.set(bin, result);
+    metadata.set(bin, { fingerprint, result });
     return result;
   } finally { rmSync(home, { recursive: true, force: true }); }
 }

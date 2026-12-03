@@ -116,25 +116,27 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
     };
   }
 
-  const detected = detectAvailableRunners(cfg, env, opts);
-  const installed = detected.filter((entry) => entry.available);
-  if (!installed.length) {
-    return buildZeroCliError(detected);
+  const preferred = getRunner(preferredRunnerForModel(model));
+  const pinnedAffinity = Boolean(modelAffinity(model));
+  const inspect = access === 'inspect' || sandbox === 'read-only';
+  let first;
+  let selected;
+  for (const runner of [preferred, ...ALL_RUNNERS.filter(runner => runner !== preferred)]) {
+    const info = detectRunner(runner, cfg, env, opts);
+    if (!info.available) continue;
+    first ??= info;
+    if (inspect && info.capabilities.readOnly === 'none' && !(runner === preferred && pinnedAffinity)) continue;
+    selected = info;
+    break;
   }
-
-  const preferred = preferredRunnerForModel(model);
-  const matched = installed.find((entry) => entry.id === preferred);
-  const first = matched || installed[0];
-  const pinnedAffinity = matched && modelAffinity(model);
-  const preferReadOnly = !pinnedAffinity && (access === 'inspect' || sandbox === 'read-only')
-    && first.capabilities.readOnly === 'none';
-  const fallback = (preferReadOnly && installed.find((info) => info.capabilities.readOnly !== 'none')) || first;
+  if (!first) return buildZeroCliError();
+  selected ??= first;
   return {
     ok: true,
-    cli: fallback.id,
-    runner: getRunner(fallback.id),
-    path: fallback.path,
-    reason: fallback !== first ? 'read_only_fallback' : matched ? 'model_affinity' : 'priority_fallback',
-    info: fallback,
+    cli: selected.id,
+    runner: getRunner(selected.id),
+    path: selected.path,
+    reason: selected !== first ? 'read_only_fallback' : selected.id === preferred.id ? 'model_affinity' : 'priority_fallback',
+    info: selected,
   };
 }

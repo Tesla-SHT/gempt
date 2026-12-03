@@ -4,7 +4,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { serveAppServerSocket, threadFixture } from './app-server-fixture.mjs';
 import { once } from 'node:events';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+import fs, { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -1971,6 +1971,32 @@ test('automatic exec continuation matches host, directory, CLI and model, honors
   assert.notEqual((await run({ cli: 'codex' })).session_id, next.session_id);
 });
 
+test('Linux worker liveness reads the process state after the entire comm', { skip: process.platform !== 'linux' }, (t) => {
+  const path = '/proc/' + process.pid + '/stat';
+  const originalRead = fs.readFileSync;
+  let stat;
+  const mockRead = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file !== path) return originalRead(file, ...args);
+    if (stat instanceof Error) throw stat;
+    return stat;
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const state of ['R', 'S', 'Z', 'X', 'x']) {
+      stat = process.pid + ' (name) Z ( more)) ' + state + ' 1 2 3';
+      assert.equal(pidAlive(process.pid), !['Z', 'X', 'x'].includes(state), state);
+    }
+    stat = 'malformed';
+    assert.equal(pidAlive(process.pid), true);
+    stat = Object.assign(new Error('procfs not readable'), { code: 'EACCES' });
+    assert.equal(pidAlive(process.pid), true);
+    assert.equal(pidAlive(0), false);
+  } finally {
+    mockRead.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('Codex warm reuse prefers the latest request context and recovers legacy usage conservatively', async (t) => {
   const f = fixture(t);
   const controls = {};
@@ -1995,12 +2021,29 @@ test('Codex warm reuse prefers the latest request context and recovers legacy us
     if (!keepJournal) rmSync(join(runDirectory(record.run_id, f.sessionsDir), 'events.jsonl'));
   };
 
-  const warm = await run('warm-small', [{ total: usage(400_000, 3_000), last: usage(127_000, 1_000) }, small]);
+  const toolRun = async (goal, access, host_conversation_id, samples) => {
+    controls.usage = samples;
+    const response = await handleTool('gpt_run', { goal, access, host_conversation_id, cwd: f.cwd,
+      workspace: 'inherit', cli: 'codex', wait_sec: 5 }, f.env, f);
+    const receipt = JSON.parse(response.content[0].text);
+    assert.equal(receipt.state, 'finished', receipt.error);
+    return readRun(receipt.run_id, f.sessionsDir);
+  };
+  const warm = await toolRun('Inspect the discount bug', 'inspect', 'warm-small', [
+    { total: usage(400_000, 3_000), last: usage(127_000, 1_000) }, small,
+  ]);
   assert.equal(warm.progress.context_tokens, 45_000);
   assert.equal(warm.result.usage.input_tokens, 500_000);
+  assert.equal(warm.sandbox, 'read-only');
   const session = JSON.parse(readFileSync(join(f.sessionsDir, `${warm.session_id}.json`), 'utf8'));
   assert.equal(Object.values(session.turn_details).at(-1).context_tokens, 45_000);
-  assert.equal((await run('warm-small', [small])).session_id, warm.session_id);
+  const followup = await toolRun('Fix the discount bug', 'change', 'warm-small', [small]);
+  assert.equal(followup.session_id, warm.session_id);
+  assert.equal(followup.codex_thread_id, warm.codex_thread_id);
+  assert.equal(followup.sandbox, 'workspace-write');
+  const unrelated = await toolRun('Add a formatter', 'change', 'different-host', [small]);
+  assert.notEqual(unrelated.session_id, warm.session_id);
+  assert.notEqual(unrelated.codex_thread_id, warm.codex_thread_id);
 
   const oversized = await run('warm-large', [small, large]);
   assert.equal(oversized.progress.context_tokens, 121_000);

@@ -363,7 +363,10 @@ function updateTurn(state, payload, event, promptHash) {
 }
 
 async function healthy(family, cfg) {
-  const { resolveRunnerId } = await import(`${runtime}core/runners/registry.mjs`);
+  const [{ resolveRunnerId }, { pidAlive }] = await Promise.all([
+    import(`${runtime}core/runners/registry.mjs`),
+    import(`${runtime}magpie_plugin/lib/app-server-process.mjs`),
+  ]);
 
   const policy = cfg?.routing_policy;
   const pairing = policy?.pairings?.[family];
@@ -380,8 +383,7 @@ async function healthy(family, cfg) {
       return false;
     }
     const pid = Math.trunc(Number(state?.pid));
-    if (state?.status !== 'running' || state.healthy === false || !state.ws_url || !(pid > 0)) return false;
-    try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
+    if (state?.status !== 'running' || state.healthy === false || !state.ws_url || !pidAlive(pid)) return false;
   }
   try {
     return withRunReceipts(resolveSessionsDir(), (scan, read) => {
