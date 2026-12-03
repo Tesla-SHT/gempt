@@ -29,20 +29,21 @@ function freshToolContext(context, now) {
     && age >= 0 && age < TOOL_CWD_TTL_MS;
 }
 
-export function readHostContext(config, cwd) {
+export function readHostContext(config, cwd, { preferToolCwd = false } = {}) {
   try {
     const data = JSON.parse(readFileSync(contextPath(config), 'utf8'));
     if (!isObject(data)) return {};
     const key = workspaceKey(cwd);
     if (!key) return data;
+    const binding = data.by_tool_cwd?.[key];
+    const toolContext = freshToolContext(binding, Date.now()) && !data.subagent_conversations?.includes(binding.conversation_id)
+      ? binding : null;
+    if (preferToolCwd && toolContext) return toolContext;
     const indexed = Object.entries(data.by_workspace || {})
       .filter(([root, context]) => isObject(context) && withinPath(key, root))
       .sort(([left], [right]) => right.length - left.length)[0]?.[1];
     if (indexed) return indexed;
-    const binding = data.by_tool_cwd?.[key];
-    if (freshToolContext(binding, Date.now()) && !data.subagent_conversations?.includes(binding.conversation_id)) {
-      return binding;
-    }
+    if (toolContext) return toolContext;
     const roots = Array.isArray(data.workspace_paths) ? data.workspace_paths.map(workspaceKey).filter(Boolean) : [];
     if (roots.some((root) => withinPath(key, root))) return data;
     return !roots.length && !Object.keys(data.by_workspace || {}).length ? data : {};

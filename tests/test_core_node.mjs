@@ -19,10 +19,11 @@ import { runInNewContext } from 'node:vm';
 import { installAgy, resolveNodeExecutable, stagePluginBundle, syncInPlace, validatePluginBundle } from '../core/agy-install.mjs';
 import { hookStatePath, buildTierView, GEMPT_VERSION, setEffortSettings } from '../core/config.mjs';
 import { assertSafeOutDir } from '../scripts/build-agy-plugin.mjs';
-import { contextPath, readHostContext, updateHostContext } from '../core/host-context.mjs';
+import { bindToolCwd, contextPath, readHostContext, updateHostContext } from '../core/host-context.mjs';
 import { handleSwarmAction, handleBoardAction } from '../core/swarm-engine.mjs';
 import { ensureSwarm, getRunLineage, getWorker, postBoardMessage, readBoardMessages, upsertWorker } from '../core/swarm-bus.mjs';
 import { runLiveOperation, runSummary, workspaceRun } from '../core/live-service.mjs';
+import { runSwarmOperation } from '../core/swarm-service.mjs';
 import { handleTool, TOOLS } from '../core/mcp-server.mjs';
 import { buildWaitCommand, compactRunReceipt, dispatchRun, interruptRun, isRecentUnconfirmedRun, listActiveRoster, readRun,
   reconcileRunState, replyToolCall, runDirectory, runWithinRoot, saveRun, steerRun, waitForRun, waitForRuns } from '../core/runs.mjs';
@@ -4529,11 +4530,21 @@ test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage an
   const { readHostFreshRatio } = await import('../core/host-fresh.mjs');
   const { waitForChildren } = await import('../core/wait.mjs');
   const cfg = JSON.parse(readFileSync(f.configPath));
-  cfg.routing_policy.work_split = 'autopilot';
+  cfg.routing_policy.work_split = 'gemini';
   writeFileSync(f.configPath, JSON.stringify(cfg));
   const host = 'lead-integration';
-  const request = { cwd: f.cwd, host_conversation_id: host, cli: 'codex', goal: 'Hold this turn as lead', access: 'inspect' };
+  const mode = work_split => updateSettings({ work_split }, { ...f, conversationId: host, scope: 'conversation' });
+  assert.equal((await mode('delegate')).ok, true);
+  await updateHostContext('other-chat-in-the-workspace', [f.cwd], f);
+  await bindToolCwd(host, f.cwd, f);
+  const request = { cwd: f.cwd, cli: 'codex', goal: 'Hold this turn as lead', access: 'inspect' };
   const tool = async (name, args) => JSON.parse((await handleTool(name, args, f.env, f)).content[0].text);
+  const delegated = await tool('gpt_run', { ...request, goal: 'Finish the delegate turn' });
+  assert.equal(delegated.work_split, 'delegate');
+  assert.equal(delegated.swarm_id, undefined);
+  const finished = await waitForRun(delegated.run_id, { ...f, timeoutSec: 10 });
+  assert.equal(finished.state, 'finished', finished.error);
+  assert.equal((await mode('autopilot')).ok, true);
   await assert.rejects(tool('gpt_swarm', { action: 'add', name: 'direct', brief: 'Review', cwd: f.cwd, host_conversation_id: host }), /lead manages/);
   const attempts = await Promise.allSettled([tool('gpt_run', request), tool('gpt_run', request)]);
   assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled').length, 1);
@@ -4541,8 +4552,13 @@ test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage an
   const lead = attempts.find((attempt) => attempt.status === 'fulfilled').value;
   const running = async (id) => until(() => { const run = readRun(id, f.sessionsDir); return run.turn_id && run; });
   const parent = await running(lead.run_id);
+  assert.deepEqual([parent.work_split, parent.host_conversation_id, parent.policy_conversation_id], ['autopilot', host, host]);
+  assert.equal(parent.session_id, finished.session_id);
+  assert.notEqual(parent.codex_thread_id, finished.codex_thread_id);
+  const leadTools = packets.findLast(({ method }) => method === 'thread/start').params.dynamicTools.map(({ name }) => name);
+  assert.ok(leadTools.includes('board_swarm') && leadTools.includes('board_join'));
   assert.deepEqual([parent.swarm_id, parent.parent_run_id, parent.root_run_id, parent.actor, parent.depth], [lead.swarm_id, null, lead.run_id, 'lead', 0]);
-  const prompt = packets.find(({ method }) => method === 'turn/start').params.input[0].text;
+  const prompt = packets.findLast(({ method }) => method === 'turn/start').params.input[0].text;
   assert.match(prompt, /You are the GPT lead/);
   const context = /--worker-context "([^"]+)"/.exec(prompt)[1];
   const boardCli = async (args, path = context) => {
@@ -4562,6 +4578,17 @@ test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage an
   await until(async () => (await getWorker(lead.swarm_id, 'scout', f)).state === 'waiting');
   assert.deepEqual([read.parent_run_id, read.root_run_id, read.depth, read.access, read.sandbox, read.network_access, read.host_conversation_id],
     [lead.run_id, lead.run_id, 1, 'inspect', 'read-only', false, host]);
+  const scoped = await runSwarmOperation('snapshot', { scope: 'session' }, { ...f, conversationId: host, root: f.cwd });
+  assert.equal(scoped.swarm_id, lead.swarm_id);
+  assert.equal(scoped.title, parent.title);
+  assert.deepEqual(scoped.swarms.find(({ id }) => id === lead.swarm_id).cwd, f.cwd);
+  const scoutMember = scoped.members.find(({ run_id }) => run_id === scoutId);
+  assert.deepEqual([scoutMember.parent_run_id, scoutMember.root_run_id, scoutMember.depth, scoutMember.state],
+    [lead.run_id, lead.run_id, 1, 'waiting']);
+  assert.equal(scoutMember.telemetry.usage.input_tokens, usage.inputTokens);
+  assert.ok(scoped.messages.some(({ text }) => text.includes('Inspect the implementation')));
+  const unrelated = await runSwarmOperation('snapshot', { scope: 'session' }, { ...f, conversationId: 'unrelated' });
+  assert.equal(unrelated.empty, true);
   const lineage = getRunLineage(scoutId, f);
   assert.deepEqual([lineage.parent_run_id, lineage.root_run_id, lineage.parent_worker], [lead.run_id, lead.run_id, 'lead']);
   const joined = await boardCli(['join']);
@@ -4585,13 +4612,14 @@ test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage an
   assert.equal(rootTotals.helpers, 3);
   assert.equal(rootTotals.fresh_tokens, 32_000);
   const ratio = readHostFreshRatio(host, { ...f, profile: 'autopilot' });
-  assert.equal(ratio.gpt_fresh_tokens, 32_000);
+  assert.equal(ratio.gpt_fresh_tokens, 40_000);
   assert.equal(readHostFreshRatio('unrelated', f).gpt_fresh_tokens, 0);
   assert.equal((await getWorker(lead.swarm_id, 'worker-one', f)).state, 'killed');
   assert.equal((await getWorker(lead.swarm_id, 'scout', f)).state, 'stopped');
   assert.equal((await waitForChildren(lead.run_id, f)).state, 'incomplete');
   await assert.rejects(boardCli(['roster']), /no longer active/);
 
+  assert.equal((await updateSettings({ work_split: 'autopilot' }, { ...f, conversationId: 'lead-abnormal-exit', scope: 'conversation' })).ok, true);
   const crash = await tool('gpt_run', { ...request, host_conversation_id: 'lead-abnormal-exit' });
   const doomed = await running(crash.run_id);
   const helper = await board('board_swarm', addArgs('orphan-check', 'Hold this turn'), doomed);

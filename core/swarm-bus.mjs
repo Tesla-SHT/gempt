@@ -1223,8 +1223,11 @@ function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () =>
     .map(({ swarm_id, name }) => [swarm_id, name]) : []);
   const membership = (swarm) => memberNames.get(swarm.id);
   const visible = scope === 'session' ? swarms.filter((swarm) => owned(swarm) || membership(swarm)) : swarms;
+  const activeLead = (swarm) => swarm.id.startsWith('lead-') && swarm.counts?.active > 0;
   const chosen = swarmId ? visible.find((swarm) => swarm.id === swarmId)
-    : visible.find(owned) || visible.find(membership) || (scope === 'all' ? visible[0] : null);
+    : visible.find((swarm) => owned(swarm) && activeLead(swarm))
+      || visible.find(owned) || visible.find(membership)
+      || (scope === 'all' ? visible.find(activeLead) || visible[0] : null);
   if (!chosen) return { swarms: visible, forbidden: !!swarmId && swarms.every((swarm) => swarm.id !== swarmId)
     && !!conn.get('SELECT 1 FROM swarms WHERE id = ?', swarmId) };
   const roster = conn.all('SELECT * FROM roster WHERE swarm_id = ? ORDER BY name', chosen.id).map(formatWorker);

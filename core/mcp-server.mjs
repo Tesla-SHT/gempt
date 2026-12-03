@@ -7,7 +7,7 @@ import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, get
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
-import { ACTIVE_STATES, buildWaitCommand, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
+import { ACTIVE_STATES, buildWaitCommand, checkRunPolicy, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
 import { isPlainObject, lockStaleMsForBudget, parseToolArguments, resolvePath, validateSessionId, withLock } from './state.mjs';
 import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './swarm-engine.mjs';
 import { getSwarmOverview } from './swarm-bus.mjs';
@@ -72,14 +72,13 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
     root: env.GEMPT_WORKSPACE_ROOT?.trim() ? resolvePath(env.GEMPT_WORKSPACE_ROOT.trim()) : null, env,
     magpieConfigDir: env.MAGPIE_CONFIG_DIR, ...overrides,
   };
-  const prior = args.session_id && ['gpt_run', 'gpt_ask'].includes(name)
-    ? readJsonSafe(join(options.sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
-  const policyHost = sessionPolicyHost(args, prior);
-  const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
-  const workSplit = getWorkSplit(cfg);
-  const policyCheck = checkWorkSplitDispatch(workSplit, name, args, { bypass: workSplitBypass(options.configPath, policyHost) });
-  if (name !== 'gpt_swarm' && !policyCheck.allowed) throw new Error(policyCheck.reason);
-  if (name === 'gpt_ctl') return control(args, options);
+  if (name === 'gpt_ctl') {
+    const policyHost = sessionPolicyHost(args);
+    const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
+    const policyCheck = checkWorkSplitDispatch(getWorkSplit(cfg), name, args);
+    if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+    return control(args, options);
+  }
   if (name === 'gpt_swarm') {
     const data = await handleSwarmAction(args, {
       ...options,
@@ -104,12 +103,21 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
     return textResult(board);
   }
   if (!['gpt_run', 'gpt_ask'].includes(name)) throw new Error(`Unknown tool: ${name}`);
-  const goal = String(args.goal || '').trim();
-  if (!goal) throw new Error('`goal` is required.');
   const cwd = options.root && (args.cwd == null || typeof args.cwd === 'string')
     ? resolve(options.root, args.cwd?.trim() || '.') : typeof args.cwd === 'string' ? args.cwd.trim() : args.cwd;
   const sessionId = String(args.session_id || '').trim();
+  if (name === 'gpt_run') {
+    const gate = checkRunPolicy({ ...args, cwd, session_id: sessionId }, options);
+    if (!gate.allowed) throw new Error(gate.reason);
+  }
+  const goal = String(args.goal || '').trim();
+  if (!goal) throw new Error('`goal` is required.');
   if (name === 'gpt_ask') {
+    const prior = sessionId ? readJsonSafe(join(options.sessionsDir, `${validateSessionId(sessionId)}.json`)) : null;
+    const policyHost = sessionPolicyHost(args, prior);
+    const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
+    const policyCheck = checkWorkSplitDispatch(getWorkSplit(cfg), name, args, { bypass: workSplitBypass(options.configPath, policyHost) });
+    if (!policyCheck.allowed) throw new Error(policyCheck.reason);
     const context = readHostContext(options.configPath, cwd);
     const hostId = args.host_conversation_id || prior?.host_conversation_id || context.conversation_id;
     const family = args.gemini_family || (!policyHost || policyHost === context.conversation_id ? context.gemini_family : undefined);
@@ -154,7 +162,7 @@ export async function handleTool(name, args, env = process.env, overrides = {}, 
   if (ACTIVE_STATES.has(res.state)) {
     const wait = buildWaitCommand(res.run_id, options);
     if (res.state === 'waiting_gemini') return textResult({ ...compactRunReceipt(res), wait_command: wait }, launcherResult(false));
-    return textResult({ run_id: res.run_id, session_id: res.session_id, state: res.state, wait_command: wait,
+    return textResult({ run_id: res.run_id, session_id: res.session_id, state: res.state, work_split: res.work_split, wait_command: wait,
       ...(res.gpt_lead && { swarm_id: res.swarm_id, root_run_id: res.root_run_id, actor: res.actor }),
       execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline,
       ...(res.cli ? { cli: res.cli } : {}),

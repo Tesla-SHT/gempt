@@ -87,6 +87,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   let usageBaseline;
   let boardToolErrors = 0;
   let lastWrite = 0;
+  let usageFlush;
   let client;
   let acceptTurn = false;
   let observedTurnId;
@@ -153,11 +154,14 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   }
 
   const save = (force = false) => {
-    if (force || Date.now() - lastWrite >= 500) {
-      lastWrite = Date.now();
-      progress.updated_at = new Date(lastWrite).toISOString();
-      saveRun(runFile, { ...record, session_id: sessionId, progress });
-    }
+    const now = Date.now();
+    if (!force && now - lastWrite < 500) return false;
+    clearTimeout(usageFlush);
+    usageFlush = undefined;
+    lastWrite = now;
+    progress.updated_at = new Date(now).toISOString();
+    saveRun(runFile, { ...record, session_id: sessionId, progress });
+    return true;
   };
   const identity = (id, turnId = progress.turn_id) => {
     if (id === record.native_session_id && turnId === progress.turn_id) return;
@@ -348,7 +352,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       }
       case 'thread/tokenUsage/updated': {
         progress.token_usage = usage;
-        save();
+        if (!save() && !usageFlush) usageFlush = setTimeout(() => save(true), 500 - (Date.now() - lastWrite));
         break;
       }
     }
@@ -547,6 +551,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     throw err;
   } finally {
     clearInterval(poll);
+    clearTimeout(usageFlush);
     cancelTimeout?.();
     client?.close();
     if (swarmHooks.length) await Promise.allSettled([...swarmHooks]);

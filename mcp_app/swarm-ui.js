@@ -516,7 +516,11 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     const li = node("li", "", "swarm-worker-row");
     li.dataset.worker = worker.name;
     li.dataset.state = worker.state || "";
-    if (worker.parent_run_id) li.dataset.helper = "true";
+    if (worker.run_id) li.dataset.runId = worker.run_id;
+    if (worker.parent_run_id) {
+      li.dataset.helper = "true";
+      li.dataset.parentRunId = worker.parent_run_id;
+    }
 
     const main = node("div", "", "swarm-worker-main");
     const top = node("div", "", "swarm-worker-top");
@@ -886,8 +890,14 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         const ul = node("ul", "", "swarm-worker-list");
         for (const worker of orderRunFamily(group.workers)) {
           const row = node("li", "", "sw-thread-member");
-          if (worker.parent_run_id) row.dataset.helper = "true";
+          if (worker.run_id) row.dataset.runId = worker.run_id;
+          if (worker.parent_run_id) {
+            row.dataset.helper = "true";
+            row.dataset.parentRunId = worker.parent_run_id;
+          }
           const status = node("span", "", "swarm-dot"); status.dataset.state = worker.state;
+          status.title = tr(WORKER_STATUS_LABELS[worker.state] || "未知");
+          status.setAttribute("aria-label", status.title);
           row.append(status);
           const jump = memberJump(worker);
           if (worker.origin && jump) {
@@ -1268,7 +1278,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     if (!silent && !listLoaded) { loading = true; render(); }
     let needsRender = true;
     try {
-      const requested = linkedSwarmId || selectedSwarmId;
+      const requested = linkedSwarmId;
       const result = await read("snapshot", snapshotQuery({
         swarmId: requested, scope, cursor: forceBoard ? null : cursor,
       }));
@@ -1757,7 +1767,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   $("swarm-picker")?.addEventListener("change", (event) => {
     const next = event.target.value || null;
     if (next && next !== selectedSwarmId) {
-      linkedSwarmId = null;
+      linkedSwarmId = next;
       selectedSwarmId = next;
       overview = null;
       editingTitle = false;
@@ -1920,7 +1930,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     setActive(isActive, { swarmId } = {}) {
       active = Boolean(isActive);
       if (!active) { stopReplay(); removeNarratorFrame(); }
-      if (swarmId && swarmId !== selectedSwarmId && swarmId !== linkedSwarmId) {
+      if (swarmId && swarmId !== linkedSwarmId) {
         linkedSwarmId = swarmId;
         selectedSwarmId = swarmId;
         overview = null;

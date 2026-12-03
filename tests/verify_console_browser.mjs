@@ -9,10 +9,11 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { serveAppServerSocket } from './app-server-fixture.mjs';
+import { serveAppServerSocket, threadFixture } from './app-server-fixture.mjs';
+import { handleTool } from '../core/mcp-server.mjs';
 import { updateHostContext } from '../core/host-context.mjs';
 import { publishNarratorView } from '../core/swarm-narrator.mjs';
-import { runDirectory, saveRun } from '../core/runs.mjs';
+import { readRun, runDirectory, saveRun, waitForRun } from '../core/runs.mjs';
 import { resolvePath } from '../core/state.mjs';
 import { ensureSwarm, postBoardMessage, setSwarmPlan, upsertWorker } from '../core/swarm-bus.mjs';
 import { updateSettings } from '../magpie_plugin/lib/backend.mjs';
@@ -21,7 +22,7 @@ import { startServer } from '../magpie_plugin/lib/server.mjs';
 const narrow = process.argv.includes('--narrow');
 const output = process.env.GEMPT_VERIFY_DIR || join(tmpdir(), 'gempt-v0110-verify');
 const root = mkdtempSync(join(tmpdir(), 'gempt-verify-'));
-const configPath = join(root, 'config.json');
+const configPath = join(root, 'settings', 'config.json');
 const sessionsDir = join(root, 'sessions');
 const magpieConfigDir = join(root, 'magpie');
 const brainDir = join(root, 'brain');
@@ -50,6 +51,9 @@ let blockedSidecarScript = false;
 let omitSidecarSettingsKey = false;
 const controlPackets = [];
 const controlSockets = new Set();
+const openThread = threadFixture();
+const liveTurns = new Map();
+let toolSerial = 0;
 const codexToken = 'browser-codex-fixture';
 const priorRunId = 'd'.repeat(32);
 const swarmWorkerRunId = 'f'.repeat(32);
@@ -151,16 +155,47 @@ backend.on('upgrade', (req, socket) => {
   assert.equal(req.headers.authorization, 'Bearer ' + codexToken);
   controlSockets.add(socket);
   socket.on('close', () => controlSockets.delete(socket));
-  serveAppServerSocket(req, socket, ({ id, method, params }, send) => {
+  const toolReplies = new Map();
+  serveAppServerSocket(req, socket, ({ id, method, params, result }, send) => {
+    if (!method && toolReplies.has(id)) {
+      toolReplies.get(id)(result);
+      toolReplies.delete(id);
+      return;
+    }
     if (method === 'initialized') return;
     if (method !== 'initialize') controlPackets.push({ method, params });
+    if (['thread/start', 'thread/resume'].includes(method)) return send({ id, result: openThread(method, params) });
+    if (method === 'turn/start') {
+      const { threadId } = params;
+      const turnId = 'live-' + threadId;
+      const event = (method, params) => send({ method, params: { threadId, turnId, ...params } });
+      const usage = { inputTokens: 3600, cachedInputTokens: 600, outputTokens: 200, totalTokens: 3800 };
+      liveTurns.set(threadId, {
+        finish() {
+          event('item/completed', { item: { id: 'live-answer', type: 'agentMessage', text: 'Collaboration verified.' } });
+          event('turn/completed', { turn: { id: turnId, status: 'completed' } });
+          liveTurns.delete(threadId);
+        },
+        call(tool, args) {
+          const callId = 'browser-tool-' + ++toolSerial;
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('Codex Board tool did not reply: ' + tool)), 10_000);
+            toolReplies.set(callId, (result) => { clearTimeout(timer); resolve(result); });
+            send({ id: callId, method: 'item/tool/call', params: { threadId, turnId, callId, tool, arguments: args } });
+          });
+        },
+      });
+      event('turn/started', { turn: { id: turnId, status: 'inProgress' } });
+      event('thread/tokenUsage/updated', { tokenUsage: { total: usage, last: usage } });
+      return send({ id, result: { turn: { id: turnId } } });
+    }
     send({ id, result: {} });
   });
 });
 
 function seed(url) {
   const brain = join(brainDir, host, '.system_generated', 'logs');
-  for (const path of [sessionsDir, magpieConfigDir, cwd, brain, output]) mkdirSync(path, { recursive: true });
+  for (const path of [dirname(configPath), sessionsDir, magpieConfigDir, cwd, brain, output]) mkdirSync(path, { recursive: true });
   writeFileSync(configPath, JSON.stringify({
     version: 1, magpie: { base_url: url }, ui: { language: 'zh' },
     codex: { default_sandbox: 'workspace-write', timeout_sec: 3600 },
@@ -1065,6 +1100,89 @@ console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { pro
   await open(url + magpiePrefix + '/?theme=dark', 900, 820, false);
   await until(() => evaluate("return $('magpie-status')?.dataset.state === 'online' && !$('token-ratio-card')?.hidden;"), 'Magpie Console through a prefix');
   await saveTimeout(3600);
+
+  await open(url + '/native-host', 460, 820, true);
+  await click('tab-swarm');
+  await until(() => evaluate("return !$('swarm-panel').hidden && $('swarm-title').textContent === 'Swarm 工作台验收';"), 'existing native Swarm before dispatch');
+  const runnerEnv = { ...env, GEMPT_APP_SERVER_STATE: join(root, 'browser-dispatch-app-server.json') };
+  writeFileSync(runnerEnv.GEMPT_APP_SERVER_STATE, JSON.stringify({ status: 'running', pid: process.pid,
+    ws_url: url.replace('http:', 'ws:') + '/codex', auth_header: 'Authorization', auth_token: codexToken, gateway_url: url }));
+  for (const id of [runId, swarmWorkerRunId]) {
+    const record = readRun(id, sessionsDir, { readonly: true });
+    saveRun(join(runDirectory(id, sessionsDir), 'state.json'), { ...record, state: 'finished',
+      pending_tool_call: null, finished_at: new Date().toISOString() });
+  }
+  const mode = work_split => updateSettings({ work_split }, { configPath, scope: 'conversation', conversationId: host });
+  assert.equal((await mode('delegate')).ok, true);
+  const dispatch = async (goal, title) => JSON.parse((await handleTool('gpt_run', { goal, title, cwd, cli: 'codex',
+    access: 'inspect', host_conversation_id: host }, runnerEnv, { configPath, sessionsDir })).content[0].text);
+  const running = async receipt => {
+    let run;
+    try {
+      return await until(() => {
+        run = readRun(receipt.run_id, sessionsDir);
+        assert.equal(['queued', 'running'].includes(run.state), true, run.error || run.state);
+        const threadId = run.runner_session_id || run.codex_thread_id || run.progress?.thread_id;
+        return run.turn_id && liveTurns.has(threadId) && { ...run, runner_session_id: threadId };
+      }, 'Codex turn ' + receipt.run_id);
+    } catch (error) {
+      throw new Error(error.message + ' · ' + JSON.stringify({ state: run?.state, turn: run?.turn_id,
+        thread: run?.runner_session_id, transport: run?.transport, phase: run?.progress?.phase,
+        fixtureThreads: [...liveTurns.keys()], packets: controlPackets.slice(-8).map(({ method }) => method) }), { cause: error });
+    }
+  };
+  const delegated = await dispatch('Exercise the delegate route', 'Delegate before switch');
+  assert.equal(delegated.work_split, 'delegate');
+  const delegateThread = (await running(delegated)).runner_session_id;
+  liveTurns.get(delegateThread).finish();
+  assert.equal((await waitForRun(delegated.run_id, { configPath, sessionsDir, env, timeoutSec: 10 })).state, 'finished');
+  assert.equal((await mode('autopilot')).ok, true);
+  const lead = await dispatch('Coordinate a browser verification', 'Live GPT collaboration');
+  assert.equal(lead.work_split, 'autopilot');
+  const parent = await running(lead);
+  assert.equal(parent.session_id, delegated.session_id);
+  assert.notEqual(parent.runner_session_id, delegateThread);
+  assert.equal(parent.board_tool_mode, 'dynamic');
+  await until(() => evaluate("return $('swarm-title').textContent === 'Live GPT collaboration';"), 'native panel follows newly started lead');
+  const board = async (run, name, args) => {
+    const result = await liveTurns.get(run.runner_session_id).call(name, args);
+    assert.equal(result?.success, true, result?.contentItems?.[0]?.text);
+    return JSON.parse(result.contentItems[0].text);
+  };
+  const added = await board(parent, 'board_swarm', { action: 'add', name: 'browser-scout', brief: 'Verify the sidebar rendering', access: 'inspect' });
+  const helper = await running(added.workers[0]);
+  const verifyRows = () => evaluate(`const lead = document.querySelector('#swarm-threads [data-run-id="${parent.run_id}"]');
+    const child = lead?.nextElementSibling;
+    return lead?.checkVisibility() && child?.checkVisibility() && child.dataset.runId === '${helper.run_id}'
+      && child.dataset.parentRunId === '${parent.run_id}' && child.dataset.helper === 'true'
+      && child.getBoundingClientRect().left > lead.getBoundingClientRect().left
+      && [lead, child].every(row => row.querySelector('.swarm-dot').dataset.state === 'working')
+      && lead.textContent.includes('6,400') && child.textContent.includes('16');`);
+  await until(verifyRows, 'native 460px GPT lead and helper appear during polling with usage and status').catch(async (error) => {
+    await shot('autopilot-native-460-failure');
+    const rows = await evaluate(`return [...document.querySelectorAll('#swarm-threads .sw-thread-member')].map(row => ({
+      run: row.dataset.runId, parent: row.dataset.parentRunId, text: row.textContent, state: row.querySelector('.swarm-dot')?.dataset.state,
+      left: row.getBoundingClientRect().left, visible: row.checkVisibility(),
+    }));`);
+    throw new Error(error.message + ' · ' + JSON.stringify(rows), { cause: error });
+  });
+  await shot('autopilot-native-460');
+  await click('swarm-subtab-board');
+  await board(helper, 'board_post', { text: '@lead Native live board verified' });
+  await until(() => evaluate("return $('swarm-board-feed').textContent.includes('Native live board verified');"), 'native Board message appears during polling');
+  await open(standaloneUrl, 1440, 900, false);
+  await click('tab-swarm');
+  await until(verifyRows, 'Magpie 1440px GPT lead and helper with usage and status');
+  await shot('autopilot-magpie-1440');
+  await click('swarm-subtab-board');
+  await board(helper, 'board_post', { text: '@lead Magpie live board verified' });
+  await until(() => evaluate("return $('swarm-board-feed').textContent.includes('Magpie live board verified');"), 'Magpie Board message appears during polling');
+  await shot('autopilot-magpie-board');
+  for (const run of [helper, parent]) {
+    liveTurns.get(run.runner_session_id).finish();
+    assert.equal((await waitForRun(run.run_id, { configPath, sessionsDir, env, timeoutSec: 10 })).state, 'finished');
+  }
+  console.log('Chrome OK · live delegate → autopilot dispatch, Board helper, nested rows and messages · native 460px and Magpie 1440px');
 
   assert.deepEqual(notFound, [], 'Chrome received no 404 responses');
   assert.deepEqual(errors, [], 'Chrome console and uncaught errors');

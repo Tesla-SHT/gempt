@@ -473,7 +473,7 @@ export async function runSwarmOperation(operation, args, options = {}) {
 }
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const roleWorker = (worker) => worker && !['coordinator', 'worker'].includes(worker.role);
+const roleWorker = (worker) => worker && !['coordinator', 'lead', 'worker'].includes(worker.role);
 function boardMessages(snapshot) {
   const { members, messages, channels } = snapshot;
   const active = activeAt(channels, messages);
@@ -501,7 +501,7 @@ function runFields(run) {
     root_run_id, parent_run_id, depth } = run;
   const ratio = cacheHitRatio(run.usage);
   return { cli, model, run_id, session_id, worktree_path, host_conversation_id, root_run_id, parent_run_id, depth, cache_hit_ratio: ratio,
-    telemetry: { state, last_message, can_control, can_interrupt, cache_hit_ratio: ratio } };
+    telemetry: { state, last_message, can_control, can_interrupt, usage: run.usage, cache_hit_ratio: ratio } };
 }
 
 function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
@@ -577,9 +577,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
       const run = record?.swarm_id === swarmId && record.swarm_agent === worker.name ? runs.get(record.run_id) : null;
       const name = nameOf(worker.name);
       if (run) attachments.set(run.run_id, name);
-      const fields = run ? runFields(run) : {};
-      const state = run?.state === 'waiting_gemini' && worker.state !== 'killed' ? 'waiting_reply' : worker.state;
-      return [{ ...worker, ...fields, name, state, origin: 'gempt', conversationId: host,
+      return [{ ...worker, name, origin: 'gempt', conversationId: host,
         control_swarm_id: swarmId, control_name: worker.name, isSelf: false }];
     });
     const authors = new Map(members.map(({ control_name, cli }) => [control_name, cli]));
@@ -740,12 +738,13 @@ function validTimeline(messages, key, expected) {
 async function scopedSnapshot(args, options, { includeActiveCounts = false } = {}) {
   const sessionsDir = resolveSessions(options);
   const roots = workspaceScope(options);
-  const conversationId = options.conversationId === undefined ? (args.conversationId ?? null) : options.conversationId;
-  const scope = args.scope ?? (options.conversationId !== undefined || (conversationId && !args.swarm_id) ? 'session' : 'all');
-  const context = { sessionsDir, roots, conversationId, scope };
+  const requested = options.conversationId === undefined ? (args.conversationId ?? null) : options.conversationId;
+  const scope = args.scope ?? (options.conversationId !== undefined || (requested && !args.swarm_id) ? 'session' : 'all');
   const nativeId = args.swarm_id?.startsWith('native-') ? args.swarm_id.slice(7) : null;
-  const host = conversationId ?? (options.conversationId === undefined
+  const host = requested ?? (options.conversationId === undefined
     ? nativeId || readHostContext(options.configPath, options.root).conversation_id : null);
+  const conversationId = requested ?? (scope === 'session' ? host : null);
+  const context = { sessionsDir, roots, conversationId, scope };
   const native = readNativeSwarm(host, options);
   const fused = native && await hybridSnapshot(native, { ...context, conversationId: host }, args, options, includeActiveCounts);
   if (fused && !fused.other) return fused;
@@ -847,13 +846,14 @@ function membersFor(snapshot, env) {
         }
       } catch (error) { if (![400, 404].includes(error.status)) throw error; }
     }
-    return { ...worker, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
-      ...(run?.root_run_id && { root_run_id: run.root_run_id, depth: run.depth }), isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
-      status: activity.state || worker.state, killed: worker.state === 'killed', roleWorker: roleWorker(worker),
+    const fields = run ? { ...runFields(run), parent_run_id: run.parent_run_id || worker.parent_run_id } : {};
+    const state = run?.state === 'waiting_gemini' && worker.state !== 'killed' ? 'waiting_reply' : worker.state;
+    return { ...worker, ...fields, state, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
+      isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
+      status: state, killed: state === 'killed', roleWorker: roleWorker(worker),
       narrator: worker.role === 'narrator', channels: effectiveChannels(worker.role, worker.channels, worker.name),
       ...activity, task: worker.task_summary || '', lastPostSeq: worker.last_post_seq,
-      lastPostTime: worker.last_post_time,
-      ...(run ? { telemetry: { state: run.state, can_control: run.can_control, can_interrupt: run.can_interrupt }, model: run.model || worker.model } : {}) };
+      lastPostTime: worker.last_post_time, model: run?.model || worker.model };
   });
 }
 

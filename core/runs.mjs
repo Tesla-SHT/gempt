@@ -878,10 +878,31 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
 }
 
 function dispatchHostContext(config, sourceCwd, requestedCwd) {
-  const source = readHostContext(config, sourceCwd);
+  const source = readHostContext(config, sourceCwd, { preferToolCwd: true });
   if (samePath(sourceCwd, requestedCwd)) return source;
-  const requested = readHostContext(config, requestedCwd);
+  const requested = readHostContext(config, requestedCwd, { preferToolCwd: true });
   return requested.recorded_at_ms || !source.conversation_id ? requested : source;
+}
+
+function dispatchPolicyHost(args, prior, context, raw) {
+  const explicit = sessionPolicyHost(args, prior);
+  if (explicit) return explicit;
+  if (!prior && context.recorded_at_ms) return context.conversation_id;
+  const inferred = prior?.host_conversation_id || context.conversation_id;
+  return inferred && getWorkSplit(resolveEffectiveConfig(raw, inferred)) === 'autopilot' ? inferred : null;
+}
+
+export function checkRunPolicy(args, { configPath, sessionsDir }) {
+  const prior = args.session_id ? readJsonSafe(join(sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
+  const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : null;
+  const source = cwd && (recordSourceCwd({ cwd, source_cwd: prior?.source_cwd }) || cwd);
+  const context = source ? dispatchHostContext(configPath, source, cwd) : {};
+  const raw = readJsonSafe(configPath);
+  const host = dispatchPolicyHost(args, prior, context, raw);
+  const cfg = resolveEffectiveConfig(raw, host);
+  return checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_run', args, {
+    bypass: workSplitBypass(configPath, args.host_conversation_id?.trim() || prior?.host_conversation_id || context.conversation_id),
+  });
 }
 
 function recentExecRuns(sessions, hostId, cwd) {
@@ -999,7 +1020,8 @@ export async function dispatchRun(args, {
       hostId = args.host_conversation_id?.trim() || hostContext.conversation_id;
       if (hostId) candidates = recentExecRuns(sessions, hostId, cwd);
       if (candidates.length) {
-        const policy = policyConversationId === undefined ? sessionPolicyHost(args) : policyConversationId;
+        const policy = policyConversationId === undefined
+          ? dispatchPolicyHost(args, null, hostContext, readJsonSafe(config)) : policyConversationId;
         const family = args.gemini_family || (!policy || hostContext.conversation_id === policy ? hostContext.gemini_family : undefined);
         target = await warmExecTarget({ ...args, gemini_family: family }, {
           configPath: config, hostConversationId: policy, probeTimeoutMs, env,
@@ -1008,11 +1030,13 @@ export async function dispatchRun(args, {
     }
     const claim = (candidate) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
       const prior = resume && readJsonSafe(join(sessions, `${sessionId}.json`));
-      policyHost = policyConversationId === undefined ? sessionPolicyHost(args, args.session_id ? prior : null) : policyConversationId;
       const raw = readJsonSafe(config);
-      hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
-      const scopedHost = policyHost || hostContext.conversation_id;
-      if (scopedHost && getWorkSplit(resolveEffectiveConfig(raw, scopedHost)) === 'autopilot') policyHost = scopedHost;
+      if (!hostContext) {
+        sourceCwd = recordSourceCwd({ cwd: requestedCwd, source_cwd: prior?.source_cwd }) || requestedCwd;
+        hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
+      }
+      policyHost = policyConversationId === undefined
+        ? dispatchPolicyHost(args, args.session_id ? prior : null, hostContext, raw) : policyConversationId;
       const cfg = resolveEffectiveConfig(raw, policyHost);
       const workSplit = getWorkSplit(cfg);
       const hostRoot = !args.swarm_id && !swarmWake && !swarmFork;
@@ -1069,11 +1093,8 @@ export async function dispatchRun(args, {
             throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
           }
         } else if (workspace === 'share') {
-          ({ cwd, source_cwd: sourceCwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
-        } else if (!hostContext) {
-          sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
+          ({ cwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
         }
-        hostContext ??= dispatchHostContext(config, sourceCwd, requestedCwd);
         if (workSplit === 'assist') {
           if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
           const statePath = hookStatePath(config, hostId);
@@ -1179,6 +1200,7 @@ export async function dispatchRun(args, {
     launchEnv.GEMPT_AGENT_NAME = host.swarmAgent;
     launchEnv.GEMPT_WORKER_CONTEXT = workerContext;
     launchEnv.GEMPT_RUN_ID = id;
+    launchEnv.GEMPT_CONFIG = config;
     launchEnv.GEMPT_SESSIONS_DIR = sessions;
   } else if (record.implicit_swarm_worker) {
     delete launchEnv.GEMPT_SWARM_ID;

@@ -1279,8 +1279,14 @@ export function createExecutionTools({
         const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
         const sameCli = priorSession && (priorSession.cli || 'codex') === resolvedCli;
         const resumeId = nativeSessionId(priorSession);
+        const boardId = args.swarm_id || swarmId || env?.GEMPT_SWARM_ID || null;
+        const boardAgent = args.swarm_agent || swarmAgent || env?.GEMPT_AGENT_NAME || null;
+        const explicitWorker = Boolean(boardId && boardAgent);
+        const priorHasDynamicBoardTools = priorSession?.codex_dynamic_board_tools === true;
+        const compatibleBoardTools = resolvedCli !== 'codex' || (gptLead ? priorHasDynamicBoardTools
+          : explicitWorker || !priorHasDynamicBoardTools);
         const canResumeRunner = Boolean(sameCli && (!sandboxUpgraded || resolvedCli === 'codex') && runner.capabilities.resume
-          && priorSession.runtime_capabilities?.resume !== false && resumeId);
+          && compatibleBoardTools && priorSession.runtime_capabilities?.resume !== false && resumeId);
         const previousRunId = resolvedCli === 'gemini' && canResumeRunner
           ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
         const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
@@ -1324,10 +1330,6 @@ export function createExecutionTools({
         const sessionId = priorSession?.session_id || newExecSession;
         const agent = callingAgent(callCtx) || priorSession?.agent || '';
         const title = normalizeTitle(args.title, goal, workdir);
-        const boardId = args.swarm_id || swarmId || env?.GEMPT_SWARM_ID || null;
-        const boardAgent = args.swarm_agent || swarmAgent || env?.GEMPT_AGENT_NAME || null;
-        const explicitWorker = Boolean(boardId && boardAgent);
-        const priorHasDynamicBoardTools = Boolean(canResumeRunner && priorSession?.codex_dynamic_board_tools === true);
         const forkSourceHasDynamicBoardTools = Boolean(swarmFork?.source?.dynamic_board_tools === true);
         const access = args.access === 'inspect' || effectiveSandbox === 'read-only' ? 'inspect' : 'change';
         const session = {
