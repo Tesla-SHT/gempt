@@ -116,6 +116,20 @@ test('Codex capability probe detects a replacement with the same size and mtime'
   assert.match(detected.error, /--ws-token-file/);
 });
 
+test('Windows Codex capability cache follows a mixed-case PATH key', (t) => {
+  const f = setup(t);
+  const env = Object.fromEntries(Object.entries(f.env).filter(([key]) => !/^path$/i.test(key)));
+  env.PaTh = join(f.root, 'supported');
+  writeFileSync(f.executable, `
+    if (process.argv.includes('--version')) console.log('codex-cli 0.0.0-fixture');
+    else if (process.env.PaTh?.endsWith('supported')) console.log('--listen --ws-auth --ws-token-file');
+  `);
+  const detect = () => detectCodexBinary(f.executable, env, { platform: 'win32' });
+  assert.equal(detect().cli, realpathSync(f.executable));
+  env.PaTh = join(f.root, 'other');
+  assert.match(detect().error, /--ws-token-file/);
+});
+
 function fakeChild() {
   const child = new EventEmitter();
   child.pid = process.pid;

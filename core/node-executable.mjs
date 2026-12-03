@@ -15,6 +15,12 @@ function nvmNodeBinDirs(home) {
   }
 }
 
+export function getExecutablePath(env, platform) {
+  if (platform !== 'win32') return env.PATH || env.Path || '';
+  const [key] = Object.keys(env).filter((name) => name.toUpperCase() === 'PATH').sort();
+  return key === undefined ? '' : env[key] ?? '';
+}
+
 export function resolveNodeExecutable({
   execPath = process.execPath,
   env = process.env,
@@ -24,7 +30,7 @@ export function resolveNodeExecutable({
 } = {}) {
   if (/^node(?:\.exe)?$/i.test(basename(execPath))) return execPath;
   const name = platform === 'win32' ? 'node.exe' : 'node';
-  const dirs = (env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
+  const dirs = getExecutablePath(env, platform).split(platform === 'win32' ? ';' : ':').filter(Boolean);
   if (platform !== 'win32') {
     dirs.push(
       ...systemDirs,

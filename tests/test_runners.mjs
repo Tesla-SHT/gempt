@@ -142,19 +142,20 @@ test('runner resolution probes only eligible candidates and observes live execut
   const claude = makeFakeBin(firstDir, 'claude');
   makeFakeBin(firstDir, 'gemini');
   const otherClaude = makeFakeBin(secondDir, 'claude');
-  const env = { PATH: firstDir };
+  const pathKey = process.platform === 'win32' ? 'PaTh' : 'PATH';
+  const env = { [pathKey]: firstDir };
   const cfg = { execution: { default_cli: 'auto' } };
   const route = () => resolveRunnerId({ model: 'claude/sonnet', cfg, env, opts: { includeFallbackDirs: false } });
   const unusedProbe = t.mock.method(getRunner('qoder'), 'detect');
 
   assert.equal(route().path, claude);
-  env.PATH = secondDir;
+  env[pathKey] = secondDir;
   assert.equal(route().path, otherClaude);
   cfg.execution.cli_paths = { claude };
   assert.equal(route().path, claude);
   rmSync(claude);
   assert.equal(route().path, otherClaude);
-  env.PATH = firstDir;
+  env[pathKey] = firstDir;
   assert.equal(route().cli, 'gemini');
   assert.equal(route().reason, 'priority_fallback');
   makeFakeBin(firstDir, 'claude');

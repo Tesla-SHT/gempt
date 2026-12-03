@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
-import { resolveNodeExecutable } from '../node-executable.mjs';
+import { getExecutablePath, resolveNodeExecutable } from '../node-executable.mjs';
 
 const WINDOWS_EXTS = ['.exe', '.cmd', '.ps1', '.bat'];
 const STRIPPED_INHERITED_ENV = [
@@ -65,7 +65,7 @@ export function getExecutableSearchDirs(env = process.env, {
     dirs.push(clean);
   };
 
-  for (const dir of String(env.PATH || env.Path || '').split(delimiter)) add(dir);
+  for (const dir of String(getExecutablePath(env, platform)).split(delimiter)) add(dir);
 
   if (platform !== 'win32') {
     for (const dir of systemDirs) add(dir);
@@ -108,7 +108,7 @@ export function findExecutable({
 } = {}) {
   const dirs = includeFallbackDirs
     ? getExecutableSearchDirs(env, { platform, home, systemDirs })
-    : String(env.PATH || env.Path || '').split(delimiter).filter(Boolean);
+    : String(getExecutablePath(env, platform)).split(delimiter).filter(Boolean);
 
   const checked = new Set();
   const isCandidate = (path) => {
@@ -195,7 +195,7 @@ export function resolveExecutableInvocation(cli, {
   const findNode = () => {
     const candidates = [
       join(directory, 'node.exe'),
-      ...String(env.PATH || env.Path || '').split(';').filter(Boolean).map((dir) => join(dir, 'node.exe')),
+      ...String(getExecutablePath(env, platform)).split(';').filter(Boolean).map((dir) => join(dir, 'node.exe')),
     ];
     return candidates.find((c) => isExecutableFile(c, platform)) || resolveNodeExecutable({ env, platform });
   };

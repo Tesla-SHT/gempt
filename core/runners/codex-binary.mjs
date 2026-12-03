@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { getExecutablePath } from '../node-executable.mjs';
 import { findExecutable, isExecutableFile, resolveExecutableInvocation } from './detect.mjs';
 
 const metadata = new Map();
@@ -52,7 +53,7 @@ function inspectCli(cli, options) {
   const bin = codexBinary(cli, env, platform);
   const stat = statSync(bin);
   const fingerprint = JSON.stringify([stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size,
-    platform, env.PATH || env.Path || '']);
+    platform, getExecutablePath(env, platform)]);
   const cached = metadata.get(bin);
   if (cached?.fingerprint === fingerprint) return cached.result;
   const launch = resolveCodexInvocation(bin, env, platform);
