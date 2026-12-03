@@ -4377,6 +4377,26 @@ test('six work splits enforce workspace, native helper and dispatch topology per
   }
 });
 
+test('Interrupting a queued helper releases its Swarm slot', async (t) => {
+  const { cwd, sessionsDir, configPath } = fixture(t);
+  const swarmId = 'sw-queued-interrupt';
+  const runId = 'a'.repeat(32);
+  const parentRunId = 'b'.repeat(32);
+  const agent = 'helper';
+  await ensureSwarm({ swarmId, cwd, sessionsDir });
+  await upsertWorker(swarmId, { name: agent, run_id: runId, parent_run_id: parentRunId,
+    state: 'working', added_by: 'lead', source_cwd: cwd }, { sessionsDir });
+  const directory = runDirectory(runId, sessionsDir);
+  mkdirSync(directory, { recursive: true });
+  saveRun(join(directory, 'state.json'), { run_id: runId, session_id: 'exec-queued',
+    state: 'queued', cwd, swarm_id: swarmId, swarm_agent: agent, parent_run_id: parentRunId,
+    root_run_id: parentRunId, created_at: new Date().toISOString() });
+  const options = { configPath, sessionsDir };
+  assert.equal((await interruptRun(runId, options)).state, 'interrupted');
+  assert.equal((await getWorker(swarmId, agent, options)).state, 'stopped');
+  assert.equal((await interruptRun(runId, options)).state, 'interrupted');
+});
+
 test('GPT lead uses authenticated helpers, bounded wakes, joins, scoped usage and cascade', async (t) => {
   const f = fixture(t);
   const usage = { inputTokens: 8200, cachedInputTokens: 800, outputTokens: 600, totalTokens: 8800 };

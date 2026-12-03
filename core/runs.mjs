@@ -526,6 +526,7 @@ export function runCancelRequested(runFile) {
 async function cancelBoundRun(record, options) {
   const sessionsDir = resolveSessionsDir(options.sessionsDir);
   const file = join(runDirectory(record.run_id, sessionsDir), 'state.json');
+  let cancelledBeforeLaunch = false;
   const latest = await withLock(join(sessionsDir, `${record.session_id}.dispatch.lock`), () => {
     const run = readRun(record.run_id, sessionsDir);
     if (!isRunOccupying(run)) return run;
@@ -535,9 +536,11 @@ async function cancelBoundRun(record, options) {
       run.error = 'Run cancelled before launch.';
       run.finished_at = new Date().toISOString();
       saveCompletedRun(file, run, sessionsDir);
+      cancelledBeforeLaunch = true;
     }
     return run;
   });
+  if (cancelledBeforeLaunch) await notifyRecovered(latest, { ...options, sessionsDir });
   if (!isRunOccupying(latest)) return { ok: true, run_id: latest.run_id, state: latest.state };
   const runtime = getRunner(cliOf(latest));
   if (runtime && !controlReason(latest, runtime, 'interrupt')) {
