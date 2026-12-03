@@ -1,4 +1,5 @@
 import { findCacheKeyByNativeSession, getRunLineage, resolveLineageCacheKey, upsertRunLineage } from '../../core/swarm-bus.mjs';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline } from 'node:stream/promises';
@@ -61,6 +62,27 @@ function endToEndHeaders(headers) {
   return result;
 }
 
+function coldStartCacheKey(data, sessionId, turnMetadata) {
+  if (data?.prompt_cache_key !== sessionId || data.store !== false || typeof data.model !== 'string'
+      || !Array.isArray(data.input) || data.input.length < 3 || typeof data.instructions !== 'string'
+      || !Array.isArray(data.tools) || data.previous_response_id != null || data.conversation != null) return;
+  let turn;
+  try { turn = JSON.parse(turnMetadata); } catch { return; }
+  if (turn?.session_id !== sessionId || turn.thread_id !== sessionId || turn.request_kind !== 'turn'
+      || turn.window_number !== 0 || typeof turn.sandbox_mode !== 'string') return;
+  const prefix = data.input.slice(0, -1);
+  const environment = prefix.at(-1);
+  const developer = prefix.slice(0, -1);
+  const context = environment?.content?.[0]?.text;
+  if (data.input.at(-1)?.role !== 'user' || environment?.role !== 'user' || typeof context !== 'string'
+      || !/^<environment_context>\n\s*<cwd>.+<\/cwd>/u.test(context) || !context.includes('<permission_profile ')
+      || developer.some((item) => item?.role !== 'developer' || item.type !== 'message')
+      || !developer.some((item) => Array.isArray(item.content)
+        && item.content.some((part) => typeof part?.text === 'string' && part.text.startsWith('<permissions instructions>\n')))) return;
+  return createHash('sha256').update(JSON.stringify(['gempt-codex-cold-v1', data.model, turn.sandbox_mode,
+    data.instructions, data.tools, developer.map((item) => item.content), environment.content])).digest('hex');
+}
+
 export async function proxyCodexRequest(req, res, url, target, keys, prefix = PROXY_PATH) {
   const path = url.pathname.slice(prefix.length);
   const upstream = new URL(target.url + '/v1' + path + url.search);
@@ -84,12 +106,13 @@ export async function proxyCodexRequest(req, res, url, target, keys, prefix = PR
     const sessionHeaders = ['session_id', 'session-id'];
     const identity = [...sessionHeaders, 'conversation_id', 'conversation-id', 'thread-id'].map((h) => headers[h]).filter(Boolean);
     const headerId = identity.find((id) => keys.lookup(id));
-    // Codex supplies its thread identity in the transport headers as well as the body.
-    // An ordinary solo request can stream straight through without parsing the prompt.
     const codexSession = headers['session-id'] || headers.session_id;
+    const coldStartEligible = !headerId && prefix === PROXY_PATH && typeof codexSession === 'string'
+      && headers['thread-id'] === codexSession && identity.every((id) => id === codexSession)
+      && headers.originator === 'gempt' && typeof headers['x-codex-turn-metadata'] === 'string';
     const maxBytes = 64 * 1024 * 1024;
     const oversized = Number(headers['content-length']) > maxBytes;
-    if (headerId || (!oversized && (!codexSession || headers['thread-id'] !== codexSession))) {
+    if (headerId || (!oversized && (coldStartEligible || !codexSession || headers['thread-id'] !== codexSession))) {
       const chunks = [];
       let size = 0;
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -108,11 +131,13 @@ export async function proxyCodexRequest(req, res, url, target, keys, prefix = PR
         if (!streamRemainder) data = JSON.parse(body, (_key, value, context) => typeof value === 'number' ? JSON.rawJSON(context.source) : value);
       } catch { /* Forward malformed payloads for the upstream error response. */ }
       const mapped = keys.lookup(data?.prompt_cache_key, data?.model) || keys.lookup(headerId, data?.model);
-      if (mapped && data && typeof data === 'object' && !Array.isArray(data)) {
-        data.prompt_cache_key = mapped.cacheKey;
+      const cacheKey = mapped?.cacheKey ?? (coldStartEligible && data
+        && coldStartCacheKey(data, codexSession, headers['x-codex-turn-metadata']));
+      if (cacheKey && data && typeof data === 'object' && !Array.isArray(data)) {
+        data.prompt_cache_key = cacheKey;
         body = Buffer.from(JSON.stringify(data));
         headers['content-length'] = body.length;
-        for (const h of sessionHeaders) if (headers[h]) headers[h] = mapped.cacheKey;
+        if (mapped) for (const h of sessionHeaders) if (headers[h]) headers[h] = mapped.cacheKey;
       }
     }
   }
