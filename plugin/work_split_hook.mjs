@@ -142,15 +142,23 @@ function delegateSegments(command) {
 }
 
 function readRange(input) {
-  const ranges = [['StartLine', 'EndLine'], ['start_line', 'end_line'], ['offset', 'limit'],
-    ['StartByte', 'EndByte'], ['start_byte', 'end_byte'], ['byte_offset', 'byte_limit']]
-    .filter(([start, end]) => start in input || end in input);
+  const candidates = [['StartLine', 'EndLine'], ['start_line', 'end_line'], ['offset', 'limit'],
+    ['ByteOffset', 'ByteLength'], ['ByteOffset', 'ByteLimit'], ['ByteOffset', 'EndByte'],
+    ['start_byte', 'end_byte'], ['byte_offset', 'byte_limit']]
+    .filter(([start, end]) => start === 'ByteOffset'
+      ? start in input && (end in input || !['ByteLength', 'ByteLimit', 'EndByte'].some((key) => key in input))
+      : start in input || end in input);
+  const ranges = candidates.filter(([start], index) => candidates.findIndex(([key]) => key === start) === index);
+  if (ranges.length > 1) {
+    const lineRanges = ranges.filter(([start]) => !/byte/i.test(start) && start !== 'offset');
+    if (lineRanges.length === 1) ranges.splice(0, ranges.length, ...lineRanges);
+  }
   if (ranges.length !== 1) return null;
   const [[start, end]] = ranges;
   const first = input[start], last = input[end];
   const bytes = /byte/i.test(start);
-  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 0) return null;
-  const count = end.endsWith('limit') ? last : last - first + 1;
+  if (!Number.isSafeInteger(first) || first < 0 || last !== undefined && (!Number.isSafeInteger(last) || last < 0)) return null;
+  const count = last === undefined ? Number.MAX_SAFE_INTEGER : end.endsWith('limit') || end === 'ByteLength' ? last : last - first + 1;
   if (count <= 0 || (!bytes && start !== 'offset' && first === 0)) return null;
   return bytes ? { offset: first, bytes: count, narrow: count <= directReadLimit }
     : { offset: 0, bytes: count * estimatedBytesPerLine, narrow: count <= 200,
@@ -521,8 +529,10 @@ export async function handle(payload) {
   const concurrency = getConcurrency(cfg);
   const concurrencyHint = concurrencyBanners[concurrency] ?? concurrencyBanners.auto;
   const scoped = Boolean(cfg.scope_meta.profile || cfg.scope_meta.has_overrides);
+  const scopeSource = cfg.scope_meta.sources?.['routing_policy.work_split'] || 'global';
+  const scopeTag = scoped ? ` [scope=${conversationId ? 'conversation' : 'workspace'}; work_split_source=${scopeSource}]` : '';
   const bindingHint = scoped ? ' Include host_conversation_id=' + JSON.stringify(conversationId)
-    + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' : '';
+    + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' + scopeTag : '';
   const guidance = leadMode ? `${autopilotBanner} ${waitHint}${bindingHint}`
     : ordinary === 'copilot' ? `${copilotBanner} ${waitHint}${bindingHint}`
     : execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
@@ -660,7 +670,7 @@ export async function handle(payload) {
       });
       if (oversized) {
         return { decision: 'deny', reason: `[GemPT Delegate] Generated tool output ${JSON.stringify(oversized)} exceeds the 8 KiB direct-read budget. `
-          + 'Retry with StartLine/EndLine covering at most 8 KiB or an explicit byte range up to 8 KiB, '
+          + 'Retry with ByteOffset and ByteLength (or ByteLimit) covering at most 8 KiB, StartLine/EndLine covering at most 8 KiB, '
           + 'or give the absolute path to the active GPT worker or gpt_run(access="inspect", workspace="inherit") and ask for a short error summary with line references.' };
       }
     }
