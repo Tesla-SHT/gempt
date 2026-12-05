@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ensureSwarm, resolveImplicitSwarmId, upsertWorker } from "../core/swarm-bus.mjs";
+import { detectSystemAttention, ensureSwarm, resolveImplicitSwarmId, upsertWorker } from "../core/swarm-bus.mjs";
 import { runDirectory, saveRun } from "../core/runs.mjs";
-import { runSwarmOperation, sortRunsByRecency } from "../core/swarm-service.mjs";
+import { buildSwarmSnapshot, runSwarmOperation, sortRunsByRecency } from "../core/swarm-service.mjs";
 import {
   boundedDiffPreview, clampAttentionText, isImplicitFinishedWorker, overviewStatusSummary,
   overviewWorkerContent, partitionOverviewWorkers, splitSystemAttention, systemAttentionKey,
@@ -125,6 +125,57 @@ test("overview marks stale implicit failures historical and preserves legacy ale
   assert.equal(alert.historical, true);
   assert.equal(alert.run_id, runId);
   assert.equal(alert.timestamp, "2020-01-01T00:00:01Z");
+});
+
+test("snapshot marks old, stopped, and superseded solo errors historical", async (t) => {
+  const f = fixture(t);
+  const swarmId = resolveImplicitSwarmId(HOST);
+  await ensureSwarm({ swarmId, hostConversationId: HOST, cwd: f.cwd, sessionsDir: f.sessionsDir });
+  const now = Date.now();
+  const at = (msAgo) => new Date(now - msAgo).toISOString();
+  const failures = [
+    { name: "solo-20723677b331", runId: "1".repeat(32), state: "interrupted", finishedAt: at(0),
+      error: "Local OpenCode server exited before confirming turn completion." },
+    { name: "solo-51d5db4c5f56", runId: "2".repeat(32), state: "failed", finishedAt: at(20 * 60_000),
+      error: "Legacy stream failure" },
+    { name: "solo-f8c60d5c0bf8", runId: "3".repeat(32), state: "failed", finishedAt: at(2 * 60_000),
+      error: "Connection lost mid-reply" },
+  ];
+  const rawRoster = [];
+  for (const failure of failures) {
+    rawRoster.push(await upsertWorker(swarmId, { name: failure.name, state: "stopped", run_id: failure.runId,
+      cli: "codex", error: failure.error }, f.options));
+    putRun(f, failure.runId, { swarm_id: swarmId, swarm_agent: failure.name, implicit_swarm_worker: true,
+      host_conversation_id: HOST, title: failure.name, state: failure.state,
+      started_at: at(30 * 60_000), finished_at: failure.finishedAt, error: failure.error });
+  }
+  const rawErrors = detectSystemAttention({}, rawRoster, [], new Map()).filter(item => item.kind === "error");
+  assert.equal(rawErrors.length, failures.length);
+  for (const failure of failures) {
+    const alert = rawErrors.find(item => item.agent === failure.name);
+    assert.ok(alert, failure.name);
+    assert.equal(alert.text, failure.error);
+    assert.equal(alert.historical, true, failure.name);
+  }
+  const newerRun = "4".repeat(32);
+  await upsertWorker(swarmId, { name: "solo-aaaaaaaaaaaa", state: "waiting", run_id: newerRun,
+    cli: "codex" }, f.options);
+  putRun(f, newerRun, { swarm_id: swarmId, swarm_agent: "solo-aaaaaaaaaaaa", implicit_swarm_worker: true,
+    host_conversation_id: HOST, title: "Newer solo task", state: "finished",
+    started_at: at(60_000), finished_at: at(0) });
+
+  const snap = await buildSwarmSnapshot({ cwd: f.cwd, host_conversation_id: HOST, sessionsDir: f.sessionsDir });
+  assert.equal(snap.source, "gempt");
+  for (const failure of failures) {
+    const alert = snap.systemAttention.find(item => item.agent === failure.name);
+    assert.ok(alert, failure.name);
+    assert.equal(alert.kind, "error");
+    assert.equal(alert.text, failure.error);
+    assert.equal(alert.run_id, failure.runId);
+    assert.equal(alert.historical, true, failure.name);
+    assert.equal(alert.run_state, failure.state);
+    assert.equal(alert.timestamp, failure.finishedAt);
+  }
 });
 
 test("Overview counts implicit finished workers and classifies distinct visual states", () => {

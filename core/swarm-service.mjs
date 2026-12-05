@@ -1017,6 +1017,7 @@ async function getSnapshot(args, options) {
   const { view, narrator, narratorState } = viewFiles(snap);
   const frameLists = framesFor(snap, view);
   const members = membersFor(snap, options.env);
+  const attention = snap.attention.map((item) => enrichAttention(item, members));
   const rosterKey = rosterKeyFor(snap);
   const plan = snap.plan ?? makePlan(snap);
   const flags = { builtinOverview: true, graphTab: true,
@@ -1034,7 +1035,7 @@ async function getSnapshot(args, options) {
   const allowedFiles = allowedViewFiles(snap, view, narrator, options);
   const raw = args.omitRaw ? undefined : snapshotRaw(snap, view);
   const etag = digest([snap.swarm.id, title, snap.self, rosterKey, snap.head, members, view, plan, frameLists,
-    snap.attention, snap.swarms, allowedFiles, args.tail || 0, !!args.omitRaw, flags.rawTab,
+    attention, snap.swarms, allowedFiles, args.tail || 0, !!args.omitRaw, flags.rawTab,
     ...(snap.native ? [snap.source, snap.edges, snap.channels, snap.unseen, snap.rawKey, raw] : [])]) + (timeline ? '/' + timeline : '');
   const common = { ok: true, empty: false, conversationId: snap.conversationId,
     swarm: snap.swarm.id, swarm_id: snap.swarm.id, self: snap.self, member: snap.self,
@@ -1051,8 +1052,8 @@ async function getSnapshot(args, options) {
     ...(!canDelta || args.viewKey !== viewKey ? { pinnedMessages: pinned } : {}),
     edges: snap.edges, channels: snap.channels, unseen: snap.unseen, plan, ...frameLists,
     view: { ...view, htmlKey: view.html ? digest(view.html) : '' }, narrator, narratorState,
-    attention: snap.attention.map((item) => ({ ...item, id: item.kind + '-' + item.agent, member: item.agent })),
-    systemAttention: snap.attention, flags, ...flags,
+    attention: attention.map((item) => ({ ...item, id: item.kind + '-' + item.agent, member: item.agent })),
+    systemAttention: attention, flags, ...flags,
     allowedFiles, swarms: snap.swarms,
     ...(snap.rawKey && { rawKey: snap.rawKey }), ...(raw && { raw }) };
 }

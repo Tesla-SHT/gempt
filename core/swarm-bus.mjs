@@ -1125,9 +1125,10 @@ export function classifyHistoricalAttention(item, roster = [], nowMs = Date.now(
   const worker = roster.find((entry) => entry?.name === actor) || {};
   const implicit = Boolean(item.implicit || worker.implicit);
   if (!implicit) return false;
+  if (worker.state === 'stopped') return true;
   const runState = item.run_state ?? worker.run_state ?? worker.telemetry?.state;
-  const terminal = ['finished', 'failed', 'cancelled', 'timed_out', 'outcome_unknown', 'stopped'].includes(runState)
-    || Boolean(worker.finished_at && ['waiting', 'stopped'].includes(worker.state));
+  const terminal = ['finished', 'failed', 'interrupted', 'cancelled', 'timed_out', 'outcome_unknown', 'stopped'].includes(runState)
+    || Boolean(worker.finished_at && worker.state === 'waiting');
   if (!terminal) return false;
   const timestamp = attentionTimeMs(item.timestamp ?? item.finished_at ?? worker.finished_at
     ?? worker.updated_at ?? worker.started_at ?? worker.created_at);
