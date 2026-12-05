@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
-import { ACTIVE_STATES, buildReplyCommand, changedFiles, childRuns, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
+import { ACTIVE_STATES, buildReplyCommand, changedFiles, childRuns, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, refreshRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
 import { visitJournal } from './run-journal.mjs';
@@ -17,8 +17,9 @@ const STALE_SEC = Number.isFinite(configuredStaleSec) && configuredStaleSec >= 0
 const COMPLETE_COMPACT_BYTES = 16 * 1024;
 const FULL_COMMAND_BYTES = 1024;
 const FULL_OUTPUT_TAIL_BYTES = 2048;
+const WAIT_FAILURE_STATES = new Set(['failed', 'interrupted', 'outcome_unknown']);
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
-export const waitUsage = (command) => `Usage: ${command} [--all] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...]\n`
+export const waitUsage = (command) => `Usage: ${command} [--all [--fail-fast]] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...] [RUN_ID ...]\n`
   + `       ${command} --children RUN_ID [--heartbeat-sec N]\n`
   + `       ${command} --board SWARM_ID [--since SEQ] [--channel NAME] [--all-messages] ${monitorUsage}`;
 export const STATUS_USAGE = 'Usage: gempt status [RUN_ID | --run-id RUN_ID | --run-ids RUN_ID[,RUN_ID...]] [--wait | --wait-all] [--heartbeat-sec N] [--stale-sec N] [--config PATH] [--json]';
@@ -407,6 +408,34 @@ export async function waitForChildren(parentRunId, { sessionsDir, configPath, en
     }) };
 }
 
+const WAIT_PENDING_STATES = new Set(['queued', 'running', 'waiting_gemini']);
+
+async function waitForRunsFailFast(runIds, { sessionsDir, env, configPath, heartbeatSec, staleSec, monitor, stalls }) {
+  const ids = String(runIds).split(',').map((id) => id.trim()).filter(Boolean);
+  const monitorMs = Math.min(heartbeatSec || Infinity, staleSec || Infinity) * 1000;
+  let delayMs;
+  let previousActivity;
+  while (true) {
+    const runs = Object.fromEntries(await Promise.all(ids.map(async (id) =>
+      [id, await refreshRun(readRun(id, sessionsDir), { sessionsDir, env, configPath })])));
+    const entries = Object.entries(runs);
+    const inspectedStalls = monitor.inspect(entries.map(([label, record]) => ({ label, record })));
+    for (const [id, stall] of inspectedStalls) stalls.set(id, stall);
+    const active = entries.filter(([, record]) => WAIT_PENDING_STATES.has(record.state)).map(([id]) => id);
+    const ready = entries.filter(([, record]) => !WAIT_PENDING_STATES.has(record.state)).map(([id]) => id);
+    if (stalls.size || !active.length || entries.some(([, record]) => WAIT_FAILURE_STATES.has(record.state))) {
+      return { ready, active, runs, ...stalls.values().next().value };
+    }
+    const activity = JSON.stringify(entries.map(([id, record]) => {
+      const journal = statSync(join(runDirectory(id, sessionsDir), 'events.jsonl'), { throwIfNoEntry: false });
+      return [record.state, record.progress?.phase, journal?.ino, journal?.size];
+    }));
+    delayMs = nextPollDelay(delayMs, activity !== previousActivity);
+    previousActivity = activity;
+    await sleep(Math.min(delayMs, monitorMs));
+  }
+}
+
 export async function runWait(args, { sessionsDir, readOnly = false, command = 'gempt-wait' } = {}) {
   const legacy = args[0] === 'status';
   const usage = legacy ? STATUS_USAGE : waitUsage(command);
@@ -420,6 +449,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
       options: { ...monitorOptions, ...(legacy ? { 'run-id': { type: 'string' }, 'run-ids': { type: 'string' },
         wait: { type: 'boolean' }, 'wait-all': { type: 'boolean' } } : {
           all: { type: 'boolean' },
+          'fail-fast': { type: 'boolean' },
           compact: { type: 'boolean' },
           full: { type: 'boolean' },
           raw: { type: 'boolean' },
@@ -442,13 +472,13 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     const heartbeatSec = seconds('heartbeat-sec', HEARTBEAT_SEC);
     const staleSec = seconds('stale-sec', STALE_SEC);
     if (values.children !== undefined) {
-      if (positionals.length || values.all || values.board || values.full || values.raw) throw new Error('Use --children with a parent run ID.');
+      if (positionals.length || values.all || values['fail-fast'] || values.board || values.full || values.raw) throw new Error('Use --children with a parent run ID.');
       const result = await waitForChildren(values.children, { sessionsDir, heartbeatSec });
       console.log(JSON.stringify(result));
       return Number(result.state === 'incomplete');
     }
     if (values.board !== undefined) {
-      if (!values.board || positionals.length || values.all) throw new Error('Expected --board SWARM_ID without run IDs or --all.');
+      if (!values.board || positionals.length || values.all || values['fail-fast']) throw new Error('Expected --board SWARM_ID without run IDs, --all or --fail-fast.');
       const since = values.since !== undefined ? Number(values.since) : 0;
       if (!Number.isSafeInteger(since) || since < 0) throw new Error('Invalid --since value.');
       const snapshot = await waitForBoard(values.board, {
@@ -466,22 +496,25 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     if (values.since !== undefined || values.channel !== undefined || values['all-messages']) {
       throw new Error('--since, --channel and --all-messages require --board.');
     }
-    const ids = legacy ? values['run-id'] || values['run-ids'] : positionals[0];
-    if (!ids || positionals.length > 1 || (values['run-id'] && values['run-ids'])) {
-      throw new Error('Expected run IDs. Choose a single run ID selector.');
+    const ids = legacy ? values['run-id'] || values['run-ids'] : positionals.join(',');
+    if (!ids || (legacy && (positionals.length || (values['run-id'] && values['run-ids'])))) {
+      throw new Error('Expected at least one run ID. Choose run IDs as separate arguments or a comma-separated list.');
     }
-    const waitAll = Boolean(values.all || values['wait-all']);
+    const failFast = Boolean(values['fail-fast']);
+    const waitAll = Boolean(values.all || values['wait-all'] || failFast);
     const wait = !readOnly || values.wait || waitAll;
     const monitor = wait ? waitMonitor(heartbeatSec, staleSec, sessionsDir, values['stale-sec'] === undefined) : null;
     let stalls = new Map();
-    const result = await waitForRuns(ids, { waitAll, sessionsDir, timeoutSec: wait ? undefined : 0,
-      heartbeatSec, staleSec,
-      shouldReturn: monitor && (({ runs }) => {
-        const entries = Object.entries(runs);
-        stalls = monitor.inspect(entries.map(([id, record]) => ({ label: id, record })));
-        return stalls.size > 0 || entries.some(([, record]) => pendingToolCalls(record).length > 0);
-      }),
-    });
+    const result = failFast
+      ? await waitForRunsFailFast(ids, { sessionsDir, env: process.env, configPath: undefined, heartbeatSec, staleSec, monitor, stalls })
+      : await waitForRuns(ids, { waitAll, sessionsDir, timeoutSec: wait ? undefined : 0,
+        heartbeatSec, staleSec,
+        shouldReturn: monitor && (({ runs }) => {
+          const entries = Object.entries(runs);
+          stalls = monitor.inspect(entries.map(([id, record]) => ({ label: id, record })));
+          return stalls.size > 0 || entries.some(([, record]) => pendingToolCalls(record).length > 0);
+        }),
+      });
     const entries = Object.entries(result.runs);
     const single = !values['run-ids'] && entries.length === 1;
     const compactReceipt = single ? compactWaitReceipt : compactRunReceipt;
@@ -492,7 +525,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     const records = Object.values(runs);
     console.log(JSON.stringify(single ? records[0] : { ...result, runs, ...stalls.values().next().value }));
     const checked = (single || waitAll) ? records : result.ready.map((id) => runs[id]).filter(Boolean);
-    return Number(Boolean(stalls.size || (wait && checked.some(({ state }) => ['failed', 'interrupted', 'outcome_unknown'].includes(state)))));
+    return Number(Boolean(stalls.size || (wait && checked.some(({ state }) => WAIT_FAILURE_STATES.has(state)))));
   } catch (error) {
     console.error(error.message);
     console.error(usage);
