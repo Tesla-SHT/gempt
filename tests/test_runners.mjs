@@ -30,7 +30,7 @@ import { readOverview, readState, updateSettings } from '../magpie_plugin/lib/ba
 import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const EXPECTED_11 = ['codex', 'opencode', 'claude', 'gemini', 'pi', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder'];
+const EXPECTED_12 = ['codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder'];
 
 function makeTmp(t, prefix = 'gempt-runners-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -83,7 +83,7 @@ test('CLI help is cached per executable and subcommand, including failed probes,
 test('each runner imports independently and exposes its inspect route and Live controls', (t) => {
   const keys = ['persistent', 'steer', 'askGemini', 'boardMcp', 'osSandbox', 'resume', 'fork',
     'interrupt', 'readOnly', 'effort', 'reconcile', 'structuredOutput', 'usage'].sort();
-  for (const module of ['opencode', 'claude', 'gemini', 'declarative', 'codex', 'registry']) {
+  for (const module of ['opencode', 'claude', 'gemini', 'pi', 'stepcode', 'declarative', 'codex', 'registry']) {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `await import('./core/runners/${module}.mjs')`],
       { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
@@ -95,18 +95,19 @@ test('each runner imports independently and exposes its inspect route and Live c
     assert.equal(route.cli, id);
     assert.deepEqual(Object.keys(route.info.capabilities).sort(), keys);
     assert.deepEqual(route.info.capabilities, capabilities);
-    assert.equal(capabilities.fork, ['codex', 'opencode', 'claude', 'grok'].includes(id));
-    assert.equal(capabilities.effort, ['codex', 'opencode', 'claude', 'pi', 'kimi', 'copilot'].includes(id));
+    assert.equal(capabilities.fork, ['codex', 'opencode', 'claude', 'pi', 'step', 'grok'].includes(id));
+    assert.equal(capabilities.effort, ['codex', 'opencode', 'claude', 'pi', 'step', 'kimi', 'copilot'].includes(id));
     assert.equal(capabilities.osSandbox, ['codex', 'grok'].includes(id));
     assert.equal(capabilities.askGemini, id === 'codex');
-    assert.equal(capabilities.boardMcp, ['codex', 'opencode', 'claude'].includes(id));
+    assert.equal(capabilities.boardMcp, ['codex', 'opencode', 'claude', 'gemini', 'step'].includes(id));
     const remote = ['codex', 'opencode'].includes(id);
-    assert.deepEqual([capabilities.persistent, capabilities.reconcile, capabilities.steer], [remote, remote, remote]);
+    const steered = ['codex', 'opencode', 'pi', 'step'].includes(id);
+    assert.deepEqual([capabilities.persistent, capabilities.reconcile, capabilities.steer], [steered, remote, steered]);
     assert.deepEqual([capabilities.resume, capabilities.usage, capabilities.structuredOutput], [true, true, true]);
     const record = { cli: id, runner_session_id: 'native', codex_thread_id: 'native', turn_id: 'turn',
       server_url: 'http://localhost', state: 'running' };
     const live = runSummary(record);
-    assert.deepEqual([live.can_steer, live.can_interrupt], [remote, true]);
+    assert.deepEqual([live.can_steer, live.can_interrupt], [steered, true]);
     const finished = runSummary({ ...record, state: 'finished' });
     assert.deepEqual([finished.can_steer, finished.can_interrupt], [false, false]);
   }
@@ -165,11 +166,11 @@ test('runner resolution probes only eligible candidates and observes live execut
   assert.equal(unusedProbe.mock.callCount(), 0);
 });
 
-test('all 11 hcom-parity CLIs register, detect cross-platform, route by model affinity, and degrade gracefully with zero CLIs', (t) => {
-  assert.deepEqual([...RUNNER_IDS], EXPECTED_11);
-  assert.deepEqual([...CLI_CHOICES], ['auto', ...EXPECTED_11]);
-  assert.equal(listRunners().length, 11);
-  for (const id of EXPECTED_11) {
+test('all 12 hcom-parity CLIs register, detect cross-platform, route by model affinity, and degrade gracefully with zero CLIs', (t) => {
+  assert.deepEqual([...RUNNER_IDS], EXPECTED_12);
+  assert.deepEqual([...CLI_CHOICES], ['auto', ...EXPECTED_12]);
+  assert.equal(listRunners().length, 12);
+  for (const id of EXPECTED_12) {
     const runner = getRunner(id);
     assert.ok(runner, `runner ${id} should exist`);
     assert.ok(runner.installHint, `runner ${id} should expose installHint`);
@@ -202,7 +203,7 @@ test('all 11 hcom-parity CLIs register, detect cross-platform, route by model af
   const isolatedEnv = { PATH: emptyBin };
   const opts = { includeFallbackDirs: false };
   const zeroDetected = detectAvailableRunners({}, isolatedEnv, opts);
-  assert.equal(zeroDetected.length, 11);
+  assert.equal(zeroDetected.length, 12);
   assert.equal(zeroDetected.filter((r) => r.available).length, 0);
 
   const zeroRes = resolveRunnerId({ requested: 'auto', model: 'codex/gpt-6.2-sol', cfg: {}, env: isolatedEnv, opts });
@@ -224,6 +225,8 @@ test('all 11 hcom-parity CLIs register, detect cross-platform, route by model af
   assert.equal(preferredRunnerForModel('claude/claude-sonnet-4'), 'claude');
   assert.equal(preferredRunnerForModel('anthropic/claude-opus-4'), 'claude');
   assert.equal(preferredRunnerForModel('gemini/gemini-2.5-pro'), 'gemini');
+  assert.equal(preferredRunnerForModel('stepthesis/step-5'), 'step');
+  assert.equal(preferredRunnerForModel('step/step-5'), 'step');
   assert.equal(preferredRunnerForModel('deepseek/deepseek-r1'), 'opencode');
 
   assert.equal(resolveRunnerId({ requested: 'auto', model: 'codex/gpt-6.2-sol', env: envWithFour, opts }).cli, 'codex');
@@ -1388,7 +1391,7 @@ if (id === 'gemini') {
     assert.ok(receipt.wait_command.includes(receipt.run_id));
     const solo = await waitForRun(receipt.run_id, { sessionsDir, timeoutSec: 15 });
     assert.equal(solo.state, 'finished', solo.error);
-    assert.equal(solo.applied_effort, null);
+    assert.equal(solo.applied_effort, id === 'pi' ? 'medium' : null);
     if (['grok', 'copilot'].includes(id)) {
       assert.equal(solo.runtime_capabilities.structuredOutput, false);
       assert.equal(solo.runtime_capabilities.usage, false);
@@ -1537,7 +1540,7 @@ test('backend exposes runners, execution config, zero-CLI readiness, without ret
   const st0 = await readState({ configPath, sessionsDir, magpieConfigDir, env });
   for (const key of ['native_swarm', 'swarm_shell_model', 'swarm_shell_models', 'swarm_split']) assert.ok(!Object.hasOwn(st0, key));
   assert.equal(st0.execution.default_cli, 'auto');
-  assert.equal(st0.runners.length, 11);
+  assert.equal(st0.runners.length, 12);
 
   // Update execution.default_cli and execution.cli_paths via settings API.
   const upd1 = await updateSettings({ default_cli: 'opencode' }, { configPath });
@@ -1572,7 +1575,7 @@ test('backend exposes runners, execution config, zero-CLI readiness, without ret
   }, { configPath, sessionsDir, magpieConfigDir, env });
   assert.equal(apiRes.status, 200);
   assert.equal(apiRes.body.execution.default_cli, 'claude');
-  assert.equal(apiRes.body.runners.length, 11);
+  assert.equal(apiRes.body.runners.length, 12);
 });
 
 test('cache input and writes normalize once across owner-specific token counters', () => {

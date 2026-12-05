@@ -94,7 +94,7 @@ test('share worktree apply rejects conflicts without changing source', (t) => {
 });
 
 test('declarative capability metadata names unavailable controls', () => {
-  const runner = createDeclarativeRunner(DECLARATIVE_SPECS.find((spec) => spec.id === 'pi'));
+  const runner = createDeclarativeRunner(DECLARATIVE_SPECS.find((spec) => spec.id === 'qoder'));
   assert.deepEqual(declarativeDegradedCapabilities(), ['board_mcp_unavailable', 'steer_unavailable']);
   assert.deepEqual(Object.keys(runner.capabilities).sort(), [
     'askGemini', 'boardMcp', 'effort', 'fork', 'interrupt', 'osSandbox', 'persistent', 'readOnly', 'reconcile', 'resume', 'steer', 'structuredOutput', 'usage',

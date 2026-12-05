@@ -61,7 +61,7 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, resumeId, for
   journal.setRunnerPid(child.pid);
   let timedOut = false;
   let stderr = '';
-  const state = { turnIndex: 0, messages: [], error: '' };
+  const state = { turnIndex: 0, messages: [], error: '', sessionFile: resumeId };
   const timer = scheduleTimeout(() => {
     timedOut = true;
     terminateProcessTree(child);
@@ -78,7 +78,7 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, resumeId, for
       return;
     }
     const sid = event.session_id || event.sessionId;
-    if (typeof sid === 'string' && sid.trim()) journal.setIdentity(sid.trim());
+    if (typeof sid === 'string' && sid.trim() && !state.sessionFile) journal.setIdentity(sid.trim());
     ingestLegacy(event, journal, state);
   });
   child.stdin.on('error', () => {});

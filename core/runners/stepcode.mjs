@@ -154,7 +154,7 @@ export const stepcodeRunner = {
     const detection = { envVars: this.envVars, binaryNames: this.binaryNames, env, ...opts };
     let resolvedPath = findExecutable({ ...detection, configuredPath: configured });
     const autoDetectedPath = configured ? findExecutable(detection) : resolvedPath;
-    if (!resolvedPath) {
+    if (!resolvedPath && opts.includeFallbackDirs !== false) {
       const fallback = join(opts.home || homedir(), '.stepcode', 'bin', 'step');
       if (isExecutableFile(fallback, opts.platform || process.platform)) resolvedPath = fallback;
     }

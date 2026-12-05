@@ -3,12 +3,16 @@ import { codexRunner } from './codex.mjs';
 import { declarativeRunners } from './declarative.mjs';
 import { geminiRunner } from './gemini.mjs';
 import { opencodeRunner } from './opencode.mjs';
+import { piRunner } from './pi.mjs';
+import { stepcodeRunner } from './stepcode.mjs';
 
 const ALL_RUNNERS = [
   codexRunner,
   opencodeRunner,
   claudeRunner,
   geminiRunner,
+  piRunner,
+  stepcodeRunner,
   ...declarativeRunners,
 ];
 
@@ -59,6 +63,7 @@ function modelAffinity(model) {
   if (id.startsWith('codex/') || id.startsWith('openai/')) return 'codex';
   if (id.startsWith('claude/') || id.startsWith('anthropic/')) return 'claude';
   if (id.startsWith('gemini/') || id.startsWith('google/')) return 'gemini';
+  if (id.startsWith('stepthesis/') || id.startsWith('step/')) return 'step';
   return null;
 }
 

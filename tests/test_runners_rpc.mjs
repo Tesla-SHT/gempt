@@ -98,7 +98,8 @@ input.on('line', (line) => {
   const receipt = await stepcodeRunner.steer(record, 'focus');
   assert.equal(receipt.ok, true);
   const result = await running;
-  assert.match(result.text, /Step RPC ok[\s\S]*steered/);
+  assert.match(result.text, /Step RPC ok/);
+  assert.match(result.text, /steered/);
   assert.deepEqual([result.runtimeCapabilities.persistent, result.runtimeCapabilities.steer, result.runtimeCapabilities.boardMcp], [true, true, true]);
   assert.equal(result.runnerSessionId, 'step-session');
   assert.equal(result.usage.input_tokens, 15);
@@ -237,5 +238,6 @@ test('Step detection honors config, environment, PATH, and private fallback', (t
   assert.equal(stepcodeRunner.detect({ execution: { cli_paths: { step: configured } } }, { PATH: dir }).path, configured);
   assert.equal(stepcodeRunner.detect({}, { PATH: dir, STEPCODE_BIN: fromEnv }).path, fromEnv);
   assert.equal(stepcodeRunner.detect({}, { PATH: dir }, { includeFallbackDirs: false }).path, fromPath);
-  assert.equal(stepcodeRunner.detect({}, { PATH: '' }, { includeFallbackDirs: false, home: fallbackHome }).path, fallback);
+  assert.equal(stepcodeRunner.detect({}, { PATH: '' }, { includeFallbackDirs: false, home: fallbackHome }).path, '');
+  assert.equal(stepcodeRunner.detect({}, { PATH: '' }, { home: fallbackHome }).path, fallback);
 });
