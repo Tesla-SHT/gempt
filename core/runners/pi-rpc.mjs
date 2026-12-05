@@ -1,0 +1,321 @@
+import { scheduleTimeout } from '../timeout.mjs';
+import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createInterface } from 'node:readline';
+import { probeCliHelp, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
+import { TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+
+function textBlocks(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return { text: '', thinking: '' };
+  const text = content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
+  const thinking = content.filter((block) => ['thinking', 'reasoning'].includes(block?.type)).map((block) => block.thinking || block.text || '').join('\n');
+  return { text, thinking };
+}
+
+function tokenMatches(expected, actual) {
+  const left = Buffer.from(String(expected || ''));
+  const right = Buffer.from(String(actual || ''));
+  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right);
+}
+
+export function supportsRpcMode(cliPath, ctx = {}, forceVariable) {
+  if (forceVariable && String(ctx.env?.[forceVariable] || '').trim() === '1') return false;
+  try {
+    const help = probeCliHelp(cliPath, [], { cwd: ctx.cwd, env: ctx.env || process.env });
+    return Boolean(help.ok && /--mode\b/.test(help.text) && /\brpc\b/i.test(help.text));
+  } catch {
+    return false;
+  }
+}
+
+export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = null }) {
+  const invocation = resolveExecutableInvocation(ctx.cliPath, { env: ctx.env || process.env });
+  const child = spawn(invocation.command, invocation.buildArgs(args), {
+    cwd: ctx.cwd,
+    env: childEnv,
+    windowsHide: true,
+    detached: process.platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    ...invocation.options,
+  });
+  journal.setRunnerPid(child.pid);
+  child.stdin.on('error', () => {});
+
+  const token = randomBytes(24).toString('hex');
+  let commandSeq = 0;
+  let promptSent = false;
+  let terminal = false;
+  let timedOut = false;
+  let failure = null;
+  let stderr = '';
+  let rl;
+  let server;
+  let startupTimer;
+  let turnTimer;
+  const pending = new Map();
+  const seenMessages = new Set();
+  let messageSeq = 0;
+  let resolveTerminal;
+  let rejectTerminal;
+  const terminalPromise = new Promise((resolve, reject) => {
+    resolveTerminal = resolve;
+    rejectTerminal = reject;
+  });
+  terminalPromise.catch(() => {});
+
+  const send = (type, fields = {}) => {
+    const id = ++commandSeq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
+    });
+  };
+
+  const finishTerminal = (error = null) => {
+    if (terminal) return;
+    terminal = true;
+    if (error) rejectTerminal(error);
+    else resolveTerminal();
+  };
+
+  const recordMessage = (message, fallbackId) => {
+    if (!message || message.role !== 'assistant') return;
+    const id = String(message.id || fallbackId || `rpc-message-${++messageSeq}`);
+    const { text, thinking } = textBlocks(message.content);
+    if (thinking) journal.recordReasoning(`${id}-thinking`, thinking);
+    if (text && !seenMessages.has(id)) {
+      seenMessages.add(id);
+      journal.completeMessage(id, text);
+    }
+    if (message.usage) {
+      const usage = { ...message.usage };
+      if (usage.cacheRead != null || usage.cacheWrite != null) {
+        usage.cache = { read: usage.cacheRead, write: usage.cacheWrite };
+      }
+      journal.recordUsage(usage, id);
+    }
+    if (message.stopReason === 'error' || message.stopReason === 'aborted') {
+      failure = new Error(message.errorMessage || `Pi request ${message.stopReason}.`);
+    }
+  };
+
+  const recordTool = (event, ending = false) => {
+    const id = String(event.toolCallId || event.tool_call_id || event.id || `rpc-tool-${++messageSeq}`);
+    const name = String(event.toolName || event.tool_name || event.name || '');
+    const input = event.args || event.input || event.arguments || {};
+    const command = input.command || input.cmd || event.command;
+    if (/bash|shell|command/i.test(name) || command) {
+      const result = event.result ?? event.output;
+      const output = typeof result === 'string' ? result : result?.output ?? result?.content ?? event.content ?? '';
+      const exitCode = event.exitCode ?? event.exit_code ?? result?.exitCode ?? (ending ? (event.isError || event.is_error ? 1 : 0) : null);
+      journal.recordCommand(id, command, exitCode, output);
+    } else if (/edit|write|patch/i.test(name)) {
+      const path = input.file_path || input.filePath || input.path || event.path;
+      if (path) journal.recordFiles(id, [path]);
+    }
+  };
+
+  const ingest = (event) => {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'response') {
+      const request = pending.get(event.id);
+      if (!request) return;
+      pending.delete(event.id);
+      if (event.success === false) request.reject(new Error(event.error?.message || event.error || `${event.command || 'RPC'} command failed.`));
+      else request.resolve(event.data || {});
+      return;
+    }
+    if (event.type === 'error') {
+      finishTerminal(new Error(event.error?.message || event.message || event.error || 'Pi RPC error.'));
+      return;
+    }
+    const sid = event.entry?.data?.sessionId || event.sessionId || event.session_id;
+    if (typeof sid === 'string' && sid.trim() && sid !== fork?.id) journal.setIdentity(sid.trim());
+    if (event.type === 'message_start' || event.type === 'message_end') {
+      recordMessage(event.message || event, event.messageId || event.id);
+    } else if (event.type === 'message_update') {
+      if (typeof event.delta === 'string' && event.delta) journal.appendDelta(event.messageId || `rpc-stream-${++messageSeq}`, event.delta);
+      if (event.message) recordMessage(event.message, event.messageId || event.id);
+    } else if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update') {
+      recordTool(event);
+    } else if (event.type === 'tool_execution_end') {
+      recordTool(event, true);
+    } else if (event.type === 'agent_end') {
+      const messages = Array.isArray(event.messages) ? event.messages : event.message ? [event.message] : [];
+      messages.forEach((message, index) => recordMessage(message, `rpc-agent-${index}`));
+      finishTerminal(failure);
+    } else if (event.type === 'turn_end' && (event.toolResultCount === 0 || (event.toolResultCount == null && Array.isArray(event.toolResults) && event.toolResults.length === 0))) {
+      if (event.message) recordMessage(event.message, event.messageId || event.id);
+      finishTerminal(failure);
+    }
+  };
+
+  const closeServer = async () => {
+    startupTimer?.();
+    turnTimer?.();
+    if (!server) return;
+    const active = server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    await active;
+  };
+
+  try {
+    server = createServer(async (req, res) => {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method !== 'POST' || !['/steer', '/abort'].includes(req.url)) return reply(404, { error: 'not found' });
+      if (!tokenMatches(token, req.headers.authorization?.replace(/^Bearer\s+/i, ''))) return reply(401, { error: 'unauthorized' });
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 65536) return reply(413, { error: 'request too large' });
+          chunks.push(chunk);
+        }
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.url === '/steer') {
+          if (typeof body.message !== 'string' || !body.message.trim()) return reply(400, { error: 'message is required' });
+          await send('steer', { message: body.message });
+        } else {
+          await send('abort');
+        }
+        reply(200, { ok: true });
+      } catch (error) {
+        reply(400, { error: error.message });
+      }
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const controlUrl = `http://127.0.0.1:${server.address().port}`;
+    journal.setIdentity(null, null, { control_url: controlUrl, control_token: token });
+
+    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let event;
+      try {
+        event = JSON.parse(trimmed);
+      } catch {
+        journal.appendDelta('pi-rpc-raw', `${trimmed}\n`);
+        return;
+      }
+      ingest(event);
+    });
+    child.stderr?.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.once('error', (error) => finishTerminal(error));
+    child.once('close', (code, signal) => {
+      for (const request of pending.values()) request.reject(new Error(`Pi RPC exited (${signal || code}).`));
+      pending.clear();
+      if (!terminal) finishTerminal(new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`));
+    });
+
+    startupTimer = scheduleTimeout(() => finishTerminal(new Error('Pi RPC startup timed out.')), 5000);
+    const state = await send('get_state');
+    startupTimer?.();
+    const stateSid = state.sessionId || state.session_id;
+    if (typeof stateSid === 'string' && stateSid.trim() && stateSid !== fork?.id) journal.setIdentity(stateSid.trim());
+    if (fork?.id) {
+      const forked = await send('fork', { entryId: fork.id });
+      const forkSid = forked.sessionId || forked.session_id;
+      if (typeof forkSid !== 'string' || !forkSid.trim() || forkSid.trim() === fork.id) throw new Error('Pi RPC did not return a fresh forked session ID.');
+      journal.setIdentity(forkSid.trim());
+    }
+    promptSent = true;
+    send('prompt', { message: String(fork?.prompt ?? ctx.prompt ?? '') }).catch((error) => finishTerminal(error));
+    turnTimer = scheduleTimeout(() => {
+      timedOut = true;
+      send('abort').catch(() => {});
+      finishTerminal(new Error(`Pi turn timed out after ${ctx.timeoutSec}s.`));
+    }, ctx.timeoutSec ?? null);
+    await terminalPromise;
+    if (isRunInterruptRequested(journal.directory)) throw new TurnInterrupted('Pi turn interrupted.');
+    if (timedOut) throw new Error(`Pi turn timed out after ${ctx.timeoutSec}s.`);
+    if (failure) throw failure;
+    const text = journal.getText();
+    if (!text) throw new Error('Pi finished without an assistant message.');
+    const result = {
+      transport: 'rpc',
+      appliedEffort: ctx.effort || null,
+      appliedReadOnly: ctx.sandbox === 'read-only' ? runner.capabilities.readOnly : null,
+      forkMode: fork ? 'native' : journal.record.fork_mode ?? null,
+      runtimeCapabilities: { ...runner.capabilities },
+      threadId: journal.getThreadId(),
+      runnerSessionId: journal.getRunnerSessionId(),
+      turnId: journal.getTurnId(),
+      sandbox: ctx.sandbox || 'workspace-write',
+      text,
+      elapsedSec: journal.getElapsedSec(),
+      commands: journal.getCommands(),
+      usage: journal.getUsage(),
+    };
+    journal.setRuntimeMeta(result);
+    journal.finish('completed');
+    return { fallback: false, result };
+  } catch (error) {
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+    if (!promptSent) return { fallback: true };
+    if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
+      journal.finish('interrupted', 'Pi turn interrupted.');
+      throw new TurnInterrupted('Pi turn interrupted.');
+    }
+    journal.finish('failed', error.message);
+    throw error;
+  } finally {
+    startupTimer?.();
+    turnTimer?.();
+    rl?.close();
+    await closeServer();
+    journal.setIdentity(null, null, { control_url: null, control_token: null });
+    if (!child.killed && child.exitCode === null) terminateProcessTree(child);
+  }
+}
+
+export async function steerRpcRun(record, message, cliId = record?.cli || 'pi') {
+  const baseUrl = record?.runner_meta?.control_url;
+  const token = record?.runner_meta?.control_token;
+  if (!baseUrl || !token) throw Object.assign(new Error(`${cliId} run ${record?.run_id} has no live RPC control endpoint.`), { status: 409 });
+  let response;
+  try {
+    response = await fetch(`${baseUrl}/steer`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: String(message) }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (error) {
+    throw Object.assign(new Error(`${cliId} steer failed.`, { cause: error }), { status: 503 });
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error(`${cliId} steer failed (${response.status}).`), { status: 503 });
+  }
+  await response.body?.cancel();
+  return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: cliId };
+}
+
+export async function interruptRpcRun(record, { runDir } = {}, cliId = record?.cli || 'pi') {
+  if (runDir) markRunInterruptRequested(runDir);
+  const baseUrl = record?.runner_meta?.control_url;
+  const token = record?.runner_meta?.control_token;
+  if (baseUrl && token) {
+    try {
+      const response = await fetch(`${baseUrl}/abort`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(2000),
+      });
+      await response.body?.cancel();
+    } catch {}
+  }
+  terminateProcessTree(record.runner_pid || record.pid);
+  return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: cliId };
+}

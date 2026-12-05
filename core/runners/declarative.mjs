@@ -22,23 +22,6 @@ import {
 
 export const DECLARATIVE_SPECS = [
   {
-    id: 'pi',
-    label: 'Pi',
-    binaryNames: ['pi'],
-    envVars: ['PI_CLI_PATH', 'PI_BIN'],
-    installHint: 'npm install -g @mariozechner/pi-coding-agent',
-    readOnly: 'tool_allowlist',
-    effort: (level, supports) => ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)
-      && supports(/--thinking\b/) ? ['--thinking', level] : [],
-    buildArgs: ({ model, sandbox, runnerSessionId, gatewayUrl }) => [
-      '-p', '--mode', 'json',
-      ...(gatewayUrl && model ? ['--provider', 'gempt'] : []),
-      ...(model ? ['--model', model] : []),
-      ...(runnerSessionId ? ['--session', runnerSessionId] : ['--no-session']),
-      ...(sandbox === 'read-only' ? ['--tools', 'read,grep,find,ls'] : []),
-    ],
-  },
-  {
     id: 'cursor',
     label: 'Cursor Agent',
     binaryNames: ['cursor-agent', 'agent'],

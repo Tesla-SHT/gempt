@@ -1,0 +1,239 @@
+import { scheduleTimeout } from '../timeout.mjs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { buildRunnerBaseEnv, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
+import { createRunJournal, getBoardMcpSpec, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
+import { interruptRpcRun, runRpcTurn, steerRpcRun, supportsRpcMode } from './pi-rpc.mjs';
+
+const EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function messageText(message) {
+  if (typeof message?.content === 'string') return message.content;
+  if (!Array.isArray(message?.content)) return '';
+  return message.content.filter((block) => block?.type === 'text').map((block) => block.text || '').join('\n');
+}
+
+function writeStepConfig(stepHome, spec) {
+  const configDir = join(stepHome, '.stepcode');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  const [command, ...args] = spec.command;
+  const lines = [
+    '[mcp_servers.gempt_board]',
+    `command = ${JSON.stringify(command)}`,
+    `args = ${JSON.stringify(args)}`,
+    '',
+    '[mcp_servers.gempt_board.env]',
+    ...Object.entries(spec.environment).map(([key, value]) => `${key} = ${JSON.stringify(String(value))}`),
+    '',
+  ];
+  writeFileSync(join(configDir, 'config.toml'), lines.join('\n'), { mode: 0o600 });
+}
+
+async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMcp }) {
+  const invocation = resolveExecutableInvocation(ctx.cliPath, { env: ctx.env || process.env });
+  const child = spawn(invocation.command, invocation.buildArgs(args), {
+    cwd: ctx.cwd,
+    env: childEnv,
+    windowsHide: true,
+    detached: process.platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    ...invocation.options,
+  });
+  journal.setRunnerPid(child.pid);
+  let timedOut = false;
+  let stderr = '';
+  let error = '';
+  let seq = 0;
+  const timer = scheduleTimeout(() => { timedOut = true; terminateProcessTree(child); }, ctx.timeoutSec ?? null);
+  child.stderr?.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const closed = new Promise((resolve) => rl.once('close', resolve));
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try { event = JSON.parse(trimmed); } catch { journal.appendDelta('step-raw', `${trimmed}\n`); return; }
+    const sid = event.sessionId || event.session_id || event.entry?.data?.sessionId;
+    if (typeof sid === 'string' && sid.trim() && sid !== fork?.id) journal.setIdentity(sid.trim());
+    const message = event.message || event;
+    if (event.type === 'error') error = String(event.error?.message || event.message || event.error || 'Step RPC error.');
+    if (['message_start', 'message_end', 'message_update', 'turn_end'].includes(event.type) && message.role === 'assistant') {
+      const text = messageText(message);
+      const id = String(message.id || event.messageId || `step-message-${++seq}`);
+      if (text) journal.completeMessage(id, text);
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) if (['thinking', 'reasoning'].includes(block?.type)) journal.recordReasoning(`${id}-thinking`, block.thinking || block.text || '');
+      }
+      if (message.usage) {
+        const usage = { ...message.usage };
+        if (usage.cacheRead != null || usage.cacheWrite != null) usage.cache = { read: usage.cacheRead, write: usage.cacheWrite };
+        journal.recordUsage(usage, id);
+      }
+    }
+    if (event.type === 'agent_end' && Array.isArray(event.messages)) {
+      event.messages.filter((entry) => entry?.role === 'assistant').forEach((entry, index) => {
+        const text = messageText(entry);
+        if (text) journal.completeMessage(String(entry.id || `step-agent-${index}`), text);
+      });
+    }
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.end(String(fork?.prompt ?? ctx.prompt ?? ''));
+  const exit = await new Promise((resolve, reject) => {
+    child.once('error', (cause) => { rl.close(); reject(cause); });
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  }).finally(() => timer?.());
+  await closed;
+  if (isRunInterruptRequested(journal.directory)) {
+    journal.finish('interrupted', 'Step turn interrupted.');
+    throw new TurnInterrupted('Step turn interrupted.');
+  }
+  if (timedOut) {
+    const cause = new Error(`Step turn timed out after ${ctx.timeoutSec}s.`);
+    journal.finish('failed', cause.message);
+    throw cause;
+  }
+  if (exit.code !== 0 || error) {
+    const cause = new Error(error || stderr.trim() || `Step exited with code ${exit.code ?? exit.signal}`);
+    journal.finish('failed', cause.message);
+    throw cause;
+  }
+  const text = journal.getText();
+  if (!text) {
+    const cause = new Error('Step finished without an assistant message.');
+    journal.finish('failed', cause.message);
+    throw cause;
+  }
+  const result = {
+    transport: 'cli',
+    appliedEffort: ctx.effort || null,
+    appliedReadOnly: ctx.sandbox === 'read-only' ? 'tool_allowlist' : null,
+    forkMode: fork ? 'summary_fallback' : journal.record.fork_mode ?? null,
+    runtimeCapabilities: { ...runner.capabilities, persistent: false, steer: false, fork: false, boardMcp },
+    threadId: journal.getThreadId(),
+    runnerSessionId: journal.getRunnerSessionId(),
+    turnId: journal.getTurnId(),
+    sandbox: ctx.sandbox || 'workspace-write',
+    text,
+    elapsedSec: journal.getElapsedSec(),
+    commands: journal.getCommands(),
+    usage: journal.getUsage(),
+  };
+  journal.setRuntimeMeta(result);
+  journal.finish('completed');
+  return result;
+}
+
+export const stepcodeRunner = {
+  id: 'step',
+  label: 'Step',
+  binaryNames: ['step', 'stepcode'],
+  envVars: ['STEP_CLI_PATH', 'STEP_BIN', 'STEPCODE_BIN'],
+  installHint: 'npm install -g @stepfun/stepcode',
+  capabilities: Object.freeze({
+    persistent: true,
+    steer: true,
+    askGemini: false,
+    boardMcp: true,
+    osSandbox: false,
+    resume: true,
+    fork: true,
+    interrupt: true,
+    readOnly: 'tool_allowlist',
+    effort: true,
+    reconcile: false,
+    structuredOutput: true,
+    usage: true,
+  }),
+
+  detect(cfg = {}, env = process.env, opts = {}) {
+    const configured = String(cfg?.execution?.cli_paths?.step || '').trim();
+    const detection = { envVars: this.envVars, binaryNames: this.binaryNames, env, ...opts };
+    let resolvedPath = findExecutable({ ...detection, configuredPath: configured });
+    const autoDetectedPath = configured ? findExecutable(detection) : resolvedPath;
+    if (!resolvedPath) {
+      const fallback = join(opts.home || homedir(), '.stepcode', 'bin', 'step');
+      if (isExecutableFile(fallback, opts.platform || process.platform)) resolvedPath = fallback;
+    }
+    return {
+      id: this.id,
+      label: this.label,
+      available: Boolean(resolvedPath),
+      path: resolvedPath,
+      configured_path: configured,
+      auto_detected_path: autoDetectedPath || resolvedPath,
+      binary_names: [...this.binaryNames],
+      install_hint: this.installHint,
+      capabilities: { ...this.capabilities },
+    };
+  },
+
+  async runTurn(ctx) {
+    const env = ctx.env || process.env;
+    const sandbox = ctx.sandbox || 'workspace-write';
+    const journal = createRunJournal({
+      runFile: ctx.runFile,
+      sessionId: ctx.sessionId,
+      cli: this.id,
+      model: ctx.model,
+      sandbox,
+      timeoutSec: ctx.timeoutSec ?? null,
+      threadId: ctx.nativeFork?.id ? null : ctx.runnerSessionId || ctx.threadId,
+      onIdentity: ctx.onIdentity,
+    });
+    const cleanGateway = String(ctx.gatewayUrl || '').replace(/\/+$/, '');
+    const token = String(ctx.apiKey || '').trim() || 'gempt-local';
+    const boardSpec = getBoardMcpSpec({ swarmId: ctx.swarmId, swarmAgent: ctx.swarmAgent, sessionsDir: ctx.sessionsDir, configPath: ctx.configPath, env });
+    const stepHome = join(journal.directory, 'step-home');
+    mkdirSync(stepHome, { recursive: true, mode: 0o700 });
+    if (boardSpec) writeStepConfig(stepHome, boardSpec);
+    const childEnv = buildRunnerBaseEnv({
+      env,
+      gatewayUrl: cleanGateway,
+      apiKey: token,
+      swarmId: ctx.swarmId,
+      swarmAgent: ctx.swarmAgent,
+      sessionsDir: ctx.sessionsDir,
+      configPath: ctx.configPath,
+      extra: { HOME: stepHome, STEP_BASE_URL: `${cleanGateway}/v1`, STEP_API_KEY: token },
+    });
+    const model = ctx.model ? (String(ctx.model).startsWith('step/') ? String(ctx.model) : `step/${ctx.model}`) : '';
+    const level = String(ctx.effort || '').toLowerCase();
+    const args = [
+      '--provider', 'step',
+      ...(model ? ['--model', model] : []),
+      '--approval-mode', 'auto',
+      '--non-interactive-approval', sandbox === 'read-only' ? 'deny' : 'allow',
+      ...(sandbox === 'read-only' ? ['--tools', 'read,grep,find,ls'] : []),
+      ...(EFFORT_LEVELS.includes(level) ? ['--thinking', level] : []),
+      '--no-update-check',
+      '--no-approve',
+    ];
+    const resumeId = ctx.nativeFork?.id ? null : ctx.runnerSessionId || null;
+    if (resumeId) {
+      journal.setIdentity(resumeId);
+      args.push('--resume', String(resumeId));
+    }
+    if (supportsRpcMode(ctx.cliPath, ctx, 'GEMPT_STEP_FORCE_JSON')) {
+      const rpc = await runRpcTurn({ runner: this, ctx, journal, args: ['--mode', 'rpc', ...args], childEnv, fork: ctx.nativeFork || null });
+      if (!rpc.fallback) return rpc.result;
+    }
+    if (ctx.nativeFork) {
+      journal.setRuntimeMeta({ forkMode: 'summary_fallback' });
+      await ctx.onForkMode?.('summary_fallback');
+    }
+    const fallbackArgs = ['--mode', 'json', ...args];
+    return runJsonTurn({ runner: this, ctx, journal, childEnv, args: fallbackArgs, fork: ctx.nativeFork || null, boardMcp: Boolean(boardSpec) });
+  },
+
+  steer(record, message) {
+    return steerRpcRun(record, message, this.id);
+  },
+
+  interrupt(record, opts = {}) {
+    return interruptRpcRun(record, opts, this.id);
+  },
+};
