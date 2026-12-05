@@ -143,7 +143,7 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey:
     const rawPath = path.slice(1).split('?', 1)[0];
     const policyRoute = /^\/api\/(overview|summary|token-ratio|state|settings|tier|profiles)$/.test(url.pathname);
     const activeConversation = policyRoute ? resolvePolicyConversation(app, conversationId) : typeof conversationId === 'string' && conversationId
-      ? conversationId : app.config.conversationId || null;
+      ? conversationId : app.config.conversationId || undefined;
     // The SDK has checked its token. A gateway can supply that token itself,
     // so every write also requires proof that the caller could read our page.
     const key = typeof suppliedSettingsKey === 'string' && Buffer.from(suppliedSettingsKey);
@@ -163,7 +163,7 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey:
     });
   } catch (error) {
     if (!error.status || error.status >= 500) console.error('[gempt sidecar] Page API failed:', error);
-    return new Response(JSON.stringify({ error: error.message }), {
+    return new Response(JSON.stringify({ error: error.message, ...(error.code ? { code: error.code } : {}) }), {
       status: error.status || 500, contentType: 'application/json', headers: apiHeaders,
     });
   }

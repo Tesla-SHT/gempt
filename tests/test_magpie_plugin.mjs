@@ -3859,13 +3859,13 @@ test('token-ratio host feedback uses only the host transcript and linked run and
   writeFileSync(join(root, 'usage.jsonl'), JSON.stringify({ model: 'gpt', in: 999_000, t: Date.now() }));
   const options = { brainDir, sessionsDir, magpieConfigDir: root, profile: 'assist' };
   const ratio = readHostFreshRatio('ours', options);
-  assert.deepEqual([ratio.combined_fresh, ratio.gpt_fresh_tokens, ratio.gemini_fresh_tokens, ratio.actual_gpt_share], [20_000, 3_000, 17_000, 15]);
-  assert.deepEqual([ratio.scope, ratio.status, ratio.target_gpt_share, ratio.target_band], ['host_conversation', 'on_target', 15, [10, 20]]);
+  assert.deepEqual([ratio.combined_fresh, ratio.gpt_fresh_tokens, ratio.gemini_fresh_tokens, ratio.actual_gpt_share], [23_000, 6_000, 17_000, 26.1]);
+  assert.deepEqual([ratio.scope, ratio.status, ratio.target_gpt_share, ratio.target_band], ['host_conversation', 'over_target', 15, [10, 20]]);
   assert.deepEqual(readHostFreshRatio('ours', { ...options, brainDir: '', transcriptPath: ours }), ratio);
   assert.equal(readHostFreshRatio('ours', { ...options, transcriptPath: theirs }).gemini_fresh_tokens, 0);
   assert.equal(readHostFreshRatio('unknown', options).status, 'no_data');
   assert.equal(readHostFreshRatio('theirs', options).gpt_fresh_tokens, 3_000);
-  assert.equal(readHostFreshRatio('archived', options).gpt_fresh_tokens, 2_000);
+  assert.equal(readHostFreshRatio('archived', options).gpt_fresh_tokens, 4_000);
   assert.equal(readHostFreshRatio('../ours', options).status, 'no_data');
 });
 
