@@ -23,6 +23,16 @@ const english = {
   "融合消息板为只读。": "The combined board is read-only.",
   "原生消息板为只读。": "The native board is read-only.",
   "在新窗口打开": "Open in new window", "显示了部分消息，加载更早消息以继续筛选。": "Search covers loaded posts. Load earlier posts to search more.",
+  "运行中": "Running", "已完成": "Done", "待命": "Waiting", "失败": "Failed", "已停止": "Stopped",
+  "已取消": "Cancelled", "已终止": "Killed", "等待回复": "Waiting for reply", "未知": "Unknown",
+  "运行中 {0}": "Running {0}", "失败 {0}": "Failed {0}", "待命 {0}": "Waiting {0}",
+  "更早历史工位 ({0})": "Earlier worker history ({0})", "历史异常 ({0}) — 点击展开": "Historical alerts ({0}) — expand",
+  "关闭": "Dismiss", "展开": "Show more", "收起": "Show less", "确认应用": "Confirm apply",
+  "取消": "Cancel", "已应用": "Applied", "无变更": "No changes", "应用完成": "Apply completed",
+  "Diff 加载失败": "Could not load diff", "应用失败": "Apply failed", "Diff 预览": "Diff preview",
+  "确认将 worktree 变更应用到源工作区？": "Apply this worktree's changes to the source workspace?",
+  "{0} 秒前": "{0}s ago", "{0} 分钟前": "{0}m ago", "{0} 小时前": "{0}h ago", "{0} 天前": "{0}d ago",
+  "{0} 个文件": "{0} files", "{0} 个未跟踪文件": "{0} untracked files", "缓存命中率": "Cache hit rate",
 };
 const tr = (value, ...args) => locale() === "en" && Object.hasOwn(english, value)
   ? english[value].replace(/\{(\d+)\}/g, (_, index) => args[index] ?? "")
@@ -30,11 +40,160 @@ const tr = (value, ...args) => locale() === "en" && Object.hasOwn(english, value
 
 const WORKER_STATUS_LABELS = {
   working: "运行中",
+  queued: "运行中",
   waiting: "待命",
   waiting_reply: "等待回复",
+  finished: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
   stopped: "已停止",
   killed: "已终止",
 };
+
+const FAILED_RUN_STATES = new Set(["failed", "timed_out", "outcome_unknown"]);
+const TERMINAL_WORKER_STATES = new Set(["finished", "failed", "cancelled", "stopped"]);
+
+export function isImplicitFinishedWorker(worker = {}) {
+  return Boolean(worker.implicit && (worker.run_state === "finished"
+    || (worker.state === "waiting" && !worker.error && worker.finished_at)));
+}
+
+export function workerVisualState(worker = {}) {
+  const runState = worker.run_state || worker.telemetry?.state;
+  if (worker.killed || worker.state === "killed") return "killed";
+  if (FAILED_RUN_STATES.has(runState)) return "failed";
+  if (runState === "finished") return "finished";
+  if (runState === "cancelled") return "cancelled";
+  if (runState === "waiting_gemini" || worker.state === "waiting_reply") return "waiting_reply";
+  if (runState === "queued" || runState === "running" || worker.state === "working") return "working";
+  if (isImplicitFinishedWorker(worker)) return "finished";
+  if (!runState && worker.error && ["stopped", "waiting"].includes(worker.state)) return "failed";
+  if (worker.state === "waiting") return "waiting";
+  if (worker.state === "stopped") return "stopped";
+  return "unknown";
+}
+
+export function isOverviewWorkerActive(worker = {}) {
+  return ["working", "waiting_reply"].includes(workerVisualState(worker));
+}
+
+function workerTimeMs(value) {
+  if (typeof value === "number") return value < 1e12 ? value * 1000 : value;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function overviewWorkerTimestamp(worker = {}) {
+  return workerTimeMs(worker.finished_at || worker.updated_at || worker.started_at || worker.created_at);
+}
+
+export function compareOverviewWorkers(a, b) {
+  return overviewWorkerTimestamp(b) - overviewWorkerTimestamp(a);
+}
+
+export function overviewStatusSummary(workers = [], done = new Set()) {
+  const completedNames = done instanceof Set ? done : new Set(done || []);
+  let running = 0, completed = 0, failed = 0, waiting = 0;
+  for (const worker of workers) {
+    const state = workerVisualState(worker);
+    const isDone = completedNames.has(worker.name) || isImplicitFinishedWorker(worker);
+    if (isDone) completed++;
+    else if (state === "working" || state === "waiting_reply") running++;
+    else if (state === "failed") failed++;
+    else if (state === "waiting") waiting++;
+  }
+  return { total: workers.length, running, completed, failed, waiting };
+}
+
+export function partitionOverviewWorkers(workers = [], nowMs = Date.now()) {
+  const sorted = [...workers].sort(compareOverviewWorkers);
+  const active = [], waiting = [], recent = [], historical = [];
+  let terminalIndex = 0;
+  for (const worker of sorted) {
+    const state = workerVisualState(worker);
+    if (state === "working" || state === "waiting_reply") active.push(worker);
+    else if (state === "waiting") waiting.push(worker);
+    else if (state === "unknown" || !TERMINAL_WORKER_STATES.has(state)) recent.push(worker);
+    else {
+      const index = terminalIndex++;
+      if (index < 4 || nowMs - overviewWorkerTimestamp(worker) <= 20 * 60_000) recent.push(worker);
+      else historical.push(worker);
+    }
+  }
+  return { active, waiting, recent, historical };
+}
+
+export function overviewWorkerContent(worker = {}) {
+  const state = workerVisualState(worker);
+  const title = String(worker.display_title || worker.name || "").trim();
+  const phase = String(worker.phase || "").trim();
+  const command = String(worker.last_command || "").trim();
+  const progress = String(worker.activity || worker.telemetry?.last_message || worker.result_summary || "").trim();
+  let body = "";
+  if (state === "working" || state === "waiting_reply") body = [phase, command].filter(Boolean).join(" · ") || progress;
+  else if (state === "finished") body = String(worker.result_summary || "").trim();
+  else if (state === "failed") body = String(worker.error_summary || worker.error || "").trim().split(/\r?\n/, 1)[0];
+  else if (state === "cancelled" || state === "stopped") {
+    body = String(worker.result_summary || worker.error_summary || worker.error || "").trim();
+  }
+  if (!body) body = String(worker.task_summary || worker.brief || "").replace(/\s+/g, " ").trim();
+  return { state, title, body };
+}
+
+export function formatWorkerElapsed(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return `${rounded}s`;
+  const minutes = Math.floor(rounded / 60);
+  if (minutes < 60) return `${minutes}m ${rounded % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+export function systemAttentionKey(alert = {}) {
+  return [alert.kind || "attention", alert.run_id || alert.agent || alert.member || "swarm",
+    alert.timestamp || alert.seq || alert.text || ""].join(":");
+}
+
+export function splitSystemAttention(alerts = [], dismissed = new Set()) {
+  const hidden = dismissed instanceof Set ? dismissed : new Set(dismissed || []);
+  const active = [], historical = [];
+  for (const alert of alerts) {
+    if (alert?.historical) historical.push(alert);
+    else if (!hidden.has(systemAttentionKey(alert))) active.push(alert);
+  }
+  return { active, historical };
+}
+
+export function clampAttentionText(value, limit = 180) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (text.length <= limit) return { text, truncated: false };
+  const clipped = text.slice(0, limit + 1);
+  const boundary = Math.max(clipped.lastIndexOf(" "), clipped.lastIndexOf("。"), clipped.lastIndexOf("，"));
+  return { text: text.slice(0, boundary > limit * 0.55 ? boundary : limit).trim() + "…", truncated: true };
+}
+
+export function worktreeActionPath(runId, action) {
+  if (!/^[a-f0-9]{32}$/.test(String(runId || "")) || !["diff", "apply"].includes(action)) return "";
+  return `./api/runs/${encodeURIComponent(runId)}/worktree-${action}`;
+}
+
+export function boundedDiffPreview(value, limit = 16000) {
+  const text = String(value || "");
+  if (text.length <= limit) return { text, truncated: false };
+  const clipped = text.slice(0, limit + 1);
+  const boundary = clipped.lastIndexOf("\n");
+  return { text: text.slice(0, boundary > limit * 0.7 ? boundary : limit), truncated: true };
+}
+
+export function worktreeDiffStat(data = {}) {
+  if (typeof data.stat === "string" && data.stat.trim()) return data.stat.trim();
+  const files = Array.isArray(data.files) ? data.files : Array.isArray(data.changed_files) ? data.changed_files : null;
+  const count = files?.length || Number(data.changed_file_count) || Number(data.file_count);
+  if (count > 0) return tr("{0} 个文件", count);
+  if (Array.isArray(data.untracked_files) && data.untracked_files.length) return tr("{0} 个未跟踪文件", data.untracked_files.length);
+  return data.diff ? tr("Diff 预览") : tr("无变更");
+}
 
 const KIND_LABELS = {
   brief: "任务单",
@@ -263,16 +422,31 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   let busyWorkerAction = null; // `${action}:${name}`
   let editingTitle = false;
   let savingTitle = false;
+  const expandedOverviewHistory = new Set();
+  const dismissedAttention = new Set();
+  const expandedAttention = new Set();
+  const worktreeStates = new Map();
+  let historyAttentionExpanded = false;
 
   function formatStamp(iso) {
     if (!iso) return "";
-    const ms = typeof iso === "number" ? iso : Date.parse(iso);
+    const ms = typeof iso === "number" ? (iso < 1e12 ? iso * 1000 : iso) : Date.parse(iso);
     if (!Number.isFinite(ms)) return "";
     const diffSec = Math.round((Date.now() - ms) / 1000);
     if (diffSec >= 0 && diffSec < 45) return tr("刚刚");
     const d = new Date(ms);
     const now = new Date();
     return d.toDateString() === now.toDateString() ? timeFmt.format(d) : dateFmt.format(d);
+  }
+
+  function formatRelativeTime(value) {
+    const ms = workerTimeMs(value);
+    if (!ms) return "";
+    const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (seconds < 60) return tr("刚刚");
+    if (seconds < 3600) return tr("{0} 分钟前", Math.floor(seconds / 60));
+    if (seconds < 86400) return tr("{0} 小时前", Math.floor(seconds / 3600));
+    return tr("{0} 天前", Math.floor(seconds / 86400));
   }
 
   function updateTabBadge(count) {
@@ -340,6 +514,11 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     boardBySeq.clear();
     replyTo = null;
     pendingConfirm = null;
+    expandedOverviewHistory.clear();
+    dismissedAttention.clear();
+    expandedAttention.clear();
+    worktreeStates.clear();
+    historyAttentionExpanded = false;
     delete $("swarm-board-feed").dataset.key;
   }
 
@@ -840,6 +1019,157 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     dialog.showModal();
   }
 
+  function worktreeState(runId) {
+    let state = worktreeStates.get(runId);
+    if (!state) {
+      state = { diffLoading: false, diff: null, diffError: "", diffExpanded: false,
+        applying: false, confirm: false, applyResult: "", applyError: "" };
+      worktreeStates.set(runId, state);
+    }
+    return state;
+  }
+
+  async function loadWorktreeDiff(worker) {
+    const path = worktreeActionPath(worker.run_id, "diff").replace(/^\.\/api\//, "");
+    if (!path) return;
+    const state = worktreeState(worker.run_id), version = selectionVersion;
+    state.diffLoading = true; state.diffError = "";
+    renderOverview();
+    try {
+      const data = await transport.listActivity(path, {});
+      if (version !== selectionVersion) return;
+      state.diff = data; state.diffExpanded = true;
+    } catch (error) {
+      if (version === selectionVersion) state.diffError = errorText(error.message);
+    } finally {
+      if (version === selectionVersion) { state.diffLoading = false; renderOverview(); }
+    }
+  }
+
+  function worktreeApplyMessage(data = {}) {
+    if (data.message) return String(data.message);
+    if (data.applied === false && data.changed === false) return tr("无变更");
+    if (data.applied) return tr("已应用");
+    return tr("应用完成");
+  }
+
+  async function applyWorktreeNow(worker) {
+    const path = worktreeActionPath(worker.run_id, "apply").replace(/^\.\/api\//, "");
+    if (!path) return;
+    const state = worktreeState(worker.run_id), version = selectionVersion;
+    state.applying = true; state.confirm = false; state.applyError = ""; state.applyResult = "";
+    renderOverview();
+    try {
+      const data = await transport.listActivity(path, {}, { body: {} });
+      if (version !== selectionVersion) return;
+      state.applyResult = worktreeApplyMessage(data);
+    } catch (error) {
+      if (version === selectionVersion) state.applyError = tr("应用失败") + ": " + errorText(error.message);
+    } finally {
+      if (version === selectionVersion) { state.applying = false; renderOverview(); }
+    }
+  }
+
+  function renderWorktreePanel(worker, state) {
+    const panel = node("div", "", "sw-worktree-panel");
+    if (state.diffLoading) panel.append(node("span", tr("正在加载…"), "sw-worktree-status"));
+    if (state.diffError) panel.append(node("span", state.diffError, "sw-worktree-error"));
+    if (state.diff) {
+      panel.append(node("strong", worktreeDiffStat(state.diff), "sw-worktree-stat"));
+      const preview = boundedDiffPreview(state.diff.diff);
+      if (preview.text) {
+        const details = node("details", "", "sw-worktree-diff");
+        details.open = state.diffExpanded;
+        details.ontoggle = () => { state.diffExpanded = details.open; };
+        details.append(node("summary", tr("Diff 预览")));
+        const pre = node("pre", preview.text + (preview.truncated ? "\n…" : ""));
+        details.append(pre);
+        panel.append(details);
+      }
+    }
+    if (state.confirm) {
+      const confirm = node("div", "", "sw-worktree-confirm");
+      confirm.append(node("span", tr("确认将 worktree 变更应用到源工作区？")));
+      const yes = node("button", tr("确认应用"), "btn-danger swarm-action-btn");
+      yes.type = "button"; yes.disabled = state.applying;
+      yes.onclick = () => void applyWorktreeNow(worker);
+      const no = node("button", tr("取消"), "btn-ghost swarm-action-btn");
+      no.type = "button"; no.disabled = state.applying;
+      no.onclick = () => { state.confirm = false; renderOverview(); };
+      confirm.append(yes, no); panel.append(confirm);
+    }
+    if (state.applyResult) panel.append(node("span", state.applyResult, "sw-worktree-success"));
+    if (state.applyError) panel.append(node("span", state.applyError, "sw-worktree-error"));
+    return panel;
+  }
+
+  function renderOverviewWorker(worker) {
+    const content = overviewWorkerContent(worker);
+    const row = node("li", "", "sw-thread-member sw-overview-worker");
+    row.dataset.state = content.state;
+    if (worker.run_id) row.dataset.runId = worker.run_id;
+    if (worker.parent_run_id) {
+      row.dataset.helper = "true";
+      row.dataset.parentRunId = worker.parent_run_id;
+    }
+    const main = node("div", "", "sw-overview-worker-main");
+    const head = node("div", "", "sw-overview-worker-head");
+    const status = node("span", "", "sw-worker-status");
+    status.dataset.state = content.state;
+    status.append(node("span", "", "swarm-dot"), node("span", tr(WORKER_STATUS_LABELS[content.state] || "未知")));
+    const titleText = content.title || worker.name || "";
+    const jump = memberJump(worker);
+    const title = jump ? node("button", titleText, "sw-overview-worker-title sw-member-link") : node("strong", titleText, "sw-overview-worker-title");
+    title.title = titleText;
+    if (jump) { title.type = "button"; title.onclick = jump; }
+    head.append(status, title);
+
+    const meta = node("div", "", "sw-overview-worker-meta");
+    meta.append(node("span", "@" + worker.name, "sw-meta-pill"));
+    const runtime = [worker.cli, worker.model].filter(Boolean).join(" · ");
+    if (runtime) meta.append(node("span", runtime, "sw-meta-pill"));
+    const elapsed = formatWorkerElapsed(worker.elapsed_sec);
+    if (elapsed) meta.append(node("span", elapsed, "sw-meta-pill"));
+    const relative = formatRelativeTime(worker.finished_at || worker.updated_at || worker.started_at || worker.created_at);
+    if (relative) meta.append(node("span", relative, "sw-meta-pill"));
+    const ratio = worker.cache_hit_ratio ?? worker.telemetry?.cache_hit_ratio;
+    if (Number.isFinite(ratio)) meta.append(node("span", tr("缓存命中率") + " " + pctFmt.format(ratio), "sw-meta-pill"));
+    if (worker.root_totals) meta.append(node("span", formatRootRunTotals(worker.root_totals), "sw-meta-pill"));
+    if (worker.last_post_seq) meta.append(citation(worker.last_post_seq));
+    head.append(meta);
+    main.append(head);
+
+    if (content.body) {
+      const body = node("p", content.body, "sw-overview-worker-body");
+      body.title = content.body;
+      body.dataset.kind = content.state;
+      main.append(body);
+    }
+
+    const actions = node("div", "", "sw-overview-worker-actions");
+    if (worker.worktree_path && /^[a-f0-9]{32}$/.test(String(worker.run_id || ""))) {
+      const state = worktreeState(worker.run_id);
+      const diff = node("button", state.diffLoading ? "…" : "Diff", "btn-ghost swarm-action-btn");
+      diff.type = "button"; diff.disabled = state.diffLoading; diff.dataset.worktreeAction = "diff";
+      diff.onclick = () => void loadWorktreeDiff(worker);
+      const apply = node("button", state.confirm ? tr("确认应用") : "Apply", "btn-ghost swarm-action-btn");
+      apply.type = "button"; apply.disabled = opaqueWriteBlocked || state.applying; apply.dataset.worktreeAction = "apply";
+      if (state.confirm) apply.dataset.confirm = "true";
+      apply.onclick = () => {
+        if (opaqueWriteBlocked || state.applying) return;
+        if (!state.confirm) { state.confirm = true; renderOverview(); return; }
+        void applyWorktreeNow(worker);
+      };
+      actions.append(diff, apply);
+      if (state.diff || state.diffLoading || state.diffError || state.confirm || state.applyResult || state.applyError) {
+        main.append(renderWorktreePanel(worker, state));
+      }
+    }
+    if (actions.childNodes.length) main.append(actions);
+    row.append(main);
+    return row;
+  }
+
   function renderOverview() {
     const container = $("swarm-threads");
     const shotsCard = $("swarm-screenshots-card");
@@ -854,8 +1184,10 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     const done = new Set([...overview.pinned, ...boardBySeq.values()]
       .filter(message => /(?:^|\s)\[done\](?:\s|$)/i.test(message.text || ""))
       .map(message => message.from_agent));
+    for (const worker of overview.roster) if (isImplicitFinishedWorker(worker)) done.add(worker.name);
     const overviewKey = JSON.stringify([locale(), selectedSwarmId, overview.roster, overview.swarm.threads,
-      overview.screenshots, overview.system_attention, [...done]]);
+      overview.screenshots, overview.system_attention, [...done], [...expandedOverviewHistory], [...dismissedAttention],
+      [...expandedAttention], historyAttentionExpanded, [...worktreeStates]]);
     if (container.dataset.key === overviewKey) return;
     container.dataset.key = overviewKey;
     renderAttention();
@@ -872,8 +1204,11 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
           : group.title;
       head.append(node("h2", titleText, "swarm-card-title"));
       if (group.workers.length) {
-        const completed = group.workers.filter(worker => done.has(worker.name)).length;
-        head.append(node("span", tr("已完成 {0}/{1}", completed, group.workers.length), "swarm-card-meta"));
+        const summary = overviewStatusSummary(group.workers, done);
+        const parts = [tr("运行中 {0}", summary.running), tr("已完成 {0}/{1}", summary.completed, summary.total),
+          tr("失败 {0}", summary.failed)];
+        if (summary.waiting) parts.push(tr("待命 {0}", summary.waiting));
+        head.append(node("span", parts.join(" · "), "swarm-card-meta"));
       }
       card.append(head);
 
@@ -887,35 +1222,26 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       }
 
       if (group.workers.length) {
-        const ul = node("ul", "", "swarm-worker-list");
-        for (const worker of orderRunFamily(group.workers)) {
-          const row = node("li", "", "sw-thread-member");
-          if (worker.run_id) row.dataset.runId = worker.run_id;
-          if (worker.parent_run_id) {
-            row.dataset.helper = "true";
-            row.dataset.parentRunId = worker.parent_run_id;
-          }
-          const status = node("span", "", "swarm-dot"); status.dataset.state = worker.state;
-          status.title = tr(WORKER_STATUS_LABELS[worker.state] || "未知");
-          status.setAttribute("aria-label", status.title);
-          row.append(status);
-          const jump = memberJump(worker);
-          if (worker.origin && jump) {
-            const open = node("button", worker.name, "sw-member-link");
-            open.type = "button";
-            open.onclick = jump;
-            row.append(open);
-          } else row.append(node("strong", worker.name));
-          const origin = sourceBadge(worker);
-          if (origin) row.append(origin);
-          const ratio = worker.cache_hit_ratio ?? worker.telemetry?.cache_hit_ratio;
-          if (Number.isFinite(ratio)) row.append(node("span", tr("缓存命中率") + " " + pctFmt.format(ratio), "sw-meta-pill"));
-          if (worker.root_totals) row.append(node("span", formatRootRunTotals(worker.root_totals), "sw-thread-task"));
-          if (worker.task_summary) row.append(node("span", worker.task_summary, "sw-thread-task"));
-          if (worker.last_post_seq) row.append(citation(worker.last_post_seq));
-          ul.append(row);
+        const sections = partitionOverviewWorkers(group.workers);
+        const visible = [...sections.active, ...sections.waiting, ...sections.recent];
+        if (visible.length) {
+          const ul = node("ul", "", "swarm-worker-list");
+          ul.append(...visible.map(renderOverviewWorker));
+          card.append(ul);
         }
-        card.append(ul);
+        if (sections.historical.length) {
+          const key = selectedSwarmId + ":" + group.id;
+          const history = node("details", "", "sw-overview-history");
+          history.open = expandedOverviewHistory.has(key);
+          history.ontoggle = () => {
+            if (history.open) expandedOverviewHistory.add(key); else expandedOverviewHistory.delete(key);
+          };
+          history.append(node("summary", tr("更早历史工位 ({0})", sections.historical.length)));
+          const historicalList = node("ul", "", "swarm-worker-list");
+          historicalList.append(...sections.historical.map(renderOverviewWorker));
+          history.append(historicalList);
+          card.append(history);
+        }
       } else {
         card.append(node("p", tr("暂无工位"), "swarm-card-empty"));
       }
@@ -1580,20 +1906,53 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   function renderAttention() {
     const roster = overview.roster || [];
     const attention = $("swarm-attention");
-    const alerts = overview.system_attention || [];
+    const { active, historical } = splitSystemAttention(overview.system_attention || [], dismissedAttention);
     const labels = { error:"错误", quota:"配额暂停", stuck:"工位无更新", stall:"协作停滞", waiting_gemini:"等待回复" };
-    attention.hidden = !alerts.length;
-    attention.replaceChildren(...alerts.map(a => {
-      const actor = a.agent ?? a.member;
+    const renderAlert = (alert, isHistorical = false) => {
+      const actor = alert.agent ?? alert.member;
       const worker = roster.find(w => w.name === actor);
-      const row = node("button","","sw-alert");
-      row.type = "button"; row.dataset.severity = a.kind;
-      row.append(node("strong",tr(labels[a.kind] || "需要关注")),node("span",[actor && ("@"+actor),errorText(a.text ?? a.title)].filter(Boolean).join(" · ")));
-      const seq = a.seq || Number(a.text?.match(/#(\d+)/)?.[1]) || worker?.last_post_seq || boardHead;
-      const jump = a.kind !== "stall" ? memberJump(worker) : null;
-      row.onclick = jump || (() => seq ? jumpTo(seq) : setSubtab("board"));
+      const key = systemAttentionKey(alert);
+      const expanded = expandedAttention.has(key);
+      const clamped = clampAttentionText(alert.text ?? alert.title);
+      const row = node("div", "", "sw-alert" + (isHistorical ? " sw-alert-historical" : ""));
+      row.dataset.severity = alert.kind;
+      const content = node("button", "", "sw-alert-content");
+      content.type = "button";
+      const titleRow = node("span", "", "sw-alert-title-row");
+      titleRow.append(node("strong", tr(labels[alert.kind] || "需要关注")),
+        node("span", alert.display_title || worker?.display_title || actor || tr("需要关注"), "sw-alert-title"));
+      const relative = formatRelativeTime(alert.timestamp);
+      if (relative) titleRow.append(node("span", relative, "sw-alert-time"));
+      const fullText = String(alert.text ?? alert.title ?? "").slice(0, 4000);
+      const text = node("span", expanded ? fullText : clamped.text, "sw-alert-text");
+      text.dataset.expanded = String(expanded);
+      content.append(titleRow, text);
+      content.onclick = () => {
+        if (expanded) expandedAttention.delete(key); else expandedAttention.add(key);
+        renderAttention();
+      };
+      row.append(content);
+      if (!isHistorical) {
+        const dismiss = node("button", "×", "sw-alert-dismiss");
+        dismiss.type = "button"; dismiss.title = tr("关闭"); dismiss.setAttribute("aria-label", tr("关闭"));
+        dismiss.onclick = () => { dismissedAttention.add(key); renderAttention(); };
+        row.append(dismiss);
+      }
       return row;
-    }));
+    };
+    attention.hidden = !active.length && !historical.length;
+    const children = active.map(alert => renderAlert(alert));
+    if (historical.length) {
+      const details = node("details", "", "sw-alert-history");
+      details.open = historyAttentionExpanded;
+      details.ontoggle = () => { historyAttentionExpanded = details.open; };
+      details.append(node("summary", tr("历史异常 ({0}) — 点击展开", historical.length)));
+      const list = node("div", "", "sw-alert-history-list");
+      list.append(...historical.map(alert => renderAlert(alert, true)));
+      details.append(list);
+      children.push(details);
+    }
+    attention.replaceChildren(...children);
   }
 
   function selectOptions(id, entries) {

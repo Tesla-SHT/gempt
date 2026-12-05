@@ -1107,6 +1107,52 @@ export function computeMentionEdges(messages, roster, channels) {
   return [...edges.values()];
 }
 
+export const ATTENTION_HISTORY_MS = 15 * 60_000;
+
+function attentionTimeMs(value) {
+  if (typeof value === 'number') return value < 1e12 ? value * 1000 : value;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function attentionConversation(worker) {
+  return worker?.conversationId || worker?.host_conversation_id || worker?.conversation_id || null;
+}
+
+export function classifyHistoricalAttention(item, roster = [], nowMs = Date.now()) {
+  if (item?.kind !== 'error') return false;
+  const actor = item.agent ?? item.member;
+  const worker = roster.find((entry) => entry?.name === actor) || {};
+  const implicit = Boolean(item.implicit || worker.implicit);
+  if (!implicit) return false;
+  const runState = item.run_state ?? worker.run_state ?? worker.telemetry?.state;
+  const terminal = ['finished', 'failed', 'cancelled', 'timed_out', 'outcome_unknown', 'stopped'].includes(runState)
+    || Boolean(worker.finished_at && ['waiting', 'stopped'].includes(worker.state));
+  if (!terminal) return false;
+  const timestamp = attentionTimeMs(item.timestamp ?? item.finished_at ?? worker.finished_at
+    ?? worker.updated_at ?? worker.started_at ?? worker.created_at);
+  if (timestamp && nowMs - timestamp > ATTENTION_HISTORY_MS) return true;
+  const conversation = item.conversation_id ?? item.host_conversation_id ?? attentionConversation(worker);
+  if (!conversation || !timestamp) return false;
+  return roster.some((other) => other?.name && other.name !== actor
+    && attentionConversation(other) === conversation
+    && ['finished', 'running', 'queued'].includes(other.run_state ?? other.telemetry?.state)
+    && attentionTimeMs(other.finished_at || other.updated_at || other.started_at || other.created_at) > timestamp);
+}
+
+function attentionFields(worker, extra = {}) {
+  const item = {
+    run_id: worker?.run_id || null,
+    display_title: worker?.display_title || worker?.name || extra.agent || '',
+    implicit: Boolean(worker?.implicit),
+    timestamp: worker?.finished_at || worker?.updated_at || worker?.created_at || null,
+    run_state: worker?.run_state || worker?.telemetry?.state || null,
+    ...(attentionConversation(worker) && { conversation_id: attentionConversation(worker) }),
+    ...extra,
+  };
+  return { ...item, historical: Boolean(extra.historical) };
+}
+
 export function detectSystemAttention(swarm, roster, messages, channels, nowMs = Date.now()) {
   const items = [];
   const live = roster.filter((w) => w.state !== 'killed' && w.name !== 'coordinator');
@@ -1127,7 +1173,11 @@ export function detectSystemAttention(swarm, roster, messages, channels, nowMs =
         kind = 'stuck'; text = 'Working without a board or state update for over 10 minutes.';
       }
     }
-    if (kind) items.push({ kind, agent: w.name, text });
+    if (kind) {
+      const item = attentionFields(w, { kind, agent: w.name, text });
+      item.historical = classifyHistoricalAttention(item, roster, nowMs);
+      items.push(item);
+    }
   }
   if (ordinary.length && ordinary.every((w) => ['waiting', 'stopped'].includes(w.state))) {
     const last = posts.at(-1);
@@ -1145,7 +1195,9 @@ export function detectSystemAttention(swarm, roster, messages, channels, nowMs =
       const text = member ? `Unanswered mention for @${member.name} while all workers are parked.`
         : result ? `Result #${result.seq} has no addressee and all workers are parked.`
         : 'All workers are parked before the coordinator marked the task [done].';
-      items.push({ kind: 'stall', agent: member?.name || sender(result) || 'coordinator', text });
+      const actor = member?.name || sender(result) || 'coordinator';
+      items.push(attentionFields(member, { kind: 'stall', agent: actor, text, display_title: member?.display_title || actor,
+        timestamp: last?.created_at || last?.time || swarm?.updated_at || null, historical: false }));
     }
   }
   return items;

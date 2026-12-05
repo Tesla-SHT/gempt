@@ -13,6 +13,7 @@ import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
   computeMentionEdges, getBoardHead, getSwarmOverview, getWorker, listRoster, listSwarms, openSwarmDb,
   readBoardMessages, readSwarmSnapshot, resolveSwarmDbPath, updateWorker, validateSwarmId, validateWorkerName,
+  classifyHistoricalAttention,
 } from './swarm-bus.mjs';
 import { activeAt, channelsAt, effectiveChannels, mentionsOf } from './swarm-channels.mjs';
 import { readNativeSwarm } from './swarm-native-reader.mjs';
@@ -302,17 +303,14 @@ async function getOverview(args, options) {
     const totals = overview.roster.some((worker) => worker.role === 'lead' || worker.parent_run_id)
       ? rootRunTotalsFor(sessionsDir, (run) => run.swarm_id === swarmId && recordInWorkspace(run, roots)) : new Map();
     const roster = overview.roster.map((worker) => {
-      if (!worker.run_id) return worker;
+      if (!worker.run_id) return { ...worker, ...runFields(null, null, worker) };
       let record;
       try { record = readRun(worker.run_id, sessionsDir, { readonly: true }); }
-      catch (err) { if (err.status === 400 || err.status === 404) return worker; throw err; }
+      catch (err) { if (err.status === 400 || err.status === 404) return { ...worker, ...runFields(null, null, worker) }; throw err; }
       if (!recordInWorkspace(record, roots) || (record.swarm_id && record.swarm_id !== swarmId)
-          || (record.swarm_agent && record.swarm_agent !== worker.name)) return worker;
+          || (record.swarm_agent && record.swarm_agent !== worker.name)) return { ...worker, ...runFields(null, null, worker) };
       const run = runSummary(record, true);
-      return { ...worker, ...(totals.has(run.run_id) && { root_totals: totals.get(run.run_id) }),
-        root_run_id: run.root_run_id, depth: run.depth, cli: record.result?.cli || record.cli || worker.cli, model: run.model || worker.model,
-        telemetry: { state: run.state, usage: run.usage, cache_hit_ratio: cacheHitRatio(run.usage),
-          last_message: run.last_message, can_control: run.can_control, can_interrupt: run.can_interrupt } };
+      return { ...worker, ...runFields(run, record, worker), ...(totals.has(run.run_id) && { root_totals: totals.get(run.run_id) }) };
     });
     const screenshots = collectScreenshots(db, overview.swarm, overview.roster, roots);
     return {
@@ -320,7 +318,8 @@ async function getOverview(args, options) {
       swarm: overview.swarm,
       roster,
       head: overview.head,
-      screenshots, counts, channels: overview.channels, edges: overview.edges, system_attention: overview.system_attention,
+      screenshots, counts, channels: overview.channels, edges: overview.edges,
+      system_attention: (overview.system_attention || []).map((item) => enrichAttention(item, roster)),
     };
   } finally {
     db.close();
@@ -493,15 +492,89 @@ function boardMessages(snapshot) {
 
 const nativeSwarmId = (id) => 'native-' + id;
 const runStateOf = (state) => ({ queued: 'working', running: 'working', waiting_gemini: 'waiting_reply' })[state] || 'stopped';
-const timeMs = (time) => Date.parse(time) || 0;
+const timeMs = (time) => {
+  if (typeof time === 'number') return time < 1e12 ? time * 1000 : time;
+  const parsed = Date.parse(time);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
 const items = (value) => Array.isArray(value) ? value : [];
+const runRecency = (record) => timeMs(record?.finished_at || record?.updated_at || record?.started_at || record?.created_at);
 
-function runFields(run) {
-  const { cli, model, run_id, session_id, worktree_path, host_conversation_id, state, last_message, can_control, can_interrupt,
-    root_run_id, parent_run_id, depth } = run;
-  const ratio = cacheHitRatio(run.usage);
-  return { cli, model, run_id, session_id, worktree_path, host_conversation_id, root_run_id, parent_run_id, depth, cache_hit_ratio: ratio,
-    telemetry: { state, last_message, can_control, can_interrupt, usage: run.usage, cache_hit_ratio: ratio } };
+export function sortRunsByRecency(records = []) {
+  return [...records].sort((a, b) => runRecency(b) - runRecency(a));
+}
+
+function conciseText(value, limit = 320) {
+  const text = String(value || '').replace(/\r/g, '').split('\n')
+    .map((line) => line.replace(/[\t ]+/g, ' ').trim()).filter(Boolean).slice(0, 2).join('\n');
+  if (text.length <= limit) return text;
+  const window = text.slice(0, limit + 1);
+  const boundary = Math.max(window.lastIndexOf(' '), window.lastIndexOf('\n'), window.lastIndexOf('。'),
+    window.lastIndexOf('，'), window.lastIndexOf('；'), window.lastIndexOf(';'));
+  return text.slice(0, boundary > limit * 0.55 ? boundary : limit).trim() + '…';
+}
+
+function summaryText(record, run, worker) {
+  const value = record?.progress?.last_message || record?.result?.text || run?.last_message || worker?.result_summary || '';
+  return conciseText(String(value).replace(/^\s*\[mode=[^\]]*\]\s*/i, ''), 360);
+}
+
+function errorTextSummary(record, worker) {
+  const value = record?.error || worker?.error_summary || worker?.error || '';
+  return conciseText(String(value).split(/\r?\n/, 1)[0], 240);
+}
+
+function runFields(run, record, worker = {}) {
+  const progress = record?.progress || {};
+  const commands = Array.isArray(progress.recent_commands) ? progress.recent_commands : [];
+  const latestCommand = commands.at(-1);
+  const ratio = run ? cacheHitRatio(run.usage) : worker.cache_hit_ratio ?? worker.telemetry?.cache_hit_ratio;
+  const title = record ? record.title || run?.title || worker.name : worker.display_title || worker.name;
+  const started_at = record?.started_at ?? run?.started_at ?? worker.started_at ?? null;
+  const finished_at = record?.finished_at ?? run?.finished_at ?? worker.finished_at ?? null;
+  const updated_at = record?.progress?.updated_at || record?.updated_at || record?.finished_at || record?.started_at
+    || record?.created_at || worker.updated_at || null;
+  return {
+    ...(run ? {
+      cli: run.cli || worker.cli, model: run.model || worker.model, run_id: run.run_id,
+      session_id: run.session_id || worker.session_id, worktree_path: run.worktree_path || worker.worktree_path,
+      host_conversation_id: run.host_conversation_id || worker.host_conversation_id || worker.conversationId,
+      root_run_id: run.root_run_id || worker.root_run_id, parent_run_id: run.parent_run_id || worker.parent_run_id,
+      depth: run.depth ?? worker.depth,
+    } : {}),
+    display_title: String(title || worker.name || '').trim(),
+    run_state: record?.state || run?.state || worker.run_state || worker.telemetry?.state || null,
+    phase: progress.phase ?? run?.progress?.phase ?? worker.phase ?? null,
+    last_command: progress.last_command || (typeof latestCommand === 'string' ? latestCommand : latestCommand?.command)
+      || run?.last_command || worker.last_command || null,
+    elapsed_sec: run?.elapsed_sec ?? record?.result?.elapsed_sec ?? worker.elapsed_sec ?? null,
+    started_at, finished_at, updated_at,
+    result_summary: summaryText(record, run, worker),
+    error_summary: errorTextSummary(record, worker),
+    implicit: Boolean(worker.implicit || record?.implicit_swarm_worker),
+    ...(Number.isFinite(ratio) && { cache_hit_ratio: ratio }),
+    ...(run && { telemetry: { state: run.state, last_message: run.last_message, can_control: run.can_control,
+      can_interrupt: run.can_interrupt, usage: run.usage, cache_hit_ratio: ratio } }),
+  };
+}
+
+function enrichAttention(item, roster) {
+  const actor = item.agent ?? item.member;
+  const worker = roster.find((entry) => entry?.name === actor);
+  const conversation = item.conversation_id || item.host_conversation_id || worker?.conversationId
+    || worker?.host_conversation_id || worker?.conversation_id;
+  const enriched = {
+    ...item,
+    run_id: item.run_id ?? worker?.run_id ?? null,
+    display_title: item.display_title || worker?.display_title || actor || '',
+    implicit: Boolean(item.implicit || worker?.implicit),
+    timestamp: worker?.finished_at || item.timestamp || worker?.updated_at || null,
+    run_state: item.run_state ?? worker?.run_state ?? worker?.telemetry?.state ?? null,
+    ...(conversation && { conversation_id: conversation }),
+    historical: Boolean(item.historical),
+  };
+  enriched.historical ||= classifyHistoricalAttention(enriched, roster);
+  return enriched;
 }
 
 function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
@@ -512,7 +585,7 @@ function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
     const host = record.host_conversation_id || swarmsById.get(record.swarm_id)?.host_conversation_id;
     if (ids.has(host) && recordInWorkspace(record, roots)) matching.push({ ...record, host_conversation_id: host });
   }
-  return matching.sort((a, b) => a.run_id.localeCompare(b.run_id));
+  return sortRunsByRecency(matching);
 }
 
 function projectReferences(view, sourceSeq, memberName = (name) => name) {
@@ -577,7 +650,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
       const run = record?.swarm_id === swarmId && record.swarm_agent === worker.name ? runs.get(record.run_id) : null;
       const name = nameOf(worker.name);
       if (run) attachments.set(run.run_id, name);
-      return [{ ...worker, name, origin: 'gempt', conversationId: host,
+      return [{ ...worker, ...runFields(run, run ? record : null, worker), name, origin: 'gempt', conversationId: host,
         control_swarm_id: swarmId, control_name: worker.name, isSelf: false }];
     });
     const authors = new Map(members.map(({ control_name, cli }) => [control_name, cli]));
@@ -610,7 +683,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
       run_id: run.run_id, channel: 'main', channel_mentions: [], via_channel: [], mentions: [], screenshots: [] };
     if (!attachment) {
       const state = runStateOf(run.state);
-      runMembers.push({ ...runFields(run), name, role: 'worker', origin: 'gempt', conversationId: run.host_conversation_id,
+      runMembers.push({ ...runFields(run, record, { name, implicit: true }), name, role: 'worker', origin: 'gempt', conversationId: run.host_conversation_id,
         state, status: state, channels: [], task_summary: run.title, error: run.error, activity: run.last_message });
     }
     const emit = (event, time, body) => {
@@ -642,7 +715,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
       ...(refs.length && { references: Object.fromEntries(refs.map(([, seq]) => [seq, resolveSeq(key, seq)])) }),
       ...(msg.reply_to_seq && { reply_to_seq: resolveSeq(key, msg.reply_to_seq) || null }) };
   });
-  const members = sources.flatMap(({ key, members }) => members.map((worker) => ({ ...worker,
+  const members = sources.flatMap(({ key, members }) => members.map((worker) => ({ ...runFields(null, null, worker), ...worker,
     last_read_seq: readThrough(key, worker.last_read_seq), wait_since: readThrough(key, worker.wait_since),
     last_post_seq: resolveSeq(key, worker.last_post_seq), lastPostSeq: resolveSeq(key, worker.last_post_seq),
     quota_paused_seq: resolveSeq(key, worker.quota_paused_seq) }))).concat(runMembers);
@@ -701,6 +774,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
     ...(item.seq && { seq: resolveSeq(source.key, item.seq) }) }))).concat(runAttention)) {
     attention.set(item.kind + ':' + item.agent, item);
   }
+  const enrichedAttention = [...attention.values()].map((item) => enrichAttention(item, members));
   const source = external.length || records.length ? 'hybrid' : 'native';
   const hidden = new Set(native.unseen);
   const readCursor = native.members.find(({ name }) => name === native.self)?.last_read_seq || 0;
@@ -709,7 +783,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
     .map(({ seq }) => seq);
   const merged = { ...swarm, source, goal_title: plan.goal?.title, goal_line: plan.goal?.line,
     updated_at: [native.updatedAt, ...external.map((item) => item.swarm.updated_at),
-    ...records.map((record) => record.finished_at || record.started_at || record.created_at)].filter(Boolean).sort().at(-1),
+    ...records.map((record) => record.finished_at || record.updated_at || record.started_at || record.created_at)].filter(Boolean).sort().at(-1),
     head: messages.at(-1)?.seq || 0, counts: countRosterStates(members) };
   const visibleSwarms = [merged, ...(scope === 'all' ? swarms.filter((item) => !related.has(item.id)) : [])];
   if (args.swarm_id && args.swarm_id !== id && args.swarm_id !== native.id && !related.has(args.swarm_id)) {
@@ -717,7 +791,7 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
   }
   return { ...context, source, native, external, sources, records, resolveSeq, swarm, swarms: visibleSwarms,
     self: native.self, members, messages, head: merged.head, unseen, edges: [...edgeMap.values()],
-    channels: [...channels.values()], attention: [...attention.values()], plan, view, narrator, narratorState, viewSource,
+    channels: [...channels.values()], attention: enrichedAttention, plan, view, narrator, narratorState, viewSource,
     rawKey: digest([native.rawRevision, sources.slice(1).map(({ board, view }) => [board.swarm, board.members, view.jsonMtime]), [...runs.values()].map((run) =>
       [run.run_id, run.cli, run.model, run.state, run.started_at, run.finished_at, run.usage, run.last_message, run.error])]) };
 }
@@ -832,22 +906,27 @@ function membersFor(snapshot, env) {
   const totals = snapshot.members.some((worker) => worker.role === 'lead' || worker.parent_run_id)
     ? rootRunTotalsFor(snapshot.sessionsDir, (run) => run.swarm_id === snapshot.swarm.id && recordInWorkspace(run, snapshot.roots)) : new Map();
   return snapshot.members.map((worker) => {
-    let run;
+    let run, record;
     let activity = { steps: 0, activity: '', activityKind: '' };
     if (worker.role === 'coordinator') {
       activity = readCoordinatorActivity(snapshot.swarm.host_conversation_id, env) || activity;
     }
     if (worker.run_id) {
       try {
-        const record = readRun(worker.run_id, snapshot.sessionsDir, { readonly: true });
-        if (recordInWorkspace(record, snapshot.roots) && record.swarm_id === snapshot.swarm.id && record.swarm_agent === worker.name) {
+        const candidate = readRun(worker.run_id, snapshot.sessionsDir, { readonly: true });
+        if (recordInWorkspace(candidate, snapshot.roots) && candidate.swarm_id === snapshot.swarm.id && candidate.swarm_agent === worker.name) {
+          record = candidate;
           run = runSummary(record, true);
           activity = readMemberActivity(record, snapshot.sessionsDir);
         }
       } catch (error) { if (![400, 404].includes(error.status)) throw error; }
     }
-    const fields = run ? { ...runFields(run), parent_run_id: run.parent_run_id || worker.parent_run_id } : {};
-    const state = run?.state === 'waiting_gemini' && worker.state !== 'killed' ? 'waiting_reply' : worker.state;
+    const fields = runFields(run, record, worker);
+    const state = worker.state === 'killed' ? 'killed'
+      : run?.state === 'waiting_gemini' ? 'waiting_reply'
+        : run?.state === 'finished' ? 'waiting'
+          : ['failed', 'timed_out', 'outcome_unknown', 'cancelled'].includes(run?.state) ? 'stopped'
+            : ['queued', 'running'].includes(run?.state) ? 'working' : worker.state;
     return { ...worker, ...fields, state, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
       isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
       status: state, killed: state === 'killed', roleWorker: roleWorker(worker),
@@ -863,7 +942,7 @@ function snapshotRaw(snapshot, view) {
       [board.swarm.id, snapshotRaw(board, view)]));
     const runs = snapshot.records.map((record) => {
       const member = snapshot.members.find((item) => item.run_id === record.run_id);
-      return { ...runFields(runSummary(record, true)), name: member?.name,
+      return { ...runFields(runSummary(record, true), record, member), name: member?.name,
         state: record.state, started_at: record.started_at, finished_at: record.finished_at, error: record.error };
     });
     const gempt = {
