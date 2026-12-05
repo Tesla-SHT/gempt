@@ -799,6 +799,20 @@ export function createGemptTools({ options = {}, env = process.env, ...host } = 
   }));
 }
 
+export function emptyReasoningBudgetWarning(reply, effort, maxTokens) {
+  const reasoningTokens = reply?.usage?.reasoning_tokens ?? reply?.usage?.output_tokens_details?.reasoning_tokens
+    ?? reply?.usage?.completion_tokens_details?.reasoning_tokens ?? 0;
+  const truncatedForTokens = reply?.incomplete_details?.reason === 'max_output_tokens' || reply?.stop_reason === 'length'
+    || (maxTokens != null && Number(reply?.usage?.output_tokens) >= maxTokens);
+  return reply?.text?.trim() || !truncatedForTokens || (effort === 'none' && reasoningTokens <= 0) ? null
+    : 'The visible response is empty because reasoning tokens exhausted max_output_tokens. Omit max_output_tokens, increase it, or use tier="chore" to reduce reasoning.';
+}
+
+export function selectExecSandbox({ access, sandboxConfig, sandboxCeiling }) {
+  const unrestrictedInspect = !sandboxCeiling && sandboxConfig.unrestrictedInspect === true;
+  return { sandbox: access === 'inspect' && !unrestrictedInspect ? 'read-only' : sandboxConfig.sandbox, unrestrictedInspect };
+}
+
 export function createExecutionTools({
   configPath,
   sessionsDir,
@@ -1050,7 +1064,15 @@ export function createExecutionTools({
         }
         if (!reply) throw lastErr || new Error('All consult candidates failed.');
         if (reply.warning) warnings.push(reply.warning);
+        const reasoningBudgetWarning = emptyReasoningBudgetWarning(reply, effort, maxTokens);
+        if (reasoningBudgetWarning) warnings.push(reasoningBudgetWarning);
         const elapsedSec = (Date.now() - t0) / 1000;
+        const adjustedTokens = maxTokens !== configuredMax ? {
+          requested_max_output_tokens: configuredMax, effective_max_output_tokens: maxTokens,
+        } : {};
+        const adjustedTimeout = timeoutSec !== configuredTimeout ? {
+          requested_timeout_sec: configuredTimeout, effective_timeout_sec: timeoutSec,
+        } : {};
 
         const agent = callingAgent(callCtx) || priorSession?.agent || '';
         const turn = priorTurns.filter((message) => message.role === 'assistant').length + 1;
@@ -1080,6 +1102,7 @@ export function createExecutionTools({
               work_split: workSplit, access: 'inspect',
               tier: resolved.tier, served_model: reply.servedModel || usedModel,
               requested_model: resolved.model, sent_model: usedModel, reasoning_effort: effort,
+              ...adjustedTokens, ...adjustedTimeout, ...(reasoningBudgetWarning ? { empty_due_to_reasoning_budget: true } : {}),
               warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec, usage: reply.usage, response_id: reply.responseId,
             },
           },
@@ -1107,6 +1130,7 @@ export function createExecutionTools({
           attempted_models: attemptedModels,
           served_model: reply.servedModel,
           reasoning_effort: effort,
+          ...adjustedTokens, ...adjustedTimeout, ...(reasoningBudgetWarning ? { empty_due_to_reasoning_budget: true } : {}),
           escalated: resolved.escalated,
           auto_effort: autoEffortInfo,
           elapsed_sec: Number(elapsedSec.toFixed(2)),
@@ -1218,15 +1242,14 @@ export function createExecutionTools({
         runtime.cfg = withDispatchPolicy(runtime.cfg, dispatchPolicy);
         const sandboxConfig = getExecSandboxConfig(runtime.cfg, args);
         const hostDefaultSandbox = sandboxConfig.defaultSandbox;
-        const unrestrictedInspect = !sandboxCeiling && sandboxConfig.unrestrictedInspect;
+        const { unrestrictedInspect, sandbox } = selectExecSandbox({ access: args.access, sandboxConfig, sandboxCeiling });
         const networkAccess = sandboxConfig.networkAccess && (!sandboxCeiling || sandboxCeiling.networkAccess);
-        const sandbox = sandboxCeiling && args.access === 'inspect' ? 'read-only' : sandboxConfig.sandbox;
 
         if (priorSession?.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
           throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
         }
 
-        const requestedSandbox = sandbox || hostDefaultSandbox;
+        const requestedSandbox = args.sandbox || hostDefaultSandbox;
         const sandboxUpgraded = Boolean(priorSession && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[requestedSandbox]
           && (unrestrictedInspect || (allowSandboxUpgrade && priorSession.sandbox === 'read-only')));
         const ceiling = priorSession && !sandboxUpgraded && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[hostDefaultSandbox]
@@ -1359,7 +1382,9 @@ export function createExecutionTools({
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: swarmFork.prompt } : null;
-        const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox };
+        const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
+          effective_sandbox: effectiveSandbox, effective_effort: effort,
+          ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
           sandbox: effectiveSandbox, network_access: networkAccess });
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
@@ -1436,7 +1461,9 @@ export function createExecutionTools({
           ...requestedSettings,
           transport: res.transport ?? record.transport ?? null,
           applied_effort: res.appliedEffort !== undefined ? res.appliedEffort : record.applied_effort ?? null,
-          applied_read_only: res.appliedReadOnly !== undefined ? res.appliedReadOnly : record.applied_read_only ?? null,
+          effective_effort: res.appliedEffort !== undefined ? res.appliedEffort : record.applied_effort ?? effort,
+          applied_read_only: res.appliedReadOnly !== undefined ? res.appliedReadOnly
+            : record.applied_read_only ?? (effectiveSandbox === 'read-only' ? 'access_inspect' : null),
           runtime_capabilities: { ...runner.capabilities, ...record.runtime_capabilities, ...res.runtimeCapabilities },
           native_session_id: res.nativeSessionId || res.runnerSessionId || nativeSessionId(record),
         };

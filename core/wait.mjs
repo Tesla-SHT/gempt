@@ -12,7 +12,8 @@ import { visitJournal } from './run-journal.mjs';
 import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 
 const HEARTBEAT_SEC = 30;
-const STALE_SEC = 0;
+const configuredStaleSec = Number(process.env.GEMPT_WAIT_STALE_SEC);
+const STALE_SEC = Number.isFinite(configuredStaleSec) && configuredStaleSec >= 0 ? configuredStaleSec : 180;
 const COMPLETE_COMPACT_BYTES = 16 * 1024;
 const FULL_COMMAND_BYTES = 1024;
 const FULL_OUTPUT_TAIL_BYTES = 2048;
@@ -70,10 +71,11 @@ function preview(value) {
   return line.length <= 80 ? line : `${line.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '')}…`;
 }
 
-function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
+export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = false) {
   const started = performance.now();
   const wallStart = Date.now();
   const journalCache = new Map();
+  const warnedStale = new Set();
   let nextHeartbeat = heartbeatSec * 1000;
   let previousSummary;
   return {
@@ -94,7 +96,14 @@ function waitMonitor(heartbeatSec, staleSec, sessionsDir) {
         const info = record ? activity(record, sessionsDir, updated) : { updated };
         const age = Math.max(0, now - (info.updated || wallStart));
         if (staleSec > 0 && age >= staleSec * 1000) {
-          stalls.set(label, { stalled: true, stale_sec: staleSec, reason: 'no_progress' });
+          if (!warnOnly) stalls.set(label, { stalled: true, stale_sec: staleSec, reason: 'no_progress' });
+          if (warnOnly && Number.isSafeInteger(record?.pid) && record.pid > 0 && !warnedStale.has(label)) {
+            warnedStale.add(label);
+            const liveness = Number.isSafeInteger(record?.pid) && record.pid > 0 ? (pidAlive(record.pid) ? 'alive' : 'dead') : 'unknown';
+            console.error(`[gempt-wait] stale: ${label || record?.run_id || 'worker'} has no progress for ${Math.floor(age / 1000)}s (threshold=${staleSec}s, worker_pid=${liveness})`);
+          }
+        } else if (age < staleSec * 1000) {
+          warnedStale.delete(label);
         }
         if (heartbeat) {
           const phase = record?.progress?.phase || record?.state || 'working';
@@ -215,11 +224,11 @@ function isAttentionWorker(worker) {
 
 export async function waitForBoard(swarmId, {
   since = 0, allMessages = false, channel, sessionsDir, pollIntervalMs, timeoutMs = Infinity,
-  heartbeatSec = HEARTBEAT_SEC, staleSec = STALE_SEC,
+  heartbeatSec = HEARTBEAT_SEC, staleSec = STALE_SEC, staleSecExplicit = false,
 } = {}) {
   const after = Math.max(0, Math.trunc(Number(since) || 0));
   const deadline = Number.isFinite(timeoutMs) ? performance.now() + timeoutMs : Infinity;
-  const monitor = waitMonitor(heartbeatSec, staleSec, sessionsDir);
+  const monitor = waitMonitor(heartbeatSec, staleSec, sessionsDir, !staleSecExplicit);
   const monitorMs = Math.min(heartbeatSec || Infinity, staleSec || Infinity) * 1000;
   const db = await openSwarmDb(sessionsDir);
   try {
@@ -412,6 +421,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
         sessionsDir,
         heartbeatSec,
         staleSec,
+        staleSecExplicit: values['stale-sec'] !== undefined,
       });
       console.log(JSON.stringify(snapshot));
       return Number(Boolean(snapshot.stalled));
@@ -425,7 +435,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     }
     const waitAll = Boolean(values.all || values['wait-all']);
     const wait = !readOnly || values.wait || waitAll;
-    const monitor = wait ? waitMonitor(heartbeatSec, staleSec, sessionsDir) : null;
+    const monitor = wait ? waitMonitor(heartbeatSec, staleSec, sessionsDir, values['stale-sec'] === undefined) : null;
     let stalls = new Map();
     const result = await waitForRuns(ids, { waitAll, sessionsDir, timeoutSec: wait ? undefined : 0,
       heartbeatSec, staleSec,

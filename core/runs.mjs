@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,7 +15,7 @@ import { readHostContext } from './host-context.mjs';
 import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
 import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
-import { saveRun, turnEvidence } from './run-journal.mjs';
+import { saveRun, turnEvidence, visitJournal } from './run-journal.mjs';
 import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { terminateProcessTree } from './runners/detect.mjs';
@@ -61,6 +61,65 @@ export function runnerCanReconcile(record) {
 function journalEvidence(record, directory) {
   const turnId = turnOf(record);
   return turnId ? turnEvidence(join(directory, 'events.jsonl'), threadOf(record), turnId) : {};
+}
+
+function recoverPartialEvidence(record, sessionsDir) {
+  const existing = record.progress?.partial_evidence;
+  if (existing && Buffer.byteLength(JSON.stringify(existing)) <= 2048) return existing;
+  const commands = [], messages = [];
+  let fd;
+  try {
+    fd = openSync(join(runDirectory(record.run_id, sessionsDir), 'events.jsonl'), 'r');
+    visitJournal(fd, fstatSync(fd).size, 0, ({ method, params }) => {
+      if (method === 'item/completed' && params?.item?.type === 'commandExecution'
+          && ['completed', 'failed'].includes(params.item.status)) {
+        commands.push({ command: fitString(params.item.command, 160),
+          ...(Number.isInteger(params.item.exitCode) ? { exit_code: params.item.exitCode } : {}),
+          output_excerpt: fitString(params.item.aggregatedOutput || params.item.output, 300, true) });
+      }
+      if (method === 'item/completed' && params?.item?.type === 'agentMessage' && params.item.text?.trim()) {
+        messages.push(params.item.text);
+      }
+    });
+  } catch (error) {
+    if (!['ENOENT', 'EACCES'].includes(error.code)) throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  const evidence = {};
+  const lastMessage = messages.at(-1) || (typeof record.progress?.last_message === 'string' ? record.progress.last_message : '');
+  if (lastMessage) evidence.last_message = fitString(lastMessage, 300);
+  const touched = [...new Set((record.progress?.touched_files || record.result?.touched_files || [])
+    .filter(file => typeof file === 'string' && file))].slice(0, 8);
+  if (touched.length) evidence.touched_files = touched.map(file => fitString(file, 120));
+  if (commands.length) evidence.recent_commands = commands.slice(-5);
+  while (Object.keys(evidence).length && Buffer.byteLength(JSON.stringify(evidence)) > 2048) {
+    const withOutput = evidence.recent_commands?.filter(command => command.output_excerpt);
+    const longest = withOutput?.sort((left, right) => right.output_excerpt.length - left.output_excerpt.length)[0];
+    if (longest) {
+      longest.output_excerpt = fitString(longest.output_excerpt, Math.max(0, Math.floor(longest.output_excerpt.length / 2)), true);
+      if (!longest.output_excerpt) delete longest.output_excerpt;
+    } else if (evidence.last_message) {
+      evidence.last_message = fitString(evidence.last_message, Math.max(0, Math.floor(evidence.last_message.length / 2)));
+      if (!evidence.last_message) delete evidence.last_message;
+    } else if (evidence.recent_commands?.length > 1) {
+      evidence.recent_commands.shift();
+    } else if (evidence.touched_files?.length > 1) {
+      evidence.touched_files.pop();
+    } else {
+      delete evidence.recent_commands;
+      delete evidence.touched_files;
+      delete evidence.last_message;
+    }
+  }
+  return Object.keys(evidence).length ? evidence : undefined;
+}
+
+function attachPartialEvidence(record, sessionsDir) {
+  if (!['failed', 'outcome_unknown'].includes(record.state)) return;
+  const evidence = recoverPartialEvidence(record, sessionsDir);
+  if (!evidence) return;
+  record.progress = { ...record.progress, partial_evidence: evidence };
 }
 
 export function isRecentUnconfirmedRun(record, nowMs = Date.now(), modifiedAtMs = null) {
@@ -231,6 +290,7 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
         const evidence = journalEvidence(fresh, dirname(path));
         if (terminalTurn(evidence.terminal)) applyTerminal(fresh, evidence.terminal, evidence);
         if (fresh.state !== 'outcome_unknown') fresh.finished_at ||= new Date().toISOString();
+        attachPartialEvidence(fresh, sessionsDir);
         fresh.waiting_since = null;
         saveCompletedRun(path, fresh, sessionsDir);
       }
@@ -239,6 +299,7 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
   }
   const source = recordSourceCwd(record);
   if (source) record.source_cwd = source;
+  attachPartialEvidence(record, sessionsDir);
   record.title = normalizeTitle(record.title, record.goal, source || record.cwd);
   return record;
 }
@@ -646,9 +707,27 @@ function failedCommands(commands) {
       output_tail: fitString(entry.output_tail || entry.output, 240, true) }));
 }
 
+function sessionHoldRemainingSec(record, nowMs = Date.now()) {
+  if (record.deadline != null && Number.isFinite(record.deadline)) {
+    return Math.max(0, Math.ceil(record.deadline - nowMs / 1000));
+  }
+  const ts = [record.unconfirmed_at, record.finished_at, record.progress?.updated_at, record.started_at, record.created_at]
+    .map(value => typeof value === 'string' ? Date.parse(value) : (typeof value === 'number' ? value * (value < 1e12 ? 1000 : 1) : NaN))
+    .find(Number.isFinite);
+  return Number.isFinite(ts) ? Math.max(0, Math.ceil(UNCONFIRMED_HOLD_MS - (nowMs - ts))) : Math.ceil(UNCONFIRMED_HOLD_MS / 1000);
+}
+
 export function compactRunReceipt(record, stall) {
   const result = record.result || {}, progress = record.progress || {};
   const receipt = { ...stall };
+  if (['failed', 'outcome_unknown'].includes(record.state)) {
+    const evidence = progress.partial_evidence || recoverPartialEvidence(record, resolveSessionsDir());
+    if (evidence && Object.keys(evidence).length) receipt.partial_evidence = evidence;
+  }
+  if (record.state === 'outcome_unknown' && record.remote_turn_unconfirmed) {
+    receipt.session_hold_remaining_sec = sessionHoldRemainingSec(record);
+    receipt.unlock_hint = `gpt_ctl(action="interrupt", run_id="${record.run_id}")`;
+  }
   for (const key of ['run_id', 'session_id', 'state', 'cli', 'model', 'tier', 'sandbox', 'cwd', 'worktree_path',
     'elapsed_sec', 'created_at', 'finished_at', 'waiting_since']) {
     const value = record[key] ?? result[key];
@@ -719,20 +798,26 @@ export function replyToolCall(runId, callId, answer, { success = true, sessionsD
   if (typeof answer !== 'string' || typeof success !== 'boolean') {
     throw new Error('Tool reply requires a text answer and boolean success.');
   }
-  const record = readRun(runId, sessionsDir);
-  if (!pendingToolCalls(record).some((call) => call.call_id === callId)) {
-    throw new Error(`Run ${runId} is not waiting for tool call ${callId}.`);
-  }
-  try {
-    atomicJson(path, { answer, success }, { exclusive: true });
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const prior = JSON.parse(readFileSync(path, 'utf8'));
-    if (prior.answer !== answer || prior.success !== success || Object.keys(prior).length !== 2) {
-      throw new Error('A different reply was already submitted for this tool call.');
+  return withLockSync(join(runDirectory(runId, sessionsDir), 'reply.lock'), () => {
+    const record = readRun(runId, sessionsDir);
+    const pendingCall = record.pending_tool_call ?? pendingToolCalls(record)[0];
+    const waitingCall = Array.isArray(record.pending_tool_calls)
+      ? pendingToolCalls(record).find((call) => call.call_id === callId) : pendingCall;
+    if (record.state !== 'waiting_gemini' || waitingCall?.call_id !== callId
+        || !pendingToolCalls(record).some((call) => call.call_id === callId)) {
+      throw Object.assign(new Error(`Run ${runId} is not waiting for tool call ${callId}.`), { status: 409, conflict: true });
     }
-  }
-  return { ok: true, run_id: runId, session_id: record.session_id, call_id: callId };
+    try {
+      atomicJson(path, { answer, success }, { exclusive: true });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const prior = JSON.parse(readFileSync(path, 'utf8'));
+      if (prior.answer !== answer || prior.success !== success || Object.keys(prior).length !== 2) {
+        throw Object.assign(new Error('A different reply was already submitted for this tool call.'), { status: 409, conflict: true });
+      }
+    }
+    return { ok: true, run_id: runId, session_id: record.session_id, call_id: callId };
+  });
 }
 
 export function stateEntries(sessionsDir, { fresh = false } = {}) {
