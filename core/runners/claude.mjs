@@ -1,5 +1,7 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import {
   buildRunnerBaseEnv,
@@ -15,6 +17,15 @@ import {
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
+
+const liveControls = new Map();
+
+function closeClaudeControl(control) {
+  if (!control) return;
+  liveControls.delete(control.runId);
+  if (control.stdin && !control.stdin.destroyed) control.stdin.end();
+  if (control.server?.listening) control.server.close();
+}
 
 function extractTextBlocks(content) {
   if (typeof content === 'string') return content;
@@ -122,11 +133,15 @@ export const claudeRunner = {
     const appliedEffort = canSetEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(level) ? level : null;
     if (appliedEffort) args.push('--effort', appliedEffort);
     const canFork = supports(/--resume\b/) && supports(/--fork-session\b/);
+    const duplex = supports(/--input-format\b/) && env.GEMPT_CLAUDE_FORCE_ONESHOT !== '1';
+    if (duplex) args.push('--input-format', 'stream-json');
     const fork = canFork && ctx.nativeFork;
     const meta = journal.setRuntimeMeta({
       transport: 'cli', appliedEffort, appliedReadOnly: sandbox === 'read-only' ? 'plan_mode' : null,
       forkMode: journal.record.fork_mode ?? null,
-      runtimeCapabilities: { ...this.capabilities, effort: canSetEffort, fork: canFork },
+      runtimeCapabilities: {
+        ...this.capabilities, persistent: duplex, steer: duplex, effort: canSetEffort, fork: canFork,
+      },
     });
     if (ctx.nativeFork && !fork) {
       meta.forkMode = 'summary_fallback';
@@ -166,6 +181,46 @@ export const claudeRunner = {
       },
     });
 
+    let control;
+    let controlToken;
+    let controlUrl;
+    if (duplex) {
+      controlToken = randomBytes(24).toString('hex');
+      control = { runId: journal.record.run_id, server: null, stdin: null };
+      control.server = createServer((req, res) => {
+        if (req.method !== 'POST' || req.url !== '/steer') {
+          res.writeHead(404).end();
+          return;
+        }
+        if (req.headers.authorization !== `Bearer ${controlToken}`) {
+          res.writeHead(401).end();
+          return;
+        }
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          try {
+            const { message } = JSON.parse(body || '{}');
+            if (typeof message !== 'string' || !message.trim() || !control.stdin || control.stdin.destroyed) {
+              res.writeHead(400).end();
+              return;
+            }
+            control.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: message } })}\n`);
+            res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+          } catch {
+            res.writeHead(400).end();
+          }
+        });
+      });
+      await new Promise((resolve, reject) => {
+        control.server.once('error', reject);
+        control.server.listen(0, '127.0.0.1', resolve);
+      });
+      controlUrl = `http://127.0.0.1:${control.server.address().port}`;
+      liveControls.set(control.runId, control);
+    }
+
     const child = spawn(invocation.command, invocation.buildArgs(args), {
       cwd,
       env: childEnv,
@@ -175,6 +230,10 @@ export const claudeRunner = {
       ...invocation.options,
     });
     journal.setRunnerPid(child.pid);
+    if (control) {
+      control.stdin = child.stdin;
+      journal.setIdentity(journal.getThreadId(), undefined, { control_url: controlUrl, control_token: controlToken });
+    }
 
     let timedOut = false;
     let stderr = '';
@@ -263,6 +322,7 @@ export const claudeRunner = {
           resultText = ev.result.trim();
         }
         if (ev.is_error) resultIsError = true;
+        if (duplex && control.stdin && !control.stdin.destroyed) control.stdin.end();
       }
     };
 
@@ -279,7 +339,11 @@ export const claudeRunner = {
     });
 
     child.stdin.on('error', () => {});
-    child.stdin.end(String(fork?.prompt ?? prompt));
+    if (duplex) {
+      child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: String(fork?.prompt ?? prompt) } })}\n`);
+    } else {
+      child.stdin.end(String(fork?.prompt ?? prompt));
+    }
 
     const exitResult = await new Promise((resolveExit, rejectExit) => {
       child.once('error', (err) => {
@@ -289,6 +353,7 @@ export const claudeRunner = {
       child.once('close', (code, signal) => resolveExit({ code, signal }));
     }).finally(() => {
       timer?.();
+      closeClaudeControl(control);
     });
     await rlClosed;
     await forkRecorded;
@@ -341,7 +406,27 @@ export const claudeRunner = {
     };
   },
 
-  async interrupt(record, { runDir }) {
+  async steer(record, message) {
+    const meta = record?.runner_meta || {};
+    if (!meta.control_url || !meta.control_token) {
+      throw Object.assign(new Error(`Claude run ${record?.run_id} has no live duplex control channel.`), { status: 409 });
+    }
+    const response = await fetch(`${meta.control_url}/steer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${meta.control_token}` },
+      body: JSON.stringify({ message: String(message) }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Object.assign(new Error(`Claude steer failed (${response.status}).`), { status: response.status === 401 ? 409 : 503 });
+    }
+    await response.body?.cancel();
+    return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: this.id };
+  },
+
+  async interrupt(record, { runDir } = {}) {
+    closeClaudeControl(liveControls.get(record?.run_id));
     if (runDir) markRunInterruptRequested(runDir);
     terminateProcessTree(record.runner_pid || record.pid);
     return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: this.id };

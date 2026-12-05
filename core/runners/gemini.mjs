@@ -1,6 +1,6 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,6 +12,7 @@ import {
 } from './detect.mjs';
 import {
   createRunJournal,
+  getBoardMcpSpec,
   TurnInterrupted,
   isRunInterruptRequested,
   markRunInterruptRequested,
@@ -45,7 +46,7 @@ export const geminiRunner = {
     persistent: false,
     steer: false,
     askGemini: false,
-    boardMcp: false,
+    boardMcp: true,
     osSandbox: false,
     resume: true,
     fork: false,
@@ -134,17 +135,28 @@ export const geminiRunner = {
     let meta;
     let stdinPrompt;
     try {
+      const boardMcp = getBoardMcpSpec({ swarmId, swarmAgent, sessionsDir, configPath, env });
       let resume = runnerSessionId;
       let turnPrompt = prompt;
-      if (cleanGateway && !childEnv.GEMINI_CLI_HOME) {
-        const baseDir = runDir || (temporaryDir = mkdtempSync(join(tmpdir(), 'gempt-gemini-')));
-        const geminiHome = resolve(baseDir, 'gemini-home');
-        const settingsDir = join(geminiHome, '.gemini');
+      if (cleanGateway || boardMcp) {
+        if (!childEnv.GEMINI_CLI_HOME) {
+          const baseDir = runDir || (temporaryDir = mkdtempSync(join(tmpdir(), 'gempt-gemini-')));
+          childEnv.GEMINI_CLI_HOME = resolve(baseDir, 'gemini-home');
+        }
+        const settingsDir = join(resolve(childEnv.GEMINI_CLI_HOME), '.gemini');
+        const settingsPath = join(settingsDir, 'settings.json');
+        const existingSettings = existsSync(settingsPath);
         mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
-        writeFileSync(join(settingsDir, 'settings.json'), JSON.stringify({
-          security: { auth: { selectedType: 'gemini-api-key' } },
-        }), { mode: 0o600 });
-        childEnv.GEMINI_CLI_HOME = geminiHome;
+        const settings = existingSettings ? JSON.parse(readFileSync(settingsPath, 'utf8')) : {};
+        if (cleanGateway && !existingSettings) settings.security = { auth: { selectedType: 'gemini-api-key' } };
+        if (boardMcp) {
+          const [command, ...args] = boardMcp.command;
+          settings.mcpServers = {
+            ...(settings.mcpServers || {}),
+            gempt_board: { command, args, env: boardMcp.environment, trust: true },
+          };
+        }
+        writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
         // Gemini stores native chats inside its CLI home. Older GemPT turns can replay their saved transcript.
         if (resume && !copyGeminiChats(previousRunDir, settingsDir) && onSessionMissing) {
           resume = undefined;
