@@ -6,7 +6,7 @@ import { atomicJson, withLockSync } from './state.mjs';
 
 const writeRetry = new Int32Array(new SharedArrayBuffer(4));
 const receiptJournals = new Map();
-const receiptIndexPath = runs => join(dirname(runs), '.fresh-cursors', 'run-receipts-v1.jsonl');
+const receiptIndexPath = runs => join(dirname(runs), '.fresh-cursors', 'run-receipts-v2.jsonl');
 
 function writeJson(path, record, flush) {
   for (let attempt = 0; ; attempt++) {

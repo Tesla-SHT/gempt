@@ -223,8 +223,8 @@ function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, valid
 
 export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
   const runs = join(sessions, 'runs');
-  const cachePath = join(sessions, '.fresh-cursors', 'runs.json');
-  const validationPath = join(sessions, '.fresh-cursors', 'run-root-v1.json');
+  const cachePath = join(sessions, '.fresh-cursors', 'runs-v2.json');
+  const validationPath = join(sessions, '.fresh-cursors', 'run-root-v2.json');
   const diagnostics = { stateStats: 0, stateReads: 0, journalBytes: 0, journalFallback: false };
   const previous = lastLegacyReceipts?.runs === runs ? lastLegacyReceipts : null;
   let listing;
@@ -283,7 +283,7 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
     const key = hash(conversationId);
     const cachePath = join(sessions, '.fresh-cursors', key);
     const prior = lastHost?.cachePath === cachePath ? lastHost : {
-      transcript: readJsonSafe(cachePath + '.transcript.json'), files: readJsonSafe(cachePath + '.receipts.json'),
+      transcript: readJsonSafe(cachePath + '.transcript.json'), files: readJsonSafe(cachePath + '.receipts-v2.json'),
     };
     const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
     const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
@@ -317,7 +317,7 @@ function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.G
       tokens.gpt += item.gpt;
       tokens.gemini += item.gemini;
     }
-    if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts.json', files);
+    if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts-v2.json', files);
     lastHost = { cachePath, transcript, files, fileCount };
   }
   return tokens;

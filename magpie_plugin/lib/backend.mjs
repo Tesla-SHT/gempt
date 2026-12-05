@@ -7,6 +7,7 @@ import { WORKLOAD } from '../../core/assets.mjs';
 import { agyInstallPaths, RUNTIME_ROOT, resolvePluginRoot } from '../../core/bundle-paths.mjs';
 import { GEMPT_VERSION } from '../../core/config.mjs';
 import { readRun, refreshRun } from '../../core/runs.mjs';
+import { reapDeadLocalRuns } from '../../core/reaper.mjs';
 import { resolveNodeExecutable } from '../../core/node-executable.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
@@ -321,6 +322,7 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
   const recommended = subscription.recommended;
   const pairings = Object.fromEntries(Object.keys(WORKLOAD.pairings).map((family) => [family, getPairing(policy, family)]));
   const clients = detectClients({ magpieConfigDir: resolvedMagpieDir, antigravityPluginDir, agyBinDir });
+  const reaped = await reapDeadLocalRuns({ sessionsDir: resolvedSessionsDir, env });
   const mcpSnippet = buildMcpSnippet({ antigravityPluginDir });
 
   const tiersObj = rawCfg?.tiers || {};
@@ -363,8 +365,26 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
     magpieConfigDir: resolvedMagpieDir,
   });
 
+  const runState = readRunState({ appServer, activeRuns });
+  const installedVersion = clients.agy_install.installed_version;
+  const pluginStale = Boolean(installedVersion && installedVersion !== clients.agy_install.bundled_version);
+  const sidecarStale = Boolean(runState.app_server.degraded || runState.app_server.quarantine || runState.app_server.draining);
+  const deadLocalRuns = reaped.dead_local_runs;
+  const staleReasons = [
+    ...(deadLocalRuns.length ? ['dead_local_runs'] : []),
+    ...(pluginStale ? ['plugin_build'] : []),
+    ...(sidecarStale ? ['sidecar_runtime'] : []),
+  ];
+
   return {
-    ...readRunState({ appServer, activeRuns }),
+    ...runState,
+    runtime_stale: {
+      stale: staleReasons.length > 0,
+      dead_local_runs: deadLocalRuns,
+      plugin_stale: pluginStale,
+      sidecar_stale: sidecarStale,
+      reasons: staleReasons,
+    },
     ...fields,
     features: { ...FEATURES },
     configured,
