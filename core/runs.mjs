@@ -531,11 +531,11 @@ export async function waitForRun(runId, opts) {
   return (await waitForRuns([runId], opts)).runs[runId];
 }
 
-function controlReason(record, runner, action) {
+export function controlReason(record, runner, action) {
   const canReachTurn = ['running', 'waiting_gemini'].includes(record.state)
     || (action === 'interrupt' && record.remote_turn_unconfirmed);
   if (!canReachTurn) return 'inactive';
-  if (!runner?.[action] || runner.capabilities[action] === false || record.runtime_capabilities?.[action] === false) {
+  if (typeof runner?.[action] !== 'function' || runner.capabilities?.[action] === false || record.runtime_capabilities?.[action] === false) {
     return 'unsupported';
   }
   if (runner.canControl?.(record, action) === false) return 'missing_identity';
