@@ -131,6 +131,14 @@ test('owned_paths violation fails the run and reports violating paths', (t) => {
   assert.deepEqual(result.owned_paths_result.violations, ['outside.txt']);
 });
 
+test('runtime page API and worktree handlers stay within the installed runtime', async () => {
+  for (const relativePath of ['magpie_plugin/lib/page-api.mjs', 'magpie_plugin/lib/worktree-api.mjs']) {
+    const url = new URL(`../${relativePath}`, import.meta.url);
+    assert.doesNotMatch(readFileSync(url, 'utf8'), /['"]\.\.\/plugin\//);
+    await import(url.href);
+  }
+});
+
 test('sidecar worktree-diff returns bounded content, stat, and files', async (t) => {
   const { source, env } = fixture(t);
   const worktree = ensureShareWorktree(source, 'test-session', env).worktree_root;

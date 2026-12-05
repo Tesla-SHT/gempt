@@ -21,7 +21,7 @@ import { LIVE_OPERATIONS, runLiveOperation } from '../../core/live-service.mjs';
 import { interruptRun } from '../../core/runs.mjs';
 import { SWARM_OPERATIONS, runSwarmOperation } from '../../core/swarm-service.mjs';
 import { installAgy } from '../../core/agy-install.mjs';
-import { loadWorktreeHandlers } from '../../plugin/sidecars/gempt_live/worktree-api.mjs';
+import { loadWorktreeHandlers } from './worktree-api.mjs';
 
 export async function dispatchPageApi({ method, url, rawPath = url.pathname, readBody, opaqueOrigin, sidecarWriteAuthorized }, options) {
   const pathname = url.pathname;
