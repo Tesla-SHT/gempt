@@ -72,6 +72,24 @@ const VALID_EFFORTS_SET = new Set(VALID_EFFORTS);
 const VALID_API_MODES = new Set(['responses', 'chat']);
 const SANDBOX_RANK = Object.freeze({ 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 });
 const MAX_GATEWAY_RESPONSE_BYTES = 128 * 1024 * 1024;
+const VERIFY_CMD_SCHEMA = { type: 'string', description: 'Verification command to run before accepting the result.' };
+const MAX_VERIFY_RETRIES_SCHEMA = { type: 'integer', minimum: 0, description: 'Maximum verification retries.' };
+const OWNED_PATHS_SCHEMA = { type: 'array', items: { type: 'string' }, description: 'Paths this worker owns.' };
+const DEPENDS_ON_SCHEMA = { type: 'array', items: { type: 'string' }, description: 'Member names or run IDs that must complete first.' };
+
+for (const tool of TOOLS) {
+  if (!['gpt_run', 'gpt_swarm'].includes(tool.name)) continue;
+  const properties = tool.inputSchema.properties;
+  properties.verify_cmd = VERIFY_CMD_SCHEMA;
+  properties.max_verify_retries = MAX_VERIFY_RETRIES_SCHEMA;
+  properties.owned_paths = OWNED_PATHS_SCHEMA;
+  if (tool.name === 'gpt_swarm') {
+    properties.depends_on = DEPENDS_ON_SCHEMA;
+    properties.role.enum = [...new Set([...properties.role.enum, 'scout', 'integrator', 'verifier'])];
+    properties.reasoning_effort = { type: 'string', enum: [...VALID_EFFORTS_SET] };
+    properties.effort = { type: 'string', enum: [...VALID_EFFORTS_SET], description: 'Alias for reasoning_effort.' };
+  }
+}
 const EXEC_STRIP_ENV = [
   'CODEX_WINDOWS_REGISTERED_CORE',
   'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY',

@@ -7,7 +7,7 @@ import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
+import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, VALID_EFFORTS, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
@@ -23,6 +23,57 @@ import { ALL, MAIN, ROLE_WORKER_RE, effectiveChannels, homeChannelOf, validateCh
 
 const VALID_SWARM_ACTIONS = ['title', 'plan', 'add', 'status', 'model', 'models', 'kill', 'channel'];
 const VALID_BOARD_ACTIONS = ['post', 'read', 'wait', 'roster'];
+const VALID_WORKER_ROLES = ['worker', 'scout', 'narrator', 'integrator', 'verifier', 'monitor'];
+const DEPENDENCY_PARK_PREFIX = 'board_deps:';
+const SUCCESS_RUN_STATES = new Set(['finished', 'done', 'completed', 'succeeded']);
+const FAILURE_RUN_STATES = new Set(['failed', 'interrupted', 'stopped', 'cancelled', 'canceled', 'killed']);
+
+export function defaultEffortForRole(role) {
+  const normalized = String(role || '').trim().toLowerCase();
+  if (['scout', 'narrator'].includes(normalized)) return 'low';
+  if (normalized === 'integrator') return 'medium';
+  return undefined;
+}
+
+function dependencyMeta(worker) {
+  if (worker && Array.isArray(worker.depends_on)) return { depends_on: worker.depends_on };
+  const raw = worker?.parked_on;
+  if (typeof raw !== 'string' || !raw.startsWith(DEPENDENCY_PARK_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(DEPENDENCY_PARK_PREFIX.length));
+    return parsed && Array.isArray(parsed.depends_on) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function dependenciesOf(worker) {
+  return dependencyMeta(worker)?.depends_on || [];
+}
+
+function encodeDependencyMeta(meta) {
+  return DEPENDENCY_PARK_PREFIX + JSON.stringify(meta);
+}
+
+function normalizeDependsOn(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new Error('depends_on must be an array of non-empty member names or run IDs.');
+  }
+  return [...new Set(value.map((item) => item.trim()))];
+}
+
+function resolveWorkerEffort(args, role) {
+  const explicit = [args.reasoning_effort, args.effort].find((value) => value !== undefined && value !== null && String(value).trim());
+  if (explicit === undefined) return defaultEffortForRole(role);
+  const effort = String(explicit).trim().toLowerCase();
+  if (!VALID_EFFORTS.includes(effort)) throw new Error(`Invalid reasoning_effort '${explicit}'.`);
+  return effort;
+}
+
+function isRegularWorker(worker) {
+  return !['coordinator', 'monitor', 'narrator'].includes(worker.role);
+}
 
 function resolveEngineContext(args = {}, options = {}) {
   const env = options.env || process.env;
@@ -198,6 +249,7 @@ function compactRosterItem(worker) {
     last_seq: worker.last_seq,
     parked_on: worker.parked_on,
     error: worker.error,
+    ...(dependenciesOf(worker).length ? { depends_on: dependenciesOf(worker), blocked_on_deps: worker.state === 'waiting' } : {}),
   };
 }
 
@@ -230,8 +282,223 @@ function parentOf(worker) {
   return worker.parent_run_id ? { name: worker.added_by, runId: worker.parent_run_id } : undefined;
 }
 
+async function resolveDependencyRef(ref, roster, ctx, swarmId, { strict = true } = {}) {
+  const value = String(ref || '').trim();
+  const worker = roster.find((item) => item.name === value) || roster.find((item) => item.run_id === value);
+  if (worker) return { ref: value, worker, runId: worker.run_id || value };
+  if (/^[a-f0-9]{32}$/.test(value)) {
+    let record = null;
+    try {
+      record = ctx.readRunImpl(value, ctx.sessionsDir, { readonly: true });
+    } catch (error) {
+      if (error?.status !== 404) throw error;
+    }
+    if (record) {
+      if (record.swarm_id && record.swarm_id !== swarmId) {
+        throw new Error(`Dependency run '${value}' belongs to another swarm.`);
+      }
+      const member = record.swarm_agent ? roster.find((item) => item.name === record.swarm_agent) : null;
+      return { ref: value, worker: member, runId: value, record };
+    }
+  }
+  if (!strict) return null;
+  throw new Error(`Unknown depends_on target '${value}'.`);
+}
+
+function assertNoDependencyCycle(graph, starts) {
+  const visiting = new Set();
+  const visited = new Set();
+  const visit = (name, path) => {
+    if (visiting.has(name)) throw new Error(`Dependency cycle detected: ${[...path, name].join(' -> ')}.`);
+    if (visited.has(name)) return;
+    visiting.add(name);
+    for (const dependency of graph.get(name) || []) visit(dependency, [...path, name]);
+    visiting.delete(name);
+    visited.add(name);
+  };
+  for (const name of starts) visit(name, []);
+}
+
+async function prepareWorkerDependencies({ specs, runIds, dependsOn, roster, ctx, swarmId }) {
+  const incoming = specs.map((spec, index) => ({ ...spec, run_id: runIds[index], state: dependsOn.length ? 'waiting' : 'working' }));
+  const combined = [...roster, ...incoming];
+  const graph = new Map(combined.map((worker) => [worker.name, new Set()]));
+  for (const worker of roster) {
+    for (const ref of dependenciesOf(worker)) {
+      const target = await resolveDependencyRef(ref, combined, ctx, swarmId, { strict: false });
+      if (target?.worker) graph.get(worker.name)?.add(target.worker.name);
+    }
+  }
+  const resolved = incoming.map((worker) => []);
+  for (const [index, worker] of incoming.entries()) {
+    for (const ref of dependsOn) {
+      const target = await resolveDependencyRef(ref, combined, ctx, swarmId);
+      if (target.worker) graph.get(worker.name)?.add(target.worker.name);
+      resolved[index].push(target);
+    }
+  }
+  assertNoDependencyCycle(graph, incoming.map(({ name }) => name));
+  return resolved;
+}
+
+async function dependencyStatus(ref, roster, ctx, swarmId) {
+  const target = await resolveDependencyRef(ref, roster, ctx, swarmId, { strict: false });
+  if (!target) return { state: 'failed', reason: `dependency '${ref}' was not found` };
+  const worker = target.worker;
+  if (worker?.state === 'killed') return { state: 'failed', reason: `dependency '${ref}' was killed` };
+  if (worker && FAILURE_RUN_STATES.has(worker.state)) {
+    return { state: 'failed', reason: `dependency '${ref}' ${worker.state}${worker.error ? `: ${worker.error}` : ''}` };
+  }
+  if (worker && ['working', 'waiting_reply'].includes(worker.state)) return { state: 'pending' };
+  if (worker?.state === 'waiting' && dependenciesOf(worker).length) return { state: 'pending' };
+  let record = target.record || null;
+  if (!record && target.runId) {
+    try {
+      record = ctx.readRunImpl(target.runId, ctx.sessionsDir, { readonly: true });
+    } catch (error) {
+      if (error?.status !== 404) throw error;
+    }
+  }
+  if (record) {
+    const state = String(record.state || '').toLowerCase();
+    if (SUCCESS_RUN_STATES.has(state)) return { state: 'completed' };
+    if (FAILURE_RUN_STATES.has(state)) return { state: 'failed', reason: `dependency '${ref}' ${state}${record.error ? `: ${record.error}` : ''}` };
+    if (['queued', 'running', 'waiting_gemini', 'waiting'].includes(state)) return { state: 'pending' };
+  }
+  if (worker?.state === 'waiting') return { state: 'completed' };
+  if (!worker && !record) return { state: 'failed', reason: `dependency run '${ref}' was not found` };
+  return { state: 'pending' };
+}
+
+async function dispatchBlockedWorker({ worker, meta, swarm, registry, ctx, policyHost }) {
+  if (worker.role === 'monitor') {
+    return updateWorker(swarm.id, worker.name, { state: 'waiting', run_id: null, parked_on: 'board_wait', error: null },
+      { sessionsDir: ctx.sessionsDir, expectedState: 'working', expectedRun: worker.run_id });
+  }
+  const instructions = {
+    swarmId: swarm.id,
+    workerName: worker.name,
+    brief: worker.brief || worker.task_summary,
+    seq: meta.brief_seq || worker.last_seq,
+    owner: worker.added_by,
+    role: worker.role,
+    registry,
+    channels: worker.channels,
+    forkContext: meta.fork_context,
+  };
+  const openingWorker = await getWorker(swarm.id, worker.name, { sessionsDir: ctx.sessionsDir });
+  const { goal, readThrough } = await withHeadNudge(buildWorkerInstructions(instructions), swarm.id, openingWorker, ctx.sessionsDir);
+  const sourceCwd = worker.source_cwd || worker.worktree_path || swarm.cwd || ctx.cwd;
+  const run = await ctx.dispatchRunImpl({
+    run_id: worker.run_id,
+    goal,
+    cwd: sourceCwd,
+    access: worker.access || 'change',
+    workspace: worker.workspace === 'branch' ? 'share' : (worker.workspace || 'inherit'),
+    cli: worker.cli || 'auto',
+    ...(worker.model ? { model: worker.model } : {}),
+    ...(worker.tier ? { tier: worker.tier } : {}),
+    ...(worker.timeout_sec !== undefined ? { timeout_sec: worker.timeout_sec } : {}),
+    ...(meta.effort ? { reasoning_effort: meta.effort } : {}),
+    title: `${worker.name}: ${String(worker.task_summary || worker.brief || 'dependency work').slice(0, 48)}`,
+    host_conversation_id: swarm.host_conversation_id || ctx.hostConversationId || undefined,
+    gemini_family: ctx.geminiFamily,
+    background: true,
+    mcp: true,
+    sandbox: worker.access === 'inspect' ? 'read-only' : undefined,
+    swarm_id: swarm.id,
+    swarm_agent: worker.name,
+    expected_report: `Post your final result via board_post mentioning @${worker.added_by} with [done] prefix, listing changed files and verification results.`,
+  }, {
+    policyConversationId: policyHost,
+    swarmParent: meta.swarm_parent || parentOf(worker),
+    swarmFork: meta.fork_parent_worker ? {
+      source: meta.fork_source || null,
+      parentRunId: meta.fork_parent_run_id,
+      parentWorker: meta.fork_parent_worker,
+      prompt: meta.fork_prompt,
+    } : undefined,
+    configPath: ctx.configPath,
+    sessionsDir: ctx.sessionsDir,
+    magpieConfigDir: ctx.magpieConfigDir,
+    probeTimeoutMs: ctx.probeTimeoutMs,
+    agent: ctx.agent,
+    env: {
+      ...ctx.env,
+      GEMPT_SWARM_WORKSPACE_MODE: worker.workspace === 'branch' ? 'branch' : '',
+      GEMPT_SWARM_ID: swarm.id,
+      GEMPT_AGENT_NAME: worker.name,
+      GEMPT_SESSIONS_DIR: ctx.sessionsDir,
+    },
+  });
+  const saved = await updateWorker(swarm.id, worker.name, {
+    run_id: run.run_id,
+    session_id: run.session_id || worker.session_id,
+    cli: run.cli || worker.cli,
+    worktree_path: run.worktree_path || null,
+    source_cwd: run.source_cwd || run.cwd || sourceCwd,
+    model: run.model || worker.model,
+    desired_model: run.model || worker.model,
+    applied_model: run.model || worker.model,
+  }, { sessionsDir: ctx.sessionsDir, expectedRun: worker.run_id });
+  if (readThrough) await markRead(swarm.id, worker.name, readThrough, { sessionsDir: ctx.sessionsDir });
+  return saved;
+}
+
+export async function progressDependencies(swarmId, options = {}) {
+  const ctx = resolveEngineContext({}, options);
+  const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
+  if (!overview) return [];
+  const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), overview.swarm.host_conversation_id);
+  const slots = workerSlots(cfg, ctx.configPath, overview.swarm.host_conversation_id || ctx.hostConversationId);
+  const progressed = [];
+  let roster = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
+  for (let round = 0; round <= roster.length; round += 1) {
+    let changed = false;
+    let active = roster.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
+    for (const worker of roster) {
+      const meta = dependencyMeta(worker);
+      if (worker.state !== 'waiting' || !meta?.depends_on?.length) continue;
+      const statuses = [];
+      for (const ref of meta.depends_on) statuses.push(await dependencyStatus(ref, roster, ctx, swarmId));
+      const failure = statuses.find(({ state }) => state === 'failed');
+      if (failure) {
+        const updated = await updateWorker(swarmId, worker.name, {
+          state: 'failed', parked_on: null, error: `Cancelled: ${failure.reason}.`,
+        }, { sessionsDir: ctx.sessionsDir, expectedState: 'waiting', expectedRun: worker.run_id });
+        if (updated) {
+          progressed.push(worker.name);
+          changed = true;
+        }
+        continue;
+      }
+      if (!statuses.every(({ state }) => state === 'completed')) continue;
+      if (isRegularWorker(worker) && active >= slots.maxActiveWorkers) continue;
+      const claimed = await updateWorker(swarmId, worker.name, { state: 'working', parked_on: null, error: null },
+        { sessionsDir: ctx.sessionsDir, expectedState: 'waiting', expectedRun: worker.run_id });
+      if (!claimed) continue;
+      if (isRegularWorker(worker)) active += 1;
+      try {
+        await dispatchBlockedWorker({ worker, meta, swarm: overview.swarm, registry: overview.channels, ctx,
+          policyHost: overview.swarm.host_conversation_id || ctx.hostConversationId });
+        progressed.push(worker.name);
+      } catch (error) {
+        await updateWorker(swarmId, worker.name, {
+          state: 'failed', parked_on: null, error: `Dependency dispatch failed for '${worker.name}': ${String(error?.message || error)}`,
+        }, { sessionsDir: ctx.sessionsDir, expectedState: 'working', expectedRun: worker.run_id });
+        progressed.push(worker.name);
+      }
+      changed = true;
+    }
+    if (!changed) break;
+    roster = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
+  }
+  return progressed;
+}
+
 export async function routeBoardDeliveries(swarmId, options = {}) {
   const ctx = resolveEngineContext({}, options);
+  await progressDependencies(swarmId, { ...options, configPath: ctx.configPath, sessionsDir: ctx.sessionsDir, env: ctx.env });
   const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
   if (!overview) return [];
   const { swarm, roster } = overview;
@@ -241,6 +508,7 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
 
   for (let worker of roster) {
     if (worker.implicit || worker.role === 'monitor' || worker.state === 'killed' || (worker.state === 'working' && worker.parked_on?.startsWith('board_wait'))) continue;
+    if (worker.state === 'waiting' && dependenciesOf(worker).length) continue;
     const unread = await listUndeliveredForWorker(swarmId, worker.name, { since: 0, sessionsDir: ctx.sessionsDir });
     if (!unread.length) continue;
     if (mode === 'gemini') {
@@ -497,6 +765,15 @@ export async function onWorkerTurnFinished({
   }, { sessionsDir: resolvedSessions, expectedState: worker.state, expectedRun: worker.run_id });
   if (!finished) return { skipped: true, reason: 'state changed' };
 
+  await progressDependencies(swarmId, {
+    sessionsDir: resolvedSessions,
+    configPath,
+    env,
+    dispatchRunImpl,
+    steerRunImpl,
+    replyToolCallImpl,
+    readRunImpl,
+  });
   const deliveryOptions = {
     sessionsDir: resolvedSessions,
     configPath,
@@ -688,6 +965,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
   }
 
   if (action === 'status') {
+    await progressDependencies(swarmId, { ...options, configPath: ctx.configPath, sessionsDir: ctx.sessionsDir, env: ctx.env });
     const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0, analytics: true, includeCoordinator: true });
     if (!overview) {
       return {
@@ -715,6 +993,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
 
   if (action === 'add') {
     const specs = expandWorkerSpecs(args);
+    const dependsOn = normalizeDependsOn(args.depends_on);
     if (args.access !== undefined && typeof args.access !== 'string') throw new Error('Invalid access: expected a string.');
     const forkWorker = args.fork && args.fork !== 'coordinator' ? await getWorker(swarmId, args.fork, storage) : null;
     if (args.fork && args.fork !== 'coordinator' && !forkWorker) throw new Error(`Cannot fork unknown member '${args.fork}'.`);
@@ -747,9 +1026,10 @@ export async function handleSwarmAction(args = {}, options = {}) {
     }
     const channels = args.channels ? [...new Set(args.channels)] : null;
     if (channels?.includes(ALL) && channels.length > 1) throw new Error('Use * by itself.');
-    if (args.role && !['worker', 'monitor', 'narrator'].includes(args.role)) throw new Error('Invalid worker role.');
+    if (args.role && !VALID_WORKER_ROLES.includes(args.role)) throw new Error('Invalid worker role.');
     const owner = actor;
     const roleOf = (name) => args.role || (ROLE_WORKER_RE.test(name) ? name.split('-')[0] : 'worker');
+    const effort = resolveWorkerEffort(args, roleOf(specs[0].name));
     if (parent && specs.some(({ name }) => ['monitor', 'narrator'].includes(roleOf(name)))) {
       throw new Error('Worker helpers must occupy regular Swarm slots.');
     }
@@ -787,15 +1067,36 @@ export async function handleSwarmAction(args = {}, options = {}) {
         `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
     }
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
+    const rosterBeforeAdd = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
+    await prepareWorkerDependencies({ specs, runIds, dependsOn, roster: rosterBeforeAdd, ctx, swarmId });
+    const slots = workerSlots(cfg, ctx.configPath, policyHost);
+    const active = rosterBeforeAdd.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
+    const readySeats = specs.filter((spec) => !dependsOn.length && isRegularWorker({ role: roleOf(spec.name) })).length;
+    if (active + readySeats > slots.maxActiveWorkers) {
+      throw new Error(`[GemPT concurrency=${slots.concurrencyId}] Active worker limit: ${active} active, ${readySeats} requested, max ${slots.maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);
+    }
+    const baseDependencyMeta = dependsOn.length ? {
+      depends_on: dependsOn,
+      effort,
+      fork_context: forkContext,
+      fork_source: forkSource,
+      fork_parent_run_id: forkWorker?.run_id,
+      fork_parent_worker: args.fork,
+      swarm_parent: options.workerTurn && parent ? { name: actor, runId: options.workerTurn.runId } : undefined,
+    } : null;
     const briefs = await addWorkerBriefs(swarmId, specs.map((spec, index) => ({
       channel: homeChannelOf(roleOf(spec.name), channels, registry),
-      worker: { name: spec.name, run_id: runIds[index], cli, model, tier, access, workspace, source_cwd: ctx.cwd || null, state: 'working',
+      worker: { name: spec.name, run_id: runIds[index], cli, model, tier, access, workspace, source_cwd: ctx.cwd || null,
+        state: baseDependencyMeta ? 'waiting' : 'working',
         timeout_sec: timeoutSec,
         fork_mode: args.fork ? 'summary_fallback' : null,
-        role: roleOf(spec.name), channels, added_by: owner, parent_run_id: options.workerTurn?.runId || null, brief: spec.fullBrief, task_summary: spec.taskSummary, parked_on: null, error: null },
+        role: roleOf(spec.name), channels, added_by: owner, parent_run_id: options.workerTurn?.runId || null,
+        brief: spec.fullBrief, task_summary: spec.taskSummary,
+        parked_on: baseDependencyMeta ? encodeDependencyMeta(baseDependencyMeta) : null, error: null },
     })), {
       ...storage,
-      ...workerSlots(cfg, ctx.configPath, policyHost),
+      ...slots,
+      maxActiveWorkers: Infinity,
     });
     const spawned = [];
     let lastBriefSeq = 0;
@@ -805,6 +1106,14 @@ export async function handleSwarmAction(args = {}, options = {}) {
       const instructions = { swarmId, workerName: spec.name, brief: String(args.brief).trim(), seq: msg.seq, owner,
         role: roleOf(spec.name), registry, channels, shardInstruction: spec.shardInstruction };
       try {
+        if (baseDependencyMeta) {
+          const forkPrompt = args.fork ? buildWorkerInstructions({ ...instructions, nativeParent: args.fork }) : undefined;
+          await updateWorker(swarmId, spec.name, { parked_on: encodeDependencyMeta({ ...baseDependencyMeta, brief_seq: msg.seq, fork_prompt: forkPrompt }) },
+            { ...storage, expectedState: 'waiting', expectedRun: runIds[index] });
+          const saved = await getWorker(swarmId, spec.name, storage);
+          spawned.push({ ...compactRosterItem(saved), brief_seq: msg.seq });
+          continue;
+        }
         if (instructions.role === 'monitor') {
           const saved = await updateWorker(swarmId, spec.name, { state: 'waiting', run_id: null, parked_on: 'board_wait' },
             { ...storage, expectedRun: runIds[index] });
@@ -823,6 +1132,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
           ...(model ? { model } : {}),
           ...(tier ? { tier } : {}),
           ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
+          ...(effort ? { reasoning_effort: effort } : {}),
           title: `${spec.name}: ${spec.taskSummary.slice(0, 48)}`,
           host_conversation_id: ctx.hostConversationId || undefined,
           gemini_family: ctx.geminiFamily,
@@ -871,6 +1181,11 @@ export async function handleSwarmAction(args = {}, options = {}) {
       }
     }
 
+    await progressDependencies(swarmId, { ...options, configPath: ctx.configPath, sessionsDir: ctx.sessionsDir, env: ctx.env });
+    for (const [index, spec] of specs.entries()) {
+      const latest = await getWorker(swarmId, spec.name, storage);
+      if (latest) spawned[index] = { ...spawned[index], ...compactRosterItem(latest) };
+    }
     const head = await getBoardHead(swarmId, { sessionsDir: ctx.sessionsDir });
     return {
       ok: true,
@@ -1035,6 +1350,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
       }
       workers.push(compactRosterItem(killed));
     }
+    await progressDependencies(swarmId, { ...options, configPath: ctx.configPath, sessionsDir: ctx.sessionsDir, env: ctx.env });
     return { ok: true, swarm_id: swarmId, worker: workers[0], workers, interrupted, cleaned_workspaces };
   }
 }

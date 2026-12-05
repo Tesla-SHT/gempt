@@ -28,6 +28,40 @@ function timestamp(value) {
   return Date.parse(value) || 0;
 }
 
+function lookupRecord(records, ...keys) {
+  for (const key of keys) {
+    if (!key) continue;
+    const record = records instanceof Map ? records.get(key) : records?.[key];
+    if (record) return record;
+  }
+  return null;
+}
+
+export function filterStaleSystemAttention(systemAttention, {
+  roster = [], messages = [], records = new Map(), since = 0,
+} = {}) {
+  const sinceMessage = messages.find((message) => Number(message.seq) === Number(since));
+  const sinceAt = timestamp(sinceMessage?.created_at ?? sinceMessage?.time);
+  const activeRecords = records instanceof Map ? [...records.values()] : Object.values(records || {});
+  const activeStarts = activeRecords.filter((record) => ACTIVE_STATES.has(record?.state))
+    .map((record) => [record.started_at, record.created_at].map(timestamp).find(Boolean)).filter(Boolean);
+  const runWatermark = activeStarts.length ? Math.min(...activeStarts) : 0;
+  const watermark = Math.max(sinceAt, runWatermark);
+  if (!watermark) return systemAttention;
+  return systemAttention.filter((item) => {
+    if (item.kind !== 'error') return true;
+    const worker = roster.find((entry) => entry.name === item.agent || entry.run_id === item.run_id);
+    const record = lookupRecord(records, item.run_id, worker?.run_id, worker?.name, item.agent);
+    const ownStart = record && ACTIVE_STATES.has(record.state)
+      ? [record.started_at, record.created_at].map(timestamp).find(Boolean) : 0;
+    const threshold = Math.max(watermark, ownStart);
+    const eventMessage = item.seq === undefined ? null : messages.find((message) => Number(message.seq) === Number(item.seq));
+    const eventAt = [item.timestamp, item.created_at, item.time, item.at, eventMessage?.created_at, eventMessage?.time,
+      record?.finished_at, worker?.updated_at, record?.updated_at].map(timestamp).find(Boolean);
+    return !eventAt || eventAt >= threshold;
+  });
+}
+
 function activity(record, sessionsDir, fallback) {
   const directory = runDirectory(record.run_id, sessionsDir);
   const journal = join(directory, 'events.jsonl');
@@ -239,7 +273,7 @@ export async function waitForBoard(swarmId, {
     let previousHead = -1, previousSig, history = [], channels = [];
     const lastPostByWorker = new Map();
     const questionsBySeq = new Map();
-    let messages = [], matching = [], system_attention = [];
+    let messages = [], matching = [], system_attention = [], detectedAttention = [];
     while (true) {
       const [head, roster] = await Promise.all([
         getBoardHead(swarmId, { db }),
@@ -264,7 +298,7 @@ export async function waitForBoard(swarmId, {
       }
       const records = new Map();
       for (const worker of roster) {
-        if (!worker.run_id || !['working', 'waiting_reply', 'stopped'].includes(worker.state)) continue;
+        if (!worker.run_id) continue;
         try {
           const record = readRun(worker.run_id, sessionsDir);
           if ((!record.swarm_id || record.swarm_id === swarmId) && (!record.swarm_agent || record.swarm_agent === worker.name)) {
@@ -295,14 +329,17 @@ export async function waitForBoard(swarmId, {
         }
         return [];
       });
-      const attention = roster.some(isAttentionWorker);
       const anyWorking = roster.some((w) => w.state === 'working');
       const sig = rosterSignature(roster);
       const changed = boardChanged || sig !== previousSig;
       if (changed) {
-        system_attention = detectSystemAttention(null, roster, history, channels);
+        detectedAttention = detectSystemAttention(null, roster, history, channels);
         previousSig = sig;
       }
+      system_attention = filterStaleSystemAttention(detectedAttention, { roster, messages: history, records, since: after });
+      const liveErrorAgents = new Set(system_attention.filter((item) => item.kind === 'error').map((item) => item.agent));
+      const attention = roster.some((worker) => isAttentionWorker(worker)
+        && !(worker.error && ['failed', 'interrupted', 'stopped'].includes(worker.state) && !liveErrorAgents.has(worker.name)));
       const allIdleWithChange = roster.length > 0 && !anyWorking && (messages.length || sig !== initialSig);
       const remaining = deadline - performance.now();
       if (pending.length || stalls.size || matching.length > 0 || system_attention.some((item) => item.kind === 'stall')
