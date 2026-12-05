@@ -2,6 +2,8 @@ import { scheduleTimeout } from '../timeout.mjs';
 import { normalizeUsage, cacheHitRatio } from '../token-usage.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -19,6 +21,50 @@ import {
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
+
+const nativeFetch = globalThis.fetch;
+
+export function requestOpenCode(url, options = {}) {
+  if (globalThis.fetch !== nativeFetch || !/^https?:\/\//i.test(String(url))) return globalThis.fetch(url, options);
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const transport = target.protocol === 'https:' ? httpsRequest : httpRequest;
+    const request = transport(target, {
+      method: options.method || 'GET',
+      headers: options.headers,
+      signal: options.signal,
+      timeout: 0,
+    }, (response) => {
+      const result = {
+        ok: response.statusCode >= 200 && response.statusCode < 300,
+        status: response.statusCode,
+        statusText: response.statusMessage || '',
+        url: target.href,
+        headers: {
+          get(name) {
+            const value = response.headers[String(name).toLowerCase()];
+            return Array.isArray(value) ? value.join(', ') : value ?? null;
+          },
+        },
+        body: response,
+        async text() {
+          const chunks = [];
+          for await (const chunk of response) chunks.push(chunk);
+          return Buffer.concat(chunks).toString('utf8');
+        },
+        async json() {
+          return JSON.parse(await this.text());
+        },
+        cancel() { response.destroy(); },
+      };
+      response.cancel = result.cancel;
+      resolve(result);
+    });
+    request.on('error', reject);
+    if (options.body !== undefined) request.write(options.body);
+    request.end();
+  });
+}
 
 function pickFreePort() {
   return new Promise((resolvePort, rejectPort) => {
@@ -113,7 +159,7 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
   let res = null;
   for (const ep of endpoints) {
     try {
-      const candidate = await fetch(`${baseUrl}${ep}`, {
+      const candidate = await requestOpenCode(`${baseUrl}${ep}`, {
         headers: { Accept: 'text/event-stream' },
         signal,
       });
@@ -341,7 +387,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
         ...(ctx.model ? { model: { providerID: 'magpie', modelID: ctx.model } } : {}),
       };
       messageInFlight = true;
-      const msgRes = await fetch(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`, {
+      const msgRes = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(messagePayload),

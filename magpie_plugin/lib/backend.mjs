@@ -387,6 +387,7 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
     has_any_runner: availableRunners.length > 0,
     consult_timeout_sec: configuredConsultTimeoutSec(rawCfg?.limits),
     work_split: workSplit,
+    work_split_source: rawCfg?.scope_meta?.sources?.['routing_policy.work_split'] || 'global',
     concurrency: getConcurrency(rawCfg),
     concurrency_profiles: WORKLOAD.concurrency_profiles,
     codex_timeout_sec: configuredExecTimeoutSec(rawCfg?.codex),

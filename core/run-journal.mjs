@@ -28,9 +28,10 @@ export function classifyRatioModel(model, provider = '') {
   return 'other';
 }
 
-export function addReceipt(tokens, model, provider, raw) {
-  const family = classifyRatioModel(model, model ? '' : provider);
-  if (family === 'other' || !raw) return;
+export function addReceipt(tokens, model, provider, raw, { defaultFamily } = {}) {
+  const classified = classifyRatioModel(model, model ? '' : provider);
+  const family = classified === 'other' ? defaultFamily : classified;
+  if (!['gpt', 'gemini'].includes(family) || !raw) return;
   const usage = normalizeUsage(raw);
   tokens[family] += Math.max(0, (usage.input_tokens ?? 0) - (usage.cached_input_tokens ?? 0)) + (usage.output_tokens ?? 0);
 }
@@ -40,7 +41,7 @@ export function summarizeRunReceipt(run, stat) {
   const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
   const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid, gpt: 0, gemini: 0 };
   const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
-  addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage);
+  addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage, { defaultFamily: 'gpt' });
   return receipt;
 }
 

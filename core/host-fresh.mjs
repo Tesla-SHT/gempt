@@ -123,7 +123,7 @@ function addConsult(tokens, session, host) {
     ? session.host_conversation_id : null;
   for (const turn of receipts) {
     if ((Object.hasOwn(turn, 'host_conversation_id') ? turn.host_conversation_id : sessionHost) !== host) continue;
-    addReceipt(tokens, turn.served_model || turn.model || turn.sent_model || session.model, '', turn.usage);
+    addReceipt(tokens, turn.served_model || turn.model || turn.sent_model || session.model, '', turn.usage, { defaultFamily: 'gpt' });
   }
 }
 
