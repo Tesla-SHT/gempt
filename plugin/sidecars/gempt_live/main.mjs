@@ -141,22 +141,6 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey:
     }
     const url = new URL(path, 'http://localhost/');
     const rawPath = path.slice(1).split('?', 1)[0];
-    const worktreeRoute = /^\/api\/runs\/([a-f0-9]{32})\/(worktree-diff|worktree-apply)$/.exec(rawPath);
-    if (worktreeRoute) {
-      const [, id, action] = worktreeRoute;
-      const expected = action === 'worktree-diff' ? 'GET' : 'POST';
-      if ((body === undefined ? 'GET' : 'POST') !== expected) {
-        return new Response(JSON.stringify({ error: 'method not allowed' }), {
-          status: 405, contentType: 'application/json', headers: apiHeaders,
-        });
-      }
-      const { loadWorktreeHandlers } = await import('./worktree-api.mjs');
-      const handlers = await loadWorktreeHandlers({ sessionsDir: resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR) });
-      const result = action === 'worktree-diff' ? await handlers.diff(id) : await handlers.apply(id, body);
-      return new Response(JSON.stringify(result.body), {
-        status: result.status, contentType: 'application/json', headers: apiHeaders,
-      });
-    }
     const policyRoute = /^\/api\/(overview|summary|token-ratio|state|settings|tier|profiles)$/.test(url.pathname);
     const activeConversation = policyRoute ? resolvePolicyConversation(app, conversationId) : typeof conversationId === 'string' && conversationId
       ? conversationId : app.config.conversationId || undefined;

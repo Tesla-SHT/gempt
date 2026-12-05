@@ -23,7 +23,7 @@
     "build:mcp-app": "node mcp_app/build.mjs",
     "build:agy-plugin": "node scripts/build-agy-plugin.mjs",
     "sync:local": "node scripts/sync-local.mjs",
-    "test": "node --test tests/test_codex_compat.mjs tests/test_core_node.mjs tests/test_magpie_plugin.mjs tests/test_swarm_bus.mjs tests/test_runners.mjs tests/test_swarm_ui.mjs tests/test_swarm_hybrid.mjs tests/test_scope_profiles.mjs tests/test_rsi_ratio.mjs tests/test_r8_receipts.mjs tests/test_runners_rpc.mjs tests/test_runners_claude_gemini.mjs tests/test_runners_wiring.mjs tests/test_remediation_runtime.mjs tests/test_remediation_swarm_cli.mjs tests/test_remediation_policy_hook.mjs tests/test_remediation_accounting_opencode.mjs tests/test_sync_local.mjs"
+    "test": "node --test tests/test_codex_compat.mjs tests/test_core_node.mjs tests/test_magpie_plugin.mjs tests/test_swarm_bus.mjs tests/test_runners.mjs tests/test_swarm_ui.mjs tests/test_swarm_hybrid.mjs tests/test_scope_profiles.mjs tests/test_rsi_ratio.mjs tests/test_r8_receipts.mjs tests/test_runners_rpc.mjs tests/test_runners_claude_gemini.mjs tests/test_runners_wiring.mjs tests/test_remediation_runtime.mjs tests/test_remediation_swarm_cli.mjs tests/test_remediation_policy_hook.mjs tests/test_remediation_accounting_opencode.mjs tests/test_sync_local.mjs tests/test_evolution_verify_owned.mjs tests/test_evolution_dag_routing.mjs tests/test_evolution_duplex_acp_breaker.mjs tests/test_evolution_fresh_reaper.mjs tests/test_evolution_overview_ux.mjs"
   },
   "files": [
     "bin/gempt.mjs",

@@ -21,6 +21,7 @@ import { LIVE_OPERATIONS, runLiveOperation } from '../../core/live-service.mjs';
 import { interruptRun } from '../../core/runs.mjs';
 import { SWARM_OPERATIONS, runSwarmOperation } from '../../core/swarm-service.mjs';
 import { installAgy } from '../../core/agy-install.mjs';
+import { loadWorktreeHandlers } from '../../plugin/sidecars/gempt_live/worktree-api.mjs';
 
 export async function dispatchPageApi({ method, url, rawPath = url.pathname, readBody, opaqueOrigin, sidecarWriteAuthorized }, options) {
   const pathname = url.pathname;
@@ -44,6 +45,16 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     if (!id || !isActivityId(kind, id)) return reply(400, { error: 'invalid activity id' });
     const result = await getDispatchActivity(kind, id, sessionsDir, magpieConfigDir, configPath);
     return result ? reply(200, result) : reply(404, { error: 'not found' });
+  }
+  const worktreeRoute = /^\/api\/runs\/([^/]+)\/(worktree-diff|worktree-apply)$/.exec(rawPath);
+  if (worktreeRoute) {
+    const [, id, action] = worktreeRoute;
+    const expectedMethod = action === 'worktree-diff' ? 'GET' : 'POST';
+    if (method !== expectedMethod) return reply(405, { error: 'method not allowed' });
+    if (method === 'POST' && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
+    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env });
+    const result = action === 'worktree-diff' ? await handlers.diff(id) : await handlers.apply(id, await readBody());
+    return reply(result.status, result.body);
   }
   const live = /^\/api\/live\/(runs|stream|steer|interrupt|reply)$/.exec(pathname)?.[1];
   if (live) {

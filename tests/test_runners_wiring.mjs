@@ -47,14 +47,16 @@ test('steerRun dispatches generically to a registered runner steer method', asyn
   assert.equal(received.options.runDir, runDirectory(runId, sessionsDir));
 });
 
-test('step is accepted by CLI validation, MCP schemas, and cli_paths', () => {
-  assert.ok(RUNNER_IDS.includes('step'));
-  assert.ok(CLI_CHOICES.includes('step'));
-  for (const tool of TOOLS) {
-    const schema = tool.inputSchema?.properties?.cli;
-    if (schema) assert.ok(schema.enum.includes('step'), `${tool.name} cli enum must include step`);
+test('step and acp are accepted by CLI validation, MCP schemas, and cli_paths', () => {
+  for (const id of ['step', 'acp']) {
+    assert.ok(RUNNER_IDS.includes(id));
+    assert.ok(CLI_CHOICES.includes(id));
+    for (const tool of TOOLS) {
+      const schema = tool.inputSchema?.properties?.cli;
+      if (schema) assert.ok(schema.enum.includes(id), `${tool.name} cli enum must include ${id}`);
+    }
+    assert.deepEqual(getExecutionConfig({ execution: { default_cli: id, cli_paths: { [id]: ' /custom/' + id + ' ' } } }), {
+      default_cli: id, cli_paths: { [id]: '/custom/' + id },
+    });
   }
-  assert.deepEqual(getExecutionConfig({ execution: { default_cli: 'step', cli_paths: { step: ' /custom/step ' } } }), {
-    default_cli: 'step', cli_paths: { step: '/custom/step' },
-  });
 });

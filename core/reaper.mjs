@@ -87,7 +87,7 @@ export async function reapDeadLocalRuns(options = {}) {
   }
   const settings = { sessionsDir, nowMs, maxHeartbeatAgeMs, isAlive: options.isAlive || isPidAlive,
     configPath: options.configPath, env: options.env || process.env };
-  const result = { scanned: 0, reaped: [], skipped_remote: 0, errors: [] };
+  const result = { scanned: 0, reaped: [], dead_local_runs: [], skipped_remote: 0, errors: [] };
   let entries;
   try { entries = readdirSync(join(sessionsDir, 'runs'), { withFileTypes: true }); }
   catch (error) {

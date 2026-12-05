@@ -589,7 +589,7 @@ function ownerDepth(owner, roster) {
   return seen.size;
 }
 
-function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers, maxDepth }) {
+function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers, maxDepth, readySeats }) {
   const byName = new Map(roster.map((worker) => [worker.name, worker]));
   for (const worker of incoming) {
     const parent = byName.get(worker.added_by);
@@ -599,7 +599,7 @@ function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers
     if (worker.parent_run_id) requireWorkerTurn(parent, { runId: worker.parent_run_id });
     if (parent?.access === 'inspect' && worker.access !== 'inspect') throw new Error('An inspect-only worker can add only inspect helpers.');
   }
-  const seats = incoming.filter(isRegularWorker).length;
+  const seats = Number.isSafeInteger(readySeats) && readySeats >= 0 ? readySeats : incoming.filter(isRegularWorker).length;
   const active = roster.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
   if (seats && active + seats > maxActiveWorkers) {
     throw new Error(`[GemPT concurrency=${concurrencyId}] Active worker limit: ${active} active, ${seats} requested, max ${maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);

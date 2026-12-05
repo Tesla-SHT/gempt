@@ -50,6 +50,13 @@ test('isPidAlive treats EPERM as alive and ESRCH as dead', (t) => {
   assert.equal(isPidAlive(process.pid), false, 'the mock still controls process.kill');
 });
 
+test('reapDeadLocalRuns returns a stable empty result before the runs directory exists', async (t) => {
+  const root = mkdtempSync(join(testDirectory, '.evolution-empty-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const result = await reapDeadLocalRuns({ sessionsDir: join(root, 'missing') });
+  assert.deepEqual(result, { scanned: 0, reaped: [], dead_local_runs: [], skipped_remote: 0, errors: [] });
+});
+
 test('reapDeadLocalRuns reaps a dead PID and leaves alive and remote runs untouched', async (t) => {
   const { sessionsDir } = fixture(t);
   const deadId = 'a'.repeat(32);

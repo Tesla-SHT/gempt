@@ -1070,11 +1070,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
     const rosterBeforeAdd = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
     await prepareWorkerDependencies({ specs, runIds, dependsOn, roster: rosterBeforeAdd, ctx, swarmId });
     const slots = workerSlots(cfg, ctx.configPath, policyHost);
-    const active = rosterBeforeAdd.filter((worker) => isRegularWorker(worker) && ['working', 'waiting_reply'].includes(worker.state)).length;
     const readySeats = specs.filter((spec) => !dependsOn.length && isRegularWorker({ role: roleOf(spec.name) })).length;
-    if (active + readySeats > slots.maxActiveWorkers) {
-      throw new Error(`[GemPT concurrency=${slots.concurrencyId}] Active worker limit: ${active} active, ${readySeats} requested, max ${slots.maxActiveWorkers}. Reuse or wait for an existing worker, or ask the user to explicitly request parallel workers.`);
-    }
     const baseDependencyMeta = dependsOn.length ? {
       depends_on: dependsOn,
       effort,
@@ -1096,7 +1092,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
     })), {
       ...storage,
       ...slots,
-      maxActiveWorkers: Infinity,
+      readySeats,
     });
     const spawned = [];
     let lastBriefSeq = 0;

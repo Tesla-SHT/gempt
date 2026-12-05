@@ -18,7 +18,7 @@ function fixture(t) {
   const sessions = fs.mkdtempSync(join(tmpdir(), 'gempt-r8-receipts-'));
   t.after(() => fs.rmSync(sessions, { recursive: true, force: true }));
   const runs = join(sessions, 'runs');
-  const index = join(sessions, '.fresh-cursors', 'run-receipts-v1.jsonl');
+  const index = join(sessions, '.fresh-cursors', 'run-receipts-v2.jsonl');
   const file = id => join(runs, id, 'state.json');
   const direct = (id, record) => {
     fs.mkdirSync(dirname(file(id)), { recursive: true });

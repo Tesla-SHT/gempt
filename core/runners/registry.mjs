@@ -1,4 +1,6 @@
+import { acpRunner } from './acp.mjs';
 import { claudeRunner } from './claude.mjs';
+import { isOpen } from './circuit-breaker.mjs';
 import { codexRunner } from './codex.mjs';
 import { declarativeRunners } from './declarative.mjs';
 import { geminiRunner } from './gemini.mjs';
@@ -13,6 +15,7 @@ const ALL_RUNNERS = [
   geminiRunner,
   piRunner,
   stepcodeRunner,
+  acpRunner,
   ...declarativeRunners,
 ];
 
@@ -124,24 +127,33 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
   const preferred = getRunner(preferredRunnerForModel(model));
   const pinnedAffinity = Boolean(modelAffinity(model));
   const inspect = access === 'inspect' || sandbox === 'read-only';
+  const candidates = [preferred, ...ALL_RUNNERS.filter(runner => runner !== preferred && runner.id !== 'acp')];
   let first;
   let selected;
-  for (const runner of [preferred, ...ALL_RUNNERS.filter(runner => runner !== preferred)]) {
+  let skippedOpen = false;
+  for (const runner of candidates) {
     const info = detectRunner(runner, cfg, env, opts);
     if (!info.available) continue;
     first ??= info;
+    if (isOpen(runner.id)) {
+      skippedOpen = true;
+      continue;
+    }
     if (inspect && info.capabilities.readOnly === 'none' && !(runner === preferred && pinnedAffinity)) continue;
     selected = info;
     break;
   }
   if (!first) return buildZeroCliError();
   selected ??= first;
+  const reason = selected !== first
+    ? skippedOpen ? 'circuit_breaker_fallback' : 'read_only_fallback'
+    : selected.id === preferred.id ? 'model_affinity' : 'priority_fallback';
   return {
     ok: true,
     cli: selected.id,
     runner: getRunner(selected.id),
     path: selected.path,
-    reason: selected !== first ? 'read_only_fallback' : selected.id === preferred.id ? 'model_affinity' : 'priority_fallback',
+    reason,
     info: selected,
   };
 }

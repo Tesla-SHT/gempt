@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { finalizeQualityGates, runVerificationCommand, saveCompletedRun } from '../core/runs.mjs';
 import { applyShareWorktree, checkOwnedPaths, ensureShareWorktree } from '../core/worktrees.mjs';
 import { createWorktreeHandlers } from '../plugin/sidecars/gempt_live/worktree-api.mjs';
+import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const nodeCommand = (script) => `${quote(process.execPath)} -e ${quote(script)}`;
@@ -181,4 +182,41 @@ test('sidecar worktree-apply rejects dirty targets and conflicts structurally', 
   assert.equal(conflict.status, 409);
   assert.equal(conflict.body.code, 'apply_conflict');
   assert.equal(readFileSync(join(source, 'tracked.txt'), 'utf8'), 'conflict\n');
+});
+
+test('page API serves worktree diff/apply through the shared handlers', async (t) => {
+  const { root, source, env } = fixture(t);
+  const sessionsDir = join(root, 'sessions');
+  const runId = 'a'.repeat(32);
+  const worktree = ensureShareWorktree(source, 'page-api-session', env).worktree_root;
+  writeFileSync(join(worktree, 'tracked.txt'), 'page-api\n');
+  writeFileSync(join(worktree, 'new.txt'), 'new\n');
+  const runDir = join(sessionsDir, 'runs', runId);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify({
+    run_id: runId, cwd: worktree, source_cwd: source, worktree_path: worktree, state: 'finished',
+  }));
+  const call = (method, action, { id = runId, body, opaqueOrigin = false } = {}) => {
+    const rawPath = `/api/runs/${id}/${action}`;
+    return dispatchPageApi({
+      method, url: new URL(rawPath, 'http://localhost'), rawPath,
+      readBody: async () => body, opaqueOrigin,
+    }, { sessionsDir, env });
+  };
+
+  const diff = await call('GET', 'worktree-diff');
+  assert.equal(diff.status, 200);
+  assert.equal(diff.body.ok, true);
+  assert.match(diff.body.diff, /\+page-api/);
+  assert.deepEqual(diff.body.files.sort(), ['new.txt', 'tracked.txt']);
+
+  const applied = await call('POST', 'worktree-apply', { body: {} });
+  assert.equal(applied.status, 200);
+  assert.equal(applied.body.applied, true);
+  assert.equal(readFileSync(join(source, 'tracked.txt'), 'utf8'), 'page-api\n');
+  assert.equal(readFileSync(join(source, 'new.txt'), 'utf8'), 'new\n');
+
+  assert.equal((await call('GET', 'worktree-diff', { id: 'bad' })).status, 400);
+  assert.equal((await call('GET', 'worktree-apply')).status, 405);
+  assert.equal((await call('POST', 'worktree-apply', { body: {}, opaqueOrigin: true })).status, 403);
 });

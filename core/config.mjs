@@ -24,7 +24,7 @@ export const UI_LANGUAGES = ['auto', 'zh', 'en'];
 export const UTILITY_EFFORTS = ['', 'low', 'medium', 'high'];
 export const DEFAULT_CONSULT_TIMEOUT_SEC = null;
 export const RUNNER_IDS = Object.freeze([
-  'codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder',
+  'codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'acp', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder',
 ]);
 export const CLI_CHOICES = Object.freeze(['auto', ...RUNNER_IDS]);
 
