@@ -1,10 +1,8 @@
-import { scheduleTimeout } from '../timeout.mjs';
-import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createInterface } from 'node:readline';
-import { probeCliHelp, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
+import { probeCliHelp, terminateProcessTree } from './detect.mjs';
 import { TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+import { StdioDuplex } from './stdio-duplex.mjs';
 
 function textBlocks(content) {
   if (typeof content === 'string') return content;
@@ -31,18 +29,6 @@ export function supportsRpcMode(cliPath, ctx = {}, forceVariable) {
 }
 
 export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = null }) {
-  const invocation = resolveExecutableInvocation(ctx.cliPath, { env: ctx.env || process.env });
-  const child = spawn(invocation.command, invocation.buildArgs(args), {
-    cwd: ctx.cwd,
-    env: childEnv,
-    windowsHide: true,
-    detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    ...invocation.options,
-  });
-  journal.setRunnerPid(child.pid);
-  child.stdin.on('error', () => {});
-
   const token = randomBytes(24).toString('hex');
   let commandSeq = 0;
   let promptSent = false;
@@ -50,11 +36,10 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
   let timedOut = false;
   let failure = null;
   let stderr = '';
-  let rl;
   let server;
   let startupTimer;
   let turnTimer;
-  const pending = new Map();
+  let duplex;
   const seenMessages = new Set();
   let messageSeq = 0;
   let resolveTerminal;
@@ -67,9 +52,13 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
 
   const send = (type, fields = {}) => {
     const id = ++commandSeq;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
+    return duplex.request({ id, type, ...fields }, {
+      onResponse: (event, request) => {
+        if (event.type !== 'response') return false;
+        if (event.success === false) request.reject(new Error(event.error?.message || event.error || `${event.command || 'RPC'} command failed.`));
+        else request.resolve(event.data || {});
+        return true;
+      },
     });
   };
 
@@ -119,14 +108,7 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
 
   const ingest = (event) => {
     if (!event || typeof event !== 'object') return;
-    if (event.type === 'response') {
-      const request = pending.get(event.id);
-      if (!request) return;
-      pending.delete(event.id);
-      if (event.success === false) request.reject(new Error(event.error?.message || event.error || `${event.command || 'RPC'} command failed.`));
-      else request.resolve(event.data || {});
-      return;
-    }
+    if (event.type === 'response') return;
     if (event.type === 'error') {
       finishTerminal(new Error(event.error?.message || event.message || event.error || 'Pi RPC error.'));
       return;
@@ -160,6 +142,23 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
     await new Promise((resolve) => server.close(resolve));
     await active;
   };
+
+  duplex = new StdioDuplex({
+    cliPath: ctx.cliPath,
+    args,
+    cwd: ctx.cwd,
+    env: childEnv,
+    onMessage: ingest,
+    onMalformedLine: (line) => journal.appendDelta('pi-rpc-raw', `${line}\n`),
+    onStderr: (chunk) => { stderr += chunk; },
+    onError: (error) => finishTerminal(error),
+    formatExitError: ({ code, signal }) => new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`),
+    onClose: ({ code, signal }) => {
+      if (!terminal) finishTerminal(new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`));
+    },
+  });
+  const child = duplex.child;
+  journal.setRunnerPid(child.pid);
 
   try {
     server = createServer(async (req, res) => {
@@ -196,28 +195,7 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
     const controlUrl = `http://127.0.0.1:${server.address().port}`;
     journal.setIdentity(null, null, { control_url: controlUrl, control_token: token });
 
-    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let event;
-      try {
-        event = JSON.parse(trimmed);
-      } catch {
-        journal.appendDelta('pi-rpc-raw', `${trimmed}\n`);
-        return;
-      }
-      ingest(event);
-    });
-    child.stderr?.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-    child.once('error', (error) => finishTerminal(error));
-    child.once('close', (code, signal) => {
-      for (const request of pending.values()) request.reject(new Error(`Pi RPC exited (${signal || code}).`));
-      pending.clear();
-      if (!terminal) finishTerminal(new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`));
-    });
-
-    startupTimer = scheduleTimeout(() => finishTerminal(new Error('Pi RPC startup timed out.')), 5000);
+    startupTimer = duplex.armTimeout('startup', () => finishTerminal(new Error('Pi RPC startup timed out.')), 5000);
     const state = await send('get_state');
     startupTimer?.();
     const stateSid = state.sessionId || state.session_id;
@@ -230,7 +208,7 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
     }
     promptSent = true;
     send('prompt', { message: String(fork?.prompt ?? ctx.prompt ?? '') }).catch((error) => finishTerminal(error));
-    turnTimer = scheduleTimeout(() => {
+    turnTimer = duplex.armTimeout('turn', () => {
       timedOut = true;
       send('abort').catch(() => {});
       finishTerminal(new Error(`Pi turn timed out after ${ctx.timeoutSec}s.`));
@@ -260,8 +238,7 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
     journal.finish('completed');
     return { fallback: false, result };
   } catch (error) {
-    for (const request of pending.values()) request.reject(error);
-    pending.clear();
+    duplex.rejectPending(error);
     if (!promptSent) return { fallback: true };
     if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
       journal.finish('interrupted', 'Pi turn interrupted.');
@@ -272,10 +249,9 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
   } finally {
     startupTimer?.();
     turnTimer?.();
-    rl?.close();
     await closeServer();
     journal.setIdentity(null, null, { control_url: null, control_token: null });
-    if (!child.killed && child.exitCode === null) terminateProcessTree(child);
+    await duplex.close({ graceMs: 0 });
   }
 }
 

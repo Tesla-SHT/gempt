@@ -1,13 +1,9 @@
-import { scheduleTimeout } from '../timeout.mjs';
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createInterface } from 'node:readline';
 import {
   buildRunnerBaseEnv,
   cliSupportsFlag,
   findExecutable,
-  resolveExecutableInvocation,
   terminateProcessTree,
 } from './detect.mjs';
 import {
@@ -17,6 +13,7 @@ import {
   isRunInterruptRequested,
   markRunInterruptRequested,
 } from './journal.mjs';
+import { StdioDuplex } from './stdio-duplex.mjs';
 
 const liveControls = new Map();
 
@@ -116,10 +113,6 @@ export const claudeRunner = {
     });
 
     const permissionMode = sandbox === 'read-only' ? 'plan' : 'acceptEdits';
-    const invocation = resolveExecutableInvocation(cliPath, {
-      env,
-      npmEntryRelative: 'node_modules/@anthropic-ai/claude-code/cli.js',
-    });
     const args = [
       '-p',
       '--output-format', 'stream-json',
@@ -221,20 +214,6 @@ export const claudeRunner = {
       liveControls.set(control.runId, control);
     }
 
-    const child = spawn(invocation.command, invocation.buildArgs(args), {
-      cwd,
-      env: childEnv,
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      ...invocation.options,
-    });
-    journal.setRunnerPid(child.pid);
-    if (control) {
-      control.stdin = child.stdin;
-      journal.setIdentity(journal.getThreadId(), undefined, { control_url: controlUrl, control_token: controlToken });
-    }
-
     let timedOut = false;
     let stderr = '';
     let resultText = '';
@@ -242,16 +221,9 @@ export const claudeRunner = {
     let assistantStarted = false;
     let forkRecorded;
     let msgCounter = 0;
+    let transport;
+    let timer;
     const toolNames = new Map();
-
-    const timer = scheduleTimeout(() => {
-      timedOut = true;
-      terminateProcessTree(child);
-    }, timeoutSec);
-
-    child.stderr?.setEncoding('utf8').on('data', (chunk) => {
-      stderr += chunk;
-    });
 
     const handleEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
@@ -326,36 +298,37 @@ export const claudeRunner = {
       }
     };
 
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const rlClosed = new Promise((r) => rl.once('close', r));
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      try {
-        handleEvent(JSON.parse(trimmed));
-      } catch {
-        journal.appendDelta('claude-raw', `${trimmed}\n`);
-      }
+    transport = new StdioDuplex({
+      cliPath,
+      args,
+      cwd,
+      env: childEnv,
+      npmEntryRelative: 'node_modules/@anthropic-ai/claude-code/cli.js',
+      onMessage: handleEvent,
+      onMalformedLine: (line) => journal.appendDelta('claude-raw', `${line}\n`),
+      onStderr: (chunk) => { stderr += chunk; },
     });
+    journal.setRunnerPid(transport.child.pid);
+    if (control) {
+      control.stdin = transport.stdin;
+      journal.setIdentity(journal.getThreadId(), undefined, { control_url: controlUrl, control_token: controlToken });
+    }
+    timer = transport.armTimeout('turn', () => {
+      timedOut = true;
+      transport.terminate();
+    }, timeoutSec);
 
-    child.stdin.on('error', () => {});
     if (duplex) {
-      child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: String(fork?.prompt ?? prompt) } })}\n`);
+      transport.write({ type: 'user', message: { role: 'user', content: String(fork?.prompt ?? prompt) } });
     } else {
-      child.stdin.end(String(fork?.prompt ?? prompt));
+      transport.end(String(fork?.prompt ?? prompt));
     }
 
-    const exitResult = await new Promise((resolveExit, rejectExit) => {
-      child.once('error', (err) => {
-        rl.close();
-        rejectExit(err);
-      });
-      child.once('close', (code, signal) => resolveExit({ code, signal }));
-    }).finally(() => {
+    const exitResult = await transport.waitForExit().finally(async () => {
       timer?.();
       closeClaudeControl(control);
+      await transport.close({ graceMs: 0 });
     });
-    await rlClosed;
     await forkRecorded;
 
     if (isRunInterruptRequested(journal.directory)) {
