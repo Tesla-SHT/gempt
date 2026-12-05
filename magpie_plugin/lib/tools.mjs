@@ -1249,7 +1249,7 @@ export function createExecutionTools({
           throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
         }
 
-        const requestedSandbox = args.sandbox || hostDefaultSandbox;
+        const requestedSandbox = args.sandbox || sandbox || hostDefaultSandbox;
         const sandboxUpgraded = Boolean(priorSession && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[requestedSandbox]
           && (unrestrictedInspect || (allowSandboxUpgrade && priorSession.sandbox === 'read-only')));
         const ceiling = priorSession && !sandboxUpgraded && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[hostDefaultSandbox]

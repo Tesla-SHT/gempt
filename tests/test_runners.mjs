@@ -1255,7 +1255,7 @@ if (id === 'gemini') {
     console.error('Missing prior chat for --resume');
     process.exit(1);
   }
-  if (summary.prompt === 'temporary failure') {
+  if (summary.prompt.includes('temporary failure')) {
     console.log(JSON.stringify({ type: 'result', status: 'error', error: { message: 'transient error' } }));
     process.exit(1);
   }
