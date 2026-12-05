@@ -68,27 +68,41 @@ function resolveMagpieCli() {
   return '';
 }
 
-console.log('[sync:local] 1/3 Building HTTP UI bundle...');
-if (npm) {
-  run(process.execPath, [npm, 'run', 'build:mcp-app']);
-} else {
-  run(isWin ? 'npm.cmd' : 'npm', ['run', 'build:mcp-app']);
+export function shouldSkipMagpieSelfReload(env = process.env) {
+  if (String(env?.GEMPT_ALLOW_SELF_RELOAD || '').trim() === '1') return false;
+  return Boolean(String(env?.GEMPT_RUN_ID || '').trim() || String(env?.GEMPT_WORKER_CONTEXT || '').trim());
 }
 
-console.log('[sync:local] 2/3 Installing Antigravity plugin & shims...');
-run(process.execPath, [join(ROOT, 'bin', 'gempt.mjs'), 'install-agy']);
+export function syncLocal({ env = process.env } = {}) {
+  console.log('[sync:local] 1/3 Building HTTP UI bundle...');
+  if (npm) {
+    run(process.execPath, [npm, 'run', 'build:mcp-app'], { env });
+  } else {
+    run(isWin ? 'npm.cmd' : 'npm', ['run', 'build:mcp-app'], { env });
+  }
 
-const localSpec = findLocalMagpieSpec();
-const magpieCli = localSpec ? resolveMagpieCli() : '';
-if (localSpec && magpieCli) {
-  console.log(`[sync:local] 3/3 Reloading Magpie plugin (${localSpec})...`);
-  const env = buildMagpieCliEnv();
-  run(magpieCli, ['plugin', 'off', localSpec], { env });
-  run(magpieCli, ['plugin', 'on', localSpec], { env });
-} else if (localSpec) {
-  console.log('[sync:local] 3/3 Skipped Magpie reload (magpie CLI not found; UI assets still hot-reload via mtime).');
-} else {
-  console.log('[sync:local] 3/3 Skipped Magpie reload (this repo is not registered as a local Magpie plugin spec).');
+  console.log('[sync:local] 2/3 Installing Antigravity plugin & shims...');
+  run(process.execPath, [join(ROOT, 'bin', 'gempt.mjs'), 'install-agy'], { env });
+
+  const localSpec = findLocalMagpieSpec();
+  const magpieCli = localSpec ? resolveMagpieCli() : '';
+  if (localSpec && magpieCli && shouldSkipMagpieSelfReload(env)) {
+    console.log(`[sync:local] 3/3 Skipped Magpie reload (running inside GemPT worker ${env.GEMPT_RUN_ID || ''}; reloading Magpie plugin from inside a worker kills the host. Run \`magpie plugin off/on\` outside GemPT or set GEMPT_ALLOW_SELF_RELOAD=1).`);
+  } else if (localSpec && magpieCli) {
+    console.log(`[sync:local] 3/3 Reloading Magpie plugin (${localSpec})...`);
+    const cliEnv = buildMagpieCliEnv();
+    run(magpieCli, ['plugin', 'off', localSpec], { env: cliEnv });
+    run(magpieCli, ['plugin', 'on', localSpec], { env: cliEnv });
+  } else if (localSpec) {
+    console.log('[sync:local] 3/3 Skipped Magpie reload (magpie CLI not found; UI assets still hot-reload via mtime).');
+  } else {
+    console.log('[sync:local] 3/3 Skipped Magpie reload (this repo is not registered as a local Magpie plugin spec).');
+  }
+
+  console.log('[sync:local] Done.');
 }
 
-console.log('[sync:local] Done.');
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  syncLocal();
+}
