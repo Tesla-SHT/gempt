@@ -175,33 +175,83 @@ function shareWorktreeRoot(worktreePath, sourceCwd, env) {
   return assertShareWorktree(source, root, env);
 }
 
+function ownedPathMatches(file, pattern) {
+  let value = file.replaceAll('\\', '/').replace(/^\.\//, '');
+  let rule = pattern.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!rule || rule === '.') return false;
+  if (rule.includes('*') || rule.includes('?') || rule.includes('[')) {
+    let expression = '';
+    for (let index = 0; index < rule.length; index++) {
+      const char = rule[index];
+      if (char === '*' && rule[index + 1] === '*') {
+        index++;
+        if (rule[index + 1] === '/') { expression += '(?:.*/)?'; index++; }
+        else expression += '.*';
+      } else if (char === '*') expression += '[^/]*';
+      else if (char === '?') expression += '[^/]';
+      else expression += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+    try { return new RegExp(`^${expression}(?:/.*)?$`).test(value); } catch { return false; }
+  }
+  return value === rule || value.startsWith(`${rule}/`);
+}
+
+export function checkOwnedPaths(worktreeDir, ownedPaths, baseRef, env = process.env) {
+  const patterns = Array.isArray(ownedPaths) ? ownedPaths.filter((path) => typeof path === 'string' && path.trim()) : [];
+  if (!patterns.length) return { ok: true, violations: [] };
+  const root = gitPath(worktreeDir, '--show-toplevel', env);
+  if (!root) throw new Error(`Owned-path check requires a Git worktree: ${worktreeDir}`);
+  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], env);
+  if (changed.status !== 0) throw new Error(`Failed to inspect changed paths: ${(changed.stderr || changed.stdout).trim()}`);
+  const untracked = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], env);
+  if (untracked.status !== 0) throw new Error(`Failed to inspect worktree status: ${(untracked.stderr || untracked.stdout).trim()}`);
+  const files = new Set(changed.stdout.split('\0').filter(Boolean));
+  const entries = untracked.stdout.split('\0').filter(Boolean);
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    const status = entry.slice(0, 2), file = entry.slice(3);
+    if (status.includes('R') || status.includes('C')) index++;
+    if (status !== '!!') files.add(file);
+  }
+  const violations = [...files].filter((file) => !patterns.some((pattern) => ownedPathMatches(file, pattern))).sort();
+  return { ok: violations.length === 0, violations };
+}
+
 export function diffShareWorktree(worktreePath, sourceCwd, env = process.env) {
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
   const diff = git(root, ['diff', '--binary', 'HEAD', '--'], env);
   if (diff.status !== 0) throw new Error(`Failed to diff share worktree: ${(diff.stderr || diff.stdout).trim()}`);
   const status = git(root, ['status', '--porcelain', '--untracked-files=all'], env);
   if (status.status !== 0) throw new Error(`Failed to inspect share worktree: ${(status.stderr || status.stdout).trim()}`);
+  const stat = git(root, ['diff', '--stat', 'HEAD', '--'], env);
+  if (stat.status !== 0) throw new Error(`Failed to stat share worktree: ${(stat.stderr || stat.stdout).trim()}`);
   const untrackedFiles = status.stdout.split(/\r?\n/).filter(Boolean)
     .filter((line) => line.startsWith('??')).map((line) => line.slice(3));
-  return { diff: diff.stdout, untracked_files: untrackedFiles };
+  return { diff: diff.stdout, stat: stat.stdout, untracked_files: untrackedFiles };
 }
 
-export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, env = process.env } = {}) {
+export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, includeUntracked = false, env = process.env } = {}) {
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
   const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env);
-  if (untrackedFiles.length) {
+  if (untrackedFiles.length && !includeUntracked) {
     throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
   }
-  if (!diff.trim()) return { ok: true, checked: true, applied: false, changed: false };
+  const additions = includeUntracked ? untrackedFiles.map((file) => {
+    const result = git(root, ['diff', '--binary', '--no-index', '--', '/dev/null', file], env);
+    if (![0, 1].includes(result.status)) throw new Error(`Failed to diff untracked file ${file}: ${result.stderr.trim()}`);
+    return result.stdout;
+  }).join('') : '';
+  const patchText = diff + additions;
+  if (!patchText.trim()) return { ok: true, checked: true, applied: false, changed: false };
   const source = gitPath(sourceCwd, '--show-toplevel', env);
   if (!source) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
   const patch = ['apply', ...(checkOnly ? ['--check'] : []), '-'];
-  const checked = git(source, ['apply', '--check', '-'], env, 30_000, diff);
+  const checked = git(source, ['apply', '--check', '-'], env, 30_000, patchText);
   if (checked.status !== 0) {
     throw new Error(`Share worktree changes conflict with the source working tree; no changes applied. ${(checked.stderr || checked.stdout).trim()}`);
   }
   if (!checkOnly) {
-    const applied = git(source, patch, env, 30_000, diff);
+    const applied = git(source, patch, env, 30_000, patchText);
     if (applied.status !== 0) {
       throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
     }

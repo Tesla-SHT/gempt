@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { readHostContext } from './host-context.mjs';
 import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
-import { ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
+import { checkOwnedPaths, ensureShareWorktree, recordInWorkspace, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { saveRun, turnEvidence, visitJournal } from './run-journal.mjs';
 import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
@@ -40,6 +41,111 @@ const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
 const now = () => Date.now() / 1000;
 const readRetry = new Int32Array(new SharedArrayBuffer(4));
 const runError = (message, status, cause) => Object.assign(new Error(message, { cause }), { status });
+const VERIFY_OUTPUT_BYTES = 4096;
+
+function tailOutput(value) {
+  const text = Buffer.from(value || '').subarray(-VERIFY_OUTPUT_BYTES).toString('utf8');
+  return text.replace(/[\uD800-\uDBFF]$/u, '');
+}
+
+function verificationSpec(record) {
+  const command = typeof record.verify_cmd === 'string' ? record.verify_cmd.trim() : '';
+  const requested = Number(record.max_verify_retries ?? 1);
+  return { command, retries: Number.isInteger(requested) ? Math.max(0, Math.min(10, requested)) : 1 };
+}
+
+function hasQualityGates(record) {
+  return Boolean(verificationSpec(record).command || (Array.isArray(record.owned_paths) && record.owned_paths.length));
+}
+
+function markQualityFailure(record, reason, message) {
+  record.state = 'failed';
+  record.error = message;
+  record.error_reason = reason;
+  record.finished_at = new Date().toISOString();
+  record.waiting_since = record.pending_tool_call = null;
+  delete record.pending_tool_calls;
+  record.progress = { ...record.progress, phase: 'failed', updated_at: record.finished_at };
+  return record;
+}
+
+export function runVerificationCommand(record, { env = process.env } = {}) {
+  const { command } = verificationSpec(record);
+  if (!command) return null;
+  const result = spawnSync(command, { cwd: record.cwd, env, shell: true, encoding: 'utf8',
+    timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  const output = tailOutput(`${result.stdout || ''}${result.stderr || ''}${result.error?.message || ''}`);
+  return { command, exit_code: result.status, signal: result.signal || null, output, ok: result.status === 0 };
+}
+
+function retryVerificationWorker(record, file, failure, env) {
+  const packetPath = join(dirname(file), 'worker-packet.json');
+  const packet = readJsonSafe(packetPath);
+  if (!packet || packet.record.run_id !== record.run_id) {
+    throw new Error('Verification retry requires the original worker dispatch packet.');
+  }
+  const feedback = ['Verification failed. Fix the issue and rerun the check before completing.',
+    `Command: ${failure.command}`, `Exit: ${failure.exit_code ?? 'signal'}`, failure.output].join('\n');
+  packet.record = { ...record, quality_gates_complete: true };
+  packet.args = { ...packet.args, goal: `${packet.args.goal}\n\n${feedback}` };
+  atomicJson(packetPath, packet);
+  const result = spawnSync(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
+    cwd: process.cwd(), env, encoding: 'utf8', maxBuffer: 1024 * 1024, windowsHide: true,
+    timeout: Math.max(1, Math.min(3600, record.execution_timeout_sec || 120)) * 1000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Verification repair turn failed: ${tailOutput(result.stderr || result.stdout)}`);
+  const repaired = readJsonSafe(file);
+  if (!repaired || repaired.run_id !== record.run_id || repaired.state !== 'finished') {
+    throw new Error('Verification repair turn did not finish successfully.');
+  }
+  return repaired;
+}
+
+export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = {}) {
+  const spec = verificationSpec(record);
+  let current = record;
+  if (spec.command) {
+    for (;;) {
+      const check = runVerificationCommand(current, { env });
+      const attempts = (current.verify_attempts || 0) + 1;
+      current.verify_attempts = attempts;
+      current.verification = { ...(current.verification || {}), status: check.ok ? 'passed' : 'failed',
+        command: check.command, exit_code: check.exit_code, output: check.output };
+      if (check.ok) {
+        current.verify_status = 'passed';
+        break;
+      }
+      current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
+      if (attempts > spec.retries) {
+        return markQualityFailure(current, 'verify_failed',
+          `Verification failed after ${attempts} attempt(s): ${check.command}\n${check.output}`.trim());
+      }
+      try { current = retryTurn(current, file, check, env); }
+      catch (error) {
+        return markQualityFailure(current, 'verify_failed', `Verification repair turn failed: ${error.message}`);
+      }
+    }
+  }
+  if (Array.isArray(current.owned_paths) && current.owned_paths.length) {
+    let owned;
+    try {
+      owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env);
+    } catch (error) {
+      return markQualityFailure(current, 'owned_paths_violation', `Owned-path check failed: ${error.message}`);
+    }
+    if (!owned.ok) {
+      current.owned_paths_result = owned;
+      return markQualityFailure(current, 'owned_paths_violation', `Owned-path violation: ${owned.violations.join(', ')}`);
+    }
+  }
+  current.state = 'finished';
+  current.quality_gates_complete = true;
+  current.finished_at = new Date().toISOString();
+  current.progress = { ...current.progress, phase: 'finished', updated_at: current.finished_at };
+  delete current.error;
+  return current;
+}
 
 async function releaseInspectReservation(path, id) {
   await withLock(`${path}.node.lock`, () => {
@@ -196,6 +302,10 @@ export { saveRun };
 // Commit final identity before exposing a terminal receipt to waiters or recovery readers.
 export function saveCompletedRun(file, record, sessionsDir) {
   delete record.pending_tool_calls;
+  if (record.state === 'finished' && hasQualityGates(record) && record.quality_gates_complete !== true) {
+    try { Object.assign(record, finalizeQualityGates(record, { file })); }
+    finally { rmSync(join(dirname(file), 'worker-packet.json'), { force: true }); }
+  }
   const result = record.result;
   const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
   upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
@@ -1049,6 +1159,15 @@ export async function dispatchRun(args, {
     throw runError("workspace='share' is not allowed with read-only access ('inspect'); use workspace='inherit' for read-only inspection.", 400);
   }
   const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
+  if (args.verify_cmd !== undefined && (typeof args.verify_cmd !== 'string' || !args.verify_cmd.trim())) {
+    throw runError('verify_cmd must be a non-empty string.', 400);
+  }
+  if (args.max_verify_retries !== undefined && (!Number.isInteger(args.max_verify_retries) || args.max_verify_retries < 0 || args.max_verify_retries > 10)) {
+    throw runError('max_verify_retries must be an integer between 0 and 10.', 400);
+  }
+  if (args.owned_paths !== undefined && (!Array.isArray(args.owned_paths) || args.owned_paths.some((path) => typeof path !== 'string' || !path.trim()))) {
+    throw runError('owned_paths must be an array of non-empty path patterns.', 400);
+  }
   const config = resolveConfigPath(configPath || env.GEMPT_CONFIG);
   const sessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
   const { normalizeWorkspaceCwd, warmExecTarget } = await import('../magpie_plugin/lib/tools.mjs');
@@ -1209,6 +1328,11 @@ export async function dispatchRun(args, {
           host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
           ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
           verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
+          ...(args.verify_cmd ?? prior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? prior?.verify_cmd } : {}),
+          ...(args.owned_paths ?? prior?.owned_paths ? { owned_paths: args.owned_paths ?? prior?.owned_paths } : {}),
+          ...(args.owned_base_ref ?? prior?.owned_base_ref ? { owned_base_ref: args.owned_base_ref ?? prior?.owned_base_ref } : {}),
+          max_verify_retries: args.max_verify_retries ?? prior?.max_verify_retries ?? 1,
+          verify_attempts: 0,
           ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
           ...(args.swarm_agent ? { swarm_agent: String(args.swarm_agent) } : {}),
           ...(swarmFork ? { fork_mode: 'summary_fallback' } : {}),
@@ -1296,6 +1420,7 @@ export async function dispatchRun(args, {
   const packetPath = join(directory, 'dispatch.json');
   try {
     atomicJson(packetPath, { file, record, args: request, host, agent });
+    atomicJson(join(directory, 'worker-packet.json'), { file, record, args: request, host, agent });
     const child = await launchDetached(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
       cwd: process.cwd(), env: launchEnv, windowsHide: true, detached: true, stdio: 'ignore',
     });
