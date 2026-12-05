@@ -286,6 +286,10 @@ function ingestStructuredLine(envelope, journal, state) {
   }
 }
 
+export function declarativeDegradedCapabilities() {
+  return ['board_mcp_unavailable', 'steer_unavailable'];
+}
+
 export function createDeclarativeRunner(spec) {
   const capabilities = Object.freeze({
     persistent: false,
@@ -378,21 +382,33 @@ export function createDeclarativeRunner(spec) {
       const canResume = structuredOutput && (spec.id !== 'kimi' || supports(/--session\b(?!-)/));
       const canFork = structuredOutput && capabilities.fork && supports(/--fork-session\b/);
       const fork = canFork && ctx.nativeFork?.id ? ctx.nativeFork : null;
+      const degradedCapabilities = declarativeDegradedCapabilities();
+      if (!structuredOutput) degradedCapabilities.push('structured_output_unavailable');
+      if (!canResume) degradedCapabilities.push('resume_unavailable');
+      if (runnerSessionId && !canResume) degradedCapabilities.push('runner_session_dropped');
+      if (ctx.nativeFork?.id && !fork) degradedCapabilities.push('fork_summary_fallback');
+      if (journal.record.fork_mode === 'summary_fallback' && !degradedCapabilities.includes('fork_summary_fallback')) {
+        degradedCapabilities.push('fork_summary_fallback');
+      }
       const level = String(ctx.effort || '').toLowerCase();
       const effortArgs = level && spec.effort ? spec.effort(level, supports) : [];
       const meta = journal.setRuntimeMeta({
         transport: 'cli', appliedEffort: effortArgs.length
           ? (spec.id === 'kimi' ? (effortArgs.includes('--thinking') ? 'on' : 'off') : level) : null,
         appliedReadOnly: sandbox === 'read-only' ? capabilities.readOnly : null,
+        degraded_capabilities: degradedCapabilities,
         forkMode: journal.record.fork_mode ?? null,
         runtimeCapabilities: { ...capabilities, fork: canFork, resume: canResume, structuredOutput, usage: structuredOutput,
           effort: Boolean(spec.effort?.('high', supports).length || effortArgs.length) },
       });
-      if (ctx.nativeFork?.id && !fork) {
+      const markForkFallback = () => {
         meta.forkMode = 'summary_fallback';
+        if (!degradedCapabilities.includes('fork_summary_fallback')) degradedCapabilities.push('fork_summary_fallback');
+        meta.degraded_capabilities = degradedCapabilities;
         journal.setRuntimeMeta(meta);
-        await ctx.onForkMode?.(meta.forkMode);
-      }
+        return ctx.onForkMode?.(meta.forkMode);
+      };
+      if (ctx.nativeFork?.id && !fork) await markForkFallback();
       let resumeId = !canResume || ctx.nativeFork?.id ? null : runnerSessionId;
       if (spec.id === 'pi' && !resumeId && (sessionId || sessionsDir)) {
         const dir = resolve(sessionsDir || dirname(runFile), 'pi-sessions');
@@ -504,9 +520,7 @@ export function createDeclarativeRunner(spec) {
       }
       if (fork && !parseState.started && !parseState.resultText && exitResult.code !== null
         && (!parseState.sessionId || exitResult.code !== 0 || parseState.resultError)) {
-        meta.forkMode = 'summary_fallback';
-        journal.setRuntimeMeta(meta);
-        await ctx.onForkMode?.(meta.forkMode);
+        await markForkFallback();
         return this.runTurn({ ...ctx, nativeFork: null, runnerSessionId: null, threadId: null });
       }
       if (fork && !parseState.sessionId) {

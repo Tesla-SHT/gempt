@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
@@ -15,7 +15,7 @@ import { resolvePath } from '../core/state.mjs';
 import { resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
-import { pruneShareWorktrees } from '../core/worktrees.mjs';
+import { applyShareWorktree, diffShareWorktree, pruneShareWorktrees } from '../core/worktrees.mjs';
 import { findCodexCli } from '../magpie_plugin/lib/app-server-manager.mjs';
 import {
   DEFAULT_TIERS, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES, buildMcpSnippet,
@@ -37,6 +37,7 @@ const commands = {
     'utility-model': string, 'dry-run': flag },
   tier: {}, sandbox: {}, effort: { tier: string }, steer: {}, interrupt: {},
   'reply-tool': { failure: flag, text: string, message: string }, 'prune-worktrees': { 'max-age-hours': string },
+  worktree: { check: flag },
   'print-mcp': { installed: flag, target: string },
   board: { 'worker-context': string, swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
     'reply-to': string, channel: string, 'request-id': string, status: flag, 'no-mentions-only': flag,
@@ -61,6 +62,10 @@ const usages = {
   interrupt: 'RUN_ID',
   'reply-tool': 'RUN_ID CALL_ID TEXT|- [--failure]\n       gempt reply-tool RUN_ID [CALL_ID] (--text | --message) TEXT|- [--failure]',
   'prune-worktrees': '[REPO_PATH] [--max-age-hours N]',
+  worktree: {
+    diff: '<RUN_ID|PATH>',
+    apply: '<RUN_ID|PATH> [--check]',
+  },
   'print-mcp': '[--installed] [--target PATH]',
   board: {
     post: '[TEXT|- | --text TEXT|-] [--from NAME] [--kind KIND] [--channel NAME] [--reply-to SEQ] [--request-id ID]',
@@ -255,7 +260,7 @@ async function main([command, ...args]) {
   }
   const sizes = {
     tier: [0, 1], sandbox: [0, 1], effort: [0, 1], steer: [2], interrupt: [1], status: [0, 1],
-    'reply-tool': [1, 2, 3], 'prune-worktrees': [0, 1],
+    'reply-tool': [1, 2, 3], 'prune-worktrees': [0, 1], worktree: [1, 2],
     board: [1, 2], swarm: [1, 2],
   };
   if (!(sizes[command] || [0]).includes(positionals.length)) throw new Error(`Unexpected arguments for gempt ${command}.`);
@@ -322,7 +327,9 @@ async function main([command, ...args]) {
       if (value !== undefined) values['run-id'] = value;
       if (Object.keys(values).some((key) => !['config', 'json'].includes(key))) {
         return runWait(['status', ...Object.entries(values).filter(([key]) => !['config', 'json'].includes(key))
-          .flatMap(([key, entry]) => entry === true ? [`--${key}`] : [`--${key}`, entry])], { readOnly: true });
+          .flatMap(([key, entry]) => entry === true ? [`--${key}`] : [`--${key}`, entry])], {
+          readOnly: true, configPath, sessionsDir: resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR),
+        });
       }
       result = await readState({ configPath });
       break;
@@ -395,6 +402,23 @@ async function main([command, ...args]) {
       }
       const body = optionText ?? third;
       result = replyToolCall(value, callId, body === '-' ? await readStdin() : body, { success: !values.failure });
+      break;
+    }
+    case 'worktree': {
+      const action = choose(value, ['diff', 'apply'], 'worktree action');
+      if (!second) throw new Error(`gempt worktree ${action} requires a run ID or worktree path.`);
+      if (action === 'diff' && values.check) throw new Error('--check is only valid for gempt worktree apply.');
+      let sourceCwd = process.cwd();
+      let worktreePath;
+      if (existsSync(second)) worktreePath = resolvePath(second);
+      else {
+        const run = readRun(second, resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR));
+        if (!run.worktree_path) throw new Error(`Run ${second} has no share worktree.`);
+        worktreePath = run.worktree_path;
+        if (run.source_cwd) sourceCwd = run.source_cwd;
+      }
+      result = action === 'diff' ? diffShareWorktree(worktreePath, sourceCwd)
+        : applyShareWorktree(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) });
       break;
     }
     case 'prune-worktrees': {

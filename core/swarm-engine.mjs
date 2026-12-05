@@ -101,6 +101,27 @@ export function buildWorkerInstructions({ swarmId, workerName, brief, seq, regis
   ].join('\n');
 }
 
+export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } = {}) {
+  const marker = '[earlier history truncated]';
+  const start = Math.max(0, messages.length - maxPosts);
+  const selected = [];
+  let used = 0;
+  let truncated = messages.length > maxPosts;
+  for (let index = messages.length - 1; index >= start && selected.length < maxPosts; index--) {
+    const separator = selected.length ? 1 : 0;
+    const markerReserve = marker.length + 1;
+    const available = maxChars - used - separator - markerReserve;
+    if (available <= 0) { truncated = true; break; }
+    const full = `#${messages[index].seq} ${messages[index].text}`;
+    const line = full.length > available ? full.slice(-available) : full;
+    if (line !== full) truncated = true;
+    selected.unshift(line);
+    used += separator + line.length;
+    if (line !== full) break;
+  }
+  return [truncated ? marker : '', ...selected].filter(Boolean).join('\n');
+}
+
 async function withHeadNudge(goal, swarmId, worker, sessionsDir, delivery = {}) {
   const covered = new Set(delivery.inline), referenced = new Set(delivery.referenced);
   const recent = await readBoardMessages(swarmId, { viewer: worker.name, since: worker.last_read_seq, sessionsDir,
@@ -757,10 +778,12 @@ export async function handleSwarmAction(args = {}, options = {}) {
           native_session_id: id, runtime_capabilities: { fork: runtimeCapabilities(session).fork === true },
           ...(cli === 'codex' ? { dynamic_board_tools: session.codex_dynamic_board_tools === true } : {}) };
       }
-      const recent = await readBoardMessages(swarmId, { ...storage, limit: Infinity });
+      const recent = await readBoardMessages(swarmId, { ...storage, limit: 40 });
       const memory = recent.filter((m) => m.from_agent === args.fork || m.meta?.worker === args.fork);
       const lastReply = session?.turns?.findLast((turn) => turn.role === 'assistant')?.content || session?.result?.text;
-      forkContext = [source?.brief || source?.task_summary, !memory.length && lastReply, ...memory.map((m) => `#${m.seq} ${m.text}`),
+      const fallbackReply = typeof lastReply === 'string' && lastReply.length > 16_000
+        ? `${lastReply.slice(-(16_000 - 32))}\n[earlier history truncated]` : lastReply;
+      forkContext = [source?.brief || source?.task_summary, !memory.length && fallbackReply, boundForkHistory(memory),
         `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
     }
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
@@ -835,7 +858,11 @@ export async function handleSwarmAction(args = {}, options = {}) {
           source_cwd: run.source_cwd || run.cwd || ctx.cwd || forkWorker?.source_cwd || null,
           model: run.model || model, desired_model: run.model || model, applied_model: run.model || model,
         }, { sessionsDir: ctx.sessionsDir, expectedRun: runIds[index] });
-        spawned.push({ ...compactRosterItem(saved || await getWorker(swarmId, spec.name, storage)), brief_seq: msg.seq });
+        const degradedCapabilities = run.runtime_capabilities?.degraded_capabilities
+          ?? run.result?.runtime_capabilities?.degraded_capabilities ?? run.result?.degraded_capabilities;
+        spawned.push({ ...compactRosterItem(saved || await getWorker(swarmId, spec.name, storage)), brief_seq: msg.seq,
+          ...(degradedCapabilities?.length ? { degraded_capabilities: degradedCapabilities.slice(0, 8) } : {}),
+          ...(run.dirty_source_warning ? { dirty_source_warning: run.dirty_source_warning } : {}) });
       } catch (err) {
         for (const remaining of specs.slice(index)) {
           await updateWorker(swarmId, remaining.name, { state: 'stopped', error: String(err?.message || err) }, storage);

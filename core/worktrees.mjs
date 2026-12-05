@@ -103,11 +103,11 @@ export function worktreesRoot(env = process.env) {
   return resolvePath(override || join(base, 'gempt-worktrees'));
 }
 
-function git(cwd, args, env, timeout = 30_000) {
+function git(cwd, args, env, timeout = 30_000, input = undefined) {
   const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
   const result = spawnSync('git', ['-C', cwd, '--no-optional-locks', '-c', 'core.fsmonitor=false',
     '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`, ...args], {
-    encoding: 'utf8', env: gitEnv, timeout, windowsHide: true,
+    encoding: 'utf8', env: gitEnv, timeout, input, windowsHide: true,
   });
   if (result.error) throw result.error;
   return result;
@@ -154,6 +154,9 @@ export function ensureShareWorktree(cwd, sessionId, env = process.env) {
     if (add.status !== 0) throw new Error(`Failed to create isolated git worktree: ${(add.stderr || add.stdout).trim()}`);
   }
   assertShareWorktree(repoRoot, worktreeRoot, env);
+  const sourceStatus = git(repoRoot, ['status', '--porcelain', '--untracked-files=all'], env);
+  if (sourceStatus.status !== 0) throw new Error(`Failed to inspect source Git status: ${(sourceStatus.stderr || sourceStatus.stdout).trim()}`);
+  const dirtyCount = sourceStatus.stdout.split(/\r?\n/).filter(Boolean).length;
   const subdir = withinPath(sourceCwd, repoRoot) ? relative(repoRoot, sourceCwd) : '';
   const worktreeCwd = resolvePath(join(worktreeRoot, subdir));
   return {
@@ -161,7 +164,49 @@ export function ensureShareWorktree(cwd, sessionId, env = process.env) {
     cwd: withinPath(worktreeCwd, worktreeRoot) && statSync(worktreeCwd, { throwIfNoEntry: false })?.isDirectory() ? worktreeCwd : worktreeRoot,
     source_repo: repoRoot,
     source_cwd: sourceCwd,
+    ...(dirtyCount ? { dirty_source_warning: `${dirtyCount} dirty source file(s); share checks out committed HEAD without uncommitted edits.` } : {}),
   };
+}
+
+function shareWorktreeRoot(worktreePath, sourceCwd, env) {
+  const source = resolvePath(sourceCwd);
+  const root = gitPath(worktreePath, '--show-toplevel', env);
+  if (!root) throw new Error(`Share worktree is not a Git repository: ${worktreePath}`);
+  return assertShareWorktree(source, root, env);
+}
+
+export function diffShareWorktree(worktreePath, sourceCwd, env = process.env) {
+  const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
+  const diff = git(root, ['diff', '--binary', 'HEAD', '--'], env);
+  if (diff.status !== 0) throw new Error(`Failed to diff share worktree: ${(diff.stderr || diff.stdout).trim()}`);
+  const status = git(root, ['status', '--porcelain', '--untracked-files=all'], env);
+  if (status.status !== 0) throw new Error(`Failed to inspect share worktree: ${(status.stderr || status.stdout).trim()}`);
+  const untrackedFiles = status.stdout.split(/\r?\n/).filter(Boolean)
+    .filter((line) => line.startsWith('??')).map((line) => line.slice(3));
+  return { diff: diff.stdout, untracked_files: untrackedFiles };
+}
+
+export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, env = process.env } = {}) {
+  const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
+  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env);
+  if (untrackedFiles.length) {
+    throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
+  }
+  if (!diff.trim()) return { ok: true, checked: true, applied: false, changed: false };
+  const source = gitPath(sourceCwd, '--show-toplevel', env);
+  if (!source) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
+  const patch = ['apply', ...(checkOnly ? ['--check'] : []), '-'];
+  const checked = git(source, ['apply', '--check', '-'], env, 30_000, diff);
+  if (checked.status !== 0) {
+    throw new Error(`Share worktree changes conflict with the source working tree; no changes applied. ${(checked.stderr || checked.stdout).trim()}`);
+  }
+  if (!checkOnly) {
+    const applied = git(source, patch, env, 30_000, diff);
+    if (applied.status !== 0) {
+      throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
+    }
+  }
+  return { ok: true, checked: true, applied: !checkOnly, changed: true };
 }
 
 export function syncPrunedWorktreeSessions(sourceRepo, worktreeRoot, sessionsDir) {
