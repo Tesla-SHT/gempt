@@ -471,6 +471,10 @@ export async function runSwarmOperation(operation, args, options = {}) {
   return performSwarmAction(args, options);
 }
 
+export async function buildSwarmSnapshot({ cwd, host_conversation_id, ...options } = {}) {
+  return getSnapshot({ conversationId: host_conversation_id }, { root: cwd, ...options });
+}
+
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const roleWorker = (worker) => worker && !['coordinator', 'lead', 'worker'].includes(worker.role);
 function boardMessages(snapshot) {

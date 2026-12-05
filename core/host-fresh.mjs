@@ -275,8 +275,8 @@ export function withRunReceipts(sessions, visit, options) {
     receipt: receipt.invalid ? null : receipt })), file => file.receipt);
 }
 
-function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
-  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot }) {
+export function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
+  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot } = {}) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
     const sessions = resolveSessionsDir(sessionsDir);
