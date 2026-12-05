@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { addReceipt, classifyRatioModel, summarizeRunReceipt } from '../core/run-journal.mjs';
 import { readHostFreshRatio } from '../core/host-fresh.mjs';
-import { requestOpenCode } from '../core/runners/opencode.mjs';
+import { opencodeRunner, requestOpenCode } from '../core/runners/opencode.mjs';
 import { readOverview } from '../magpie_plugin/lib/backend.mjs';
 
 const usage = { input_tokens: 100, cached_input_tokens: 40, output_tokens: 25 };
@@ -102,6 +102,60 @@ test('OpenCode HTTP helper preserves mocked fetch transports used by runner test
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('OpenCode interrupt clears an unconfirmed turn when the local server process is gone', async () => {
+  const record = {
+    run_id: 'run-local-dead',
+    session_id: 'session-local-dead',
+    transport: 'serve',
+    server_url: 'http://127.0.0.1:1',
+    runner_session_id: 'opencode-local-dead',
+    runner_pid: 99999999,
+    turn_id: 'turn-local-dead',
+    remote_turn_unconfirmed: true,
+  };
+  const settlements = [];
+  const receipt = await opencodeRunner.interrupt(record, {
+    settleTurn: async (evidence) => {
+      settlements.push(evidence);
+      return { ...record, remote_turn_unconfirmed: undefined };
+    },
+  });
+  assert.deepEqual(receipt, {
+    ok: true,
+    run_id: record.run_id,
+    session_id: record.session_id,
+    cli: 'opencode',
+    cleared_unconfirmed: true,
+    local_process_exited: true,
+  });
+  assert.deepEqual(settlements, [{
+    status: 'interrupted',
+    turnId: 'turn-local-dead',
+    error: 'Local OpenCode server exited before confirming turn completion.',
+  }]);
+});
+
+test('OpenCode interrupt keeps an unreachable external server unconfirmed', async () => {
+  const record = {
+    run_id: 'run-external-unreachable',
+    session_id: 'session-external-unreachable',
+    transport: 'serve',
+    server_url: 'http://127.0.0.1:1',
+    runner_session_id: 'opencode-external-unreachable',
+    runner_pid: null,
+    turn_id: 'turn-external-unreachable',
+    remote_turn_unconfirmed: true,
+  };
+  let settlements = 0;
+  await assert.rejects(opencodeRunner.interrupt(record, {
+    settleTurn: async () => {
+      settlements++;
+      return record;
+    },
+  }), { status: 409, message: 'Cannot confirm the remote OpenCode turn is running.' });
+  assert.equal(settlements, 0);
 });
 
 test('readState exposes effective work split and policy provenance', async (t) => {

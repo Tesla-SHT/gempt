@@ -77,6 +77,16 @@ function pickFreePort() {
   });
 }
 
+function isLocalPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 const inspectPermissions = {
   edit: 'deny', bash: 'deny', write: 'deny', patch: 'deny', webfetch: 'deny',
   read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
@@ -820,6 +830,14 @@ export const opencodeRunner = {
     if (unconfirmed) {
       const evidence = await this.probeTurn(record);
       if (await settleTerminal(evidence)) return { ...receipt, cleared_unconfirmed: Boolean(settleTurn) };
+      if (!evidence && !external && record.runner_pid && !isLocalPidAlive(record.runner_pid)) {
+        await settleTerminal({
+          status: 'interrupted',
+          turnId: record.turn_id || record.progress?.turn_id,
+          error: 'Local OpenCode server exited before confirming turn completion.',
+        });
+        return { ...receipt, cleared_unconfirmed: Boolean(settleTurn), local_process_exited: true };
+      }
       if (evidence?.status !== 'running') {
         throw Object.assign(new Error('Cannot confirm the remote OpenCode turn is running.'), { status: 409 });
       }
