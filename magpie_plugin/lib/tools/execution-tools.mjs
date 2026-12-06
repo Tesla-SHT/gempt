@@ -1,0 +1,783 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { readNativeRun, startNativeRun, waitForNativeRun } from '../native-runs.mjs';
+import { findCodexCli } from '../app-server-manager.mjs';
+import { TurnInterrupted } from '../app-server-run.mjs';
+import { detectAvailableRunners, nativeSessionId } from '../../../core/runners/registry.mjs';
+import { listActiveRoster, runCancelRequested, runDirectory, saveRun } from '../../../core/runs.mjs';
+import { readHostContext } from '../../../core/host-context.mjs';
+import { readHostFreshRatio } from '../../../core/host-fresh.mjs';
+import { readWarmContext, saveWarmContext } from '../../../core/warm-context.mjs';
+import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
+import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
+import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
+import { executeRunPipeline } from '../../../core/run-pipeline.mjs';
+import {
+  CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, getExecSandboxConfig,
+  getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
+  resolveEffectiveConfig, isPairingModelId, workSplitBypass,
+} from '../../../core/config.mjs';
+import {
+  TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
+  pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
+  resolveExcludedTokens, resolveMagpieApiKey, resolveMagpieConfigDir, resolveSessionsDir,
+  sessionGoal,
+} from '../backend.mjs';
+import { buildEscalationSuggestion, effortTimeoutFloor, resolveExecTimeoutSec } from '../routing.mjs';
+import {
+  CONSULT_SYSTEM_PROMPT, CONSULT_TIERS, EXEC_STRIP_ENV, SANDBOX_RANK,
+  VALID_API_MODES, VALID_EFFORTS_SET,
+} from './constants.mjs';
+import { buildConsultMessages, buildExecPrompt, readContextFiles } from './context.mjs';
+import { callChat, callResponses, isLoopbackUrl, shouldRetryFallback } from './gateway.mjs';
+import { callingAgent, emptyReasoningBudgetWarning, isExecEnabled, selectExecSandbox } from './registration.mjs';
+import { formatSummaryHeader, generateSessionId, loadSession, nowIso, saveSession, sessionPath } from './session.mjs';
+import { execRunner, resolveGptTarget, resolveRuntimeConfig } from './targeting.mjs';
+
+export function createExecutionTools({
+  configPath,
+  sessionsDir,
+  magpieConfigDir,
+  antigravityPluginDir,
+  codexCliPath,
+  options = {},
+  execRunFile,
+  newExecSession,
+  projection,
+  sandboxCeiling,
+  workerContext,
+  gptLead,
+  allowSandboxUpgrade,
+  worktreePath,
+  sourceCwd,
+  swarmId,
+  swarmAgent,
+  swarmFork,
+  swarmWake,
+  hostCwdBound,
+  policyConversationId, dispatchPolicy,
+  env = process.env,
+  probeTimeoutMs = 2000,
+} = {}) {
+  const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
+  const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
+
+  const tools = {
+    discover: {
+      description:
+        'Scan the Magpie gateway for available models, execution CLI readiness, and active GemPT config.',
+      args: {
+        type: 'object',
+        properties: {
+          magpie_url: { type: 'string', description: 'Optional local Magpie gateway URL override.' },
+        },
+      },
+      async execute(args = {}) {
+        const rawCfg = readJsonSafe(resolveConfigPath(configPath));
+        const baseUrl = String(args?.magpie_url || rawCfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
+        const apiKey = rawCfg
+          ? resolveMagpieApiKey({ magpie: { ...rawCfg.magpie, base_url: baseUrl } }, baseUrl)
+          : (isLoopbackUrl(baseUrl) ? resolveMagpieApiKey({ magpie: { base_url: baseUrl } }) : '');
+        const probe = await probeMagpie(baseUrl, apiKey, probeTimeoutMs, resolveExcludedTokens(rawCfg || {}), { magpieConfigDir: resolvedMagpieDir });
+        const subPlan = pickSubscriptionPlan(probe);
+        const codexPath = findCodexCli(codexCliPath || rawCfg?.codex?.cli_path || '', env);
+        const runners = detectAvailableRunners(rawCfg || {}, env);
+        return {
+          configured: Boolean(rawCfg),
+          config_path: resolveConfigPath(configPath),
+          failover_mode: String(rawCfg?.routing_policy?.failover_mode || 'subscription_only'),
+          api_fallback_available: (probe.openai_models || []).length > 0,
+          exec_enabled: isExecEnabled(options, env),
+          magpie: {
+            reachable: probe.reachable,
+            url: probe.url,
+            total_models: probe.total_models,
+            models: probe.models,
+            unavailable_models: probe.unavailable_models || [],
+            codex_models: probe.codex_models,
+            openai_models: probe.openai_models || [],
+            gemini_models: probe.gemini_models,
+            utility_candidates: probe.utility_candidates,
+            error: probe.error,
+          },
+          codex_cli: {
+            found: Boolean(codexPath),
+            path: codexPath,
+          },
+          runners,
+          recommended_subscription_plan: subPlan,
+        };
+      },
+    },
+
+    status: {
+      description: 'Show redacted GemPT configuration, connected Magpie clients, tool readiness, and recent sessions/runs.',
+      args: {
+        type: 'object',
+        properties: {
+          run_id: { type: 'string', pattern: '^[a-f0-9]{32}$', description: 'Retrieve the state and final result of an existing native Codex job.' },
+          wait_sec: { type: 'number', minimum: 0, maximum: 20, description: 'Wait up to 20 seconds for a terminal result when polling a run.' },
+          session_limit: { type: 'number', description: 'Max recent items to return (1-20, default 6).' },
+        },
+      },
+      async execute(args = {}) {
+        if (args.run_id !== undefined) {
+          const record = readNativeRun(resolvedSessionsDir, args.run_id);
+          normalizeWorkspaceCwd(record.cwd, { configPath, magpieConfigDir: resolvedMagpieDir, env });
+          return waitForNativeRun(resolvedSessionsDir, args.run_id, args.wait_sec || 0, { configPath, env });
+        }
+        const execEnabled = isExecEnabled(options, env);
+        const state = await readState({
+          configPath,
+          sessionsDir: resolvedSessionsDir,
+          magpieConfigDir: resolvedMagpieDir,
+          antigravityPluginDir,
+          execEnabled,
+          probeTimeoutMs,
+        });
+        const limit = Number.isFinite(Number(args?.session_limit)) ? Math.max(1, Math.min(20, Number(args.session_limit))) : 6;
+        return {
+          ...state,
+          recent_sessions: (state.recent_sessions || []).slice(0, limit),
+          recent_runs: (state.recent_runs || []).slice(0, limit),
+        };
+      },
+    },
+
+    consult: {
+      description:
+        'Consult GPT via local Magpie. Use gemini_family for the Antigravity pairing, or tier="chore" for fast log summarization and cleanup. On failure retry in a fresh thread without session_id.',
+      args: {
+        type: 'object',
+        properties: {
+          host_conversation_id: WORKLOAD.schema.properties.host_conversation_id,
+          goal: { type: 'string', description: 'Clear statement of what the collaborator should solve, critique, summarize, or decide.' },
+          gemini_family: WORKLOAD.schema.properties.gemini_family,
+          tier: { type: 'string', enum: CONSULT_TIERS, description: 'Target tier (chore, sonnet, opus, fable). Omit for the current Gemini pairing or configured default tier.' },
+          escalate: { type: 'boolean', description: 'For opus tier: escalate from Sol to Astra and bump reasoning effort.' },
+          context: { type: 'string', description: 'Verified facts, observations, error messages, and current state.' },
+          file_paths: { type: 'array', items: { type: 'string' }, description: 'Optional workspace files to attach (requires cwd).' },
+          cwd: { type: 'string', description: 'Workspace directory used to contain relative/validated file_paths.' },
+          constraints: { type: 'string', description: 'Hard constraints, invariants, or non-goals.' },
+          expected_output: { type: 'string', description: 'Required response structure.' },
+          session_id: { type: 'string', description: 'Optional consult session_id to continue prior dialogue.' },
+          reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
+          max_output_tokens: outputTokensSchema,
+          api_mode: { type: 'string', enum: ['responses', 'chat'] },
+        },
+        required: ['goal'],
+      },
+      async execute(args = {}, callCtx = {}) {
+        const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
+        if (!goal) throw new Error('goal is required and must be a non-empty string.');
+
+        let priorSession = null;
+        if (args?.session_id) {
+          priorSession = loadSession(resolvedSessionsDir, args.session_id);
+          if (!priorSession) throw new Error(`Unknown consult session '${args.session_id}'.`);
+          if (priorSession.mode && priorSession.mode !== 'consult') {
+            throw new Error(`Session '${args.session_id}' is mode='${priorSession.mode}', not 'consult'.`);
+          }
+        }
+
+        let policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
+        if (!policyHost) {
+          const host = readHostContext(configPath, args.cwd).conversation_id;
+          if (host && getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), host)) === 'autopilot') policyHost = host;
+        }
+        const runtime = await resolveRuntimeConfig({
+          configPath, magpieConfigDir: resolvedMagpieDir, hostConversationId: policyHost,
+          tierForProbe: args?.tier ?? priorSession?.tier,
+          allowUtilityOnly: true,
+          probeTimeoutMs,
+          env,
+        });
+        const workSplit = getWorkSplit(runtime.cfg);
+        const bypass = workSplitBypass(runtime.configPath, policyHost);
+        const gate = checkWorkSplitDispatch(workSplit, 'gpt_ask', args, { bypass });
+        if (!gate.allowed) throw new Error(gate.reason);
+        const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, {
+          allowChore: true, probeTimeoutMs,
+        });
+
+        const fileList = Array.isArray(args?.file_paths) ? args.file_paths : [];
+        const effort = resolved.effort;
+        const apiMode = args?.api_mode
+          ? (VALID_API_MODES.has(args.api_mode) ? args.api_mode : (() => { throw new Error(`Invalid api_mode '${args.api_mode}'.`); })())
+          : resolved.apiMode;
+        const configuredMax = args.max_output_tokens === undefined ? resolved.maxOutputTokens : args.max_output_tokens;
+        const maxTokens = workSplit === 'autopilot' && !bypass ? Math.min(configuredMax ?? 256, 256) : configuredMax;
+        if (maxTokens != null && !(Number.isInteger(maxTokens) && maxTokens > 0)) {
+          throw new Error('Invalid max_output_tokens: expected null or a positive integer.');
+        }
+
+        let validatedCwd = '';
+        if (args?.cwd || fileList.length) {
+          validatedCwd = normalizeWorkspaceCwd(args?.cwd || priorSession?.cwd || '', {
+            configPath,
+            magpieConfigDir: resolvedMagpieDir,
+            env,
+          });
+        }
+
+        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
+        const limits = { ...runtime.cfg?.limits };
+        if (fileList.length && limits.max_total_context_bytes == null && ['assist', 'copilot', 'balanced'].includes(workSplit)) {
+          const guardAttachments = workSplit === 'assist' || (hostId && readHostFreshRatio(hostId, {
+            sessionsDir: resolvedSessionsDir, brainDir: env.GEMPT_AGY_BRAIN_DIR, configPath: runtime.configPath, profile: workSplit,
+          }).status === 'over_target');
+          if (guardAttachments) limits.max_total_context_bytes = (workSplit === 'assist' ? 16 : 24) * 1024;
+        }
+        const { blocks, warnings } = readContextFiles([...fileList].sort(), validatedCwd, limits);
+
+        const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
+        blocks.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+        const newMessages = buildConsultMessages({
+          goal,
+          context: args?.context || '',
+          fileBlocks: blocks,
+          constraints: args?.constraints || '',
+          expectedOutput: args?.expected_output || '',
+        }, !priorTurns.length);
+        const messages = [...priorTurns, ...newMessages];
+        const configuredTimeout = configuredConsultTimeoutSec(limits);
+        const timeoutSec = configuredTimeout === null || limits.consult_timeout_customized === true ? configuredTimeout
+          : Math.max(configuredTimeout, effortTimeoutFloor(effort, { mode: 'consult' }));
+        const caller = apiMode === 'chat' ? callChat : callResponses;
+        const sessionId = priorSession?.session_id || generateSessionId('consult');
+        const keyParts = blocks.length ? [validatedCwd, ...blocks.map((block) => block.path)] : sessionId;
+        const cacheKey = priorSession?.prompt_cache_key || createHash('sha256').update(JSON.stringify(keyParts)).digest('hex');
+        const candidates = [resolved.model, ...(resolved.fallbackModels || [])];
+        const attemptedModels = [];
+        const t0 = Date.now();
+        let reply = null;
+        let usedModel = resolved.model;
+        let lastErr = null;
+        for (let idx = 0; idx < candidates.length; idx += 1) {
+          const cand = candidates[idx];
+          attemptedModels.push(cand);
+          try {
+            reply = await caller({
+              cacheKey,
+              baseUrl: runtime.baseUrl,
+              apiKey: runtime.apiKey,
+              model: cand,
+              messages,
+              reasoningEffort: effort,
+              instructions: resolved.tier === 'chore' ? 'Be concise, faithful to exact facts, and omit conversational filler.' : CONSULT_SYSTEM_PROMPT,
+              maxOutputTokens: maxTokens,
+              timeoutSec,
+            });
+            usedModel = cand;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (idx + 1 >= candidates.length || !shouldRetryFallback(err)) {
+              const hint = buildEscalationSuggestion({
+                mode: 'consult',
+                tier: resolved.tier,
+                effort,
+                errorMessage: String(err?.message || err),
+              });
+              throw new Error(hint ? `${err.message} | ${hint}` : err.message);
+            }
+          }
+        }
+        if (!reply) throw lastErr || new Error('All consult candidates failed.');
+        if (reply.warning) warnings.push(reply.warning);
+        const reasoningBudgetWarning = emptyReasoningBudgetWarning(reply, effort, maxTokens);
+        if (reasoningBudgetWarning) warnings.push(reasoningBudgetWarning);
+        const elapsedSec = (Date.now() - t0) / 1000;
+        const adjustedTokens = maxTokens !== configuredMax ? {
+          requested_max_output_tokens: configuredMax, effective_max_output_tokens: maxTokens,
+        } : {};
+        const adjustedTimeout = timeoutSec !== configuredTimeout ? {
+          requested_timeout_sec: configuredTimeout, effective_timeout_sec: timeoutSec,
+        } : {};
+
+        const agent = callingAgent(callCtx) || priorSession?.agent || '';
+        const turn = priorTurns.filter((message) => message.role === 'assistant').length + 1;
+        const cwd = validatedCwd || priorSession?.cwd || '';
+        const title = normalizeTitle(args.title, goal, cwd);
+        saveSession(resolvedSessionsDir, {
+          ...(priorSession || {}),
+          title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), cwd) : title),
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
+          host_cwd_bound: (hostCwdBound || (hostId === priorSession?.host_conversation_id
+            && cwd === priorSession?.cwd && priorSession?.host_cwd_bound)) || undefined,
+          paired_model: paired,
+          session_id: sessionId,
+          mode: 'consult',
+          prompt_cache_key: cacheKey,
+          work_split: workSplit, access: 'inspect',
+          tier: resolved.tier,
+          model: reply.servedModel || usedModel,
+          reasoning_effort: effort,
+          cwd,
+          agent,
+          turns: [...messages, { role: 'assistant', content: reply.text }],
+          turn_details: {
+            ...priorSession?.turn_details,
+            [turn]: {
+              goal, title, host_conversation_id: hostId, timestamp: nowIso(), cwd, agent,
+              work_split: workSplit, access: 'inspect',
+              tier: resolved.tier, served_model: reply.servedModel || usedModel,
+              requested_model: resolved.model, sent_model: usedModel, reasoning_effort: effort,
+              ...adjustedTokens, ...adjustedTimeout, ...(reasoningBudgetWarning ? { empty_due_to_reasoning_budget: true } : {}),
+              warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec, usage: reply.usage, response_id: reply.responseId,
+            },
+          },
+        });
+
+        const summary = formatSummaryHeader({
+          mode: 'consult',
+          tier: resolved.tier,
+          model: reply.servedModel || usedModel,
+          effort,
+          sessionId,
+          elapsedSec,
+          usage: reply.usage,
+          extra: {
+            escalated: resolved.escalated ? 'yes' : '',
+            auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
+          },
+        });
+        return {
+          summary,
+          text: `${summary}\n\n${reply.text}`,
+          session_id: sessionId,
+          tier: resolved.tier,
+          model: usedModel,
+          attempted_models: attemptedModels,
+          served_model: reply.servedModel,
+          reasoning_effort: effort,
+          ...adjustedTokens, ...adjustedTimeout, ...(reasoningBudgetWarning ? { empty_due_to_reasoning_budget: true } : {}),
+          escalated: resolved.escalated,
+          auto_effort: autoEffortInfo,
+          elapsed_sec: Number(elapsedSec.toFixed(2)),
+          usage: reply.usage,
+          warnings,
+          agent,
+          config_source: runtime.configSource,
+        };
+      },
+    },
+
+    exec: {
+      description:
+        'Delegate an autonomous coding, refactoring, or verification task to the Magpie-managed Codex app-server inside cwd. Tiers: sonnet (~75%, Sol@medium), opus (~20%, Sol@high; escalate=true -> Astra@xhigh), fable (~5%, Astra@xhigh). Disabled by default until plugin option `exec: true` (or GEMPT_MAGPIE_TOOLS_EXEC=1) is enabled.',
+      args: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: 'Exact engineering task and scope for Codex to implement/verify.' },
+          title: WORKLOAD.schema.properties.title,
+          host_conversation_id: WORKLOAD.schema.properties.host_conversation_id,
+          cwd: { type: 'string', description: 'Target workspace directory (cannot be /, ~, ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/magpie, ~/.config/gempt).' },
+          gemini_family: WORKLOAD.schema.properties.gemini_family,
+          tier: { type: 'string', enum: TIER_ORDER, description: 'Target tier (sonnet, opus, fable). Omit for the current Gemini pairing or configured default tier.' },
+          escalate: { type: 'boolean', description: 'For opus tier: escalate from Sol to Astra and bump reasoning effort.' },
+          context: { type: 'string', description: 'Verified files, symbols, design choices, and current state.' },
+          file_paths: { type: 'array', items: { type: 'string' }, description: 'Optional key workspace files to preload.' },
+          constraints: { type: 'string', description: 'Hard constraints or files that must NOT change.' },
+          verification: { type: 'string', description: 'Exact tests/commands Codex should run to verify completion.' },
+          expected_report: { type: 'string', description: 'Structure for Codex final report.' },
+          session_id: { type: 'string', description: 'Optional exec session_id to resume.' },
+          cli: { type: 'string', enum: [...CLI_CHOICES], description: "Optional execution CLI backend ('auto' or specific CLI)." },
+          sandbox: { type: 'string', enum: VALID_SANDBOXES },
+          reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
+          background: { type: 'boolean', description: 'Return a run_id immediately. Use gempt-wait to await completion or gempt_ctl for a status snapshot.' },
+          access: { type: 'string', enum: ['inspect', 'change'] },
+          workspace: { type: 'string', enum: ['inherit', 'share'] },
+          run_id: { type: 'string', pattern: '^[a-f0-9]{32}$', description: 'Optional caller-generated ID; repeat delivery of the same job will not start another worker.' },
+          timeout_sec: timeoutSchema,
+        },
+        required: ['goal', 'cwd'],
+      },
+      async execute(args = {}, callCtx = {}) {
+        if (!isExecEnabled(options, env)) {
+          throw new Error(
+            'Writable gempt_run is disabled by default because Magpie plugin tools can be called by any client holding a gateway key. '
+              + 'To enable it, set plugin option `"exec": true` (`magpie plugin options gempt \'{"exec":true}\'`) or `GEMPT_MAGPIE_TOOLS_EXEC=1`.',
+          );
+        }
+
+        const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
+        if (!goal) throw new Error('goal is required and must be a non-empty string.');
+
+        if (!execRunFile) {
+          return startNativeRun({
+            args, agent: callingAgent(callCtx), env,
+            host: { configPath: resolveConfigPath(configPath), sessionsDir: resolvedSessionsDir,
+              magpieConfigDir: resolvedMagpieDir, options: { exec: true }, probeTimeoutMs },
+          });
+        }
+
+        if (worktreePath) normalizeWorkspaceCwd(sourceCwd, { configPath, magpieConfigDir: resolvedMagpieDir, env });
+        const workdir = normalizeWorkspaceCwd(args?.cwd, {
+          configPath,
+          magpieConfigDir: resolvedMagpieDir,
+          env: worktreePath ? {} : env,
+        });
+
+        let priorSession = null;
+        if (args?.session_id) {
+          const busy = listActiveRoster({ limit: 5, sessionId: args.session_id, sessionsDir: resolvedSessionsDir, includeUnconfirmed: true })
+            .find((item) => item.run_id !== args.run_id);
+          if (busy) {
+            const detail = busy.remote_turn_unconfirmed
+              ? `Session '${args.session_id}' has an unconfirmed remote turn (${busy.run_id}); run gpt_ctl(action='interrupt', run_id='${busy.run_id}') to confirm/clear it, or omit session_id to start a new thread.`
+              : `Session '${args.session_id}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`;
+            throw Object.assign(new Error(detail), { status: 409 });
+          }
+          priorSession = loadSession(resolvedSessionsDir, args.session_id);
+          if (!priorSession) throw new Error(`Unknown exec session '${args.session_id}'.`);
+          if (priorSession.mode && priorSession.mode !== 'exec') {
+            throw new Error(`Session '${args.session_id}' is mode='${priorSession.mode}', not 'exec'.`);
+          }
+          const priorCwd = priorSession.cwd ? foldCase(realOrResolve(priorSession.cwd)) : '';
+          const priorSourceCwd = priorSession.source_cwd ? foldCase(realOrResolve(priorSession.source_cwd)) : '';
+          const targetCwd = foldCase(workdir);
+          const resumedFromPrunedWorktree = Boolean(worktreePath && sourceCwd && (
+            priorCwd === foldCase(realOrResolve(sourceCwd)) || priorSourceCwd === foldCase(realOrResolve(sourceCwd))
+          ));
+          if (!priorCwd || (priorCwd !== targetCwd && !resumedFromPrunedWorktree)) {
+            throw new Error(`Exec resume must stay in the original workspace '${priorSession.cwd || '-'}'.`);
+          }
+          if (!priorSession.sandbox || !VALID_SANDBOXES.includes(priorSession.sandbox)) {
+            throw new Error(`Exec session '${args.session_id}' is missing a valid recorded sandbox.`);
+          }
+          if ((!priorSession.cli || priorSession.cli === 'codex') && !nativeSessionId(priorSession)) {
+            throw new Error(`Exec session '${args.session_id}' is missing codex_thread_id.`);
+          }
+        }
+
+        const policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
+        const runtime = await resolveRuntimeConfig({
+          configPath, magpieConfigDir: resolvedMagpieDir, hostConversationId: policyHost,
+          tierForProbe: args?.tier,
+          allowUtilityOnly: false,
+          probeTimeoutMs,
+          env,
+        });
+
+        runtime.cfg = withDispatchPolicy(runtime.cfg, dispatchPolicy);
+        const sandboxConfig = getExecSandboxConfig(runtime.cfg, args);
+        const hostDefaultSandbox = sandboxConfig.defaultSandbox;
+        const { unrestrictedInspect, sandbox } = selectExecSandbox({ access: args.access, sandboxConfig, sandboxCeiling });
+        const networkAccess = sandboxConfig.networkAccess && (!sandboxCeiling || sandboxCeiling.networkAccess);
+
+        if (priorSession?.gateway && String(priorSession.gateway).replace(/\/+$/, '') !== runtime.baseUrl) {
+          throw new Error(`Exec session '${args.session_id}' is bound to gateway '${priorSession.gateway}'.`);
+        }
+
+        const requestedSandbox = args.sandbox || sandbox || hostDefaultSandbox;
+        const sandboxUpgraded = Boolean(priorSession && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[requestedSandbox]
+          && (unrestrictedInspect || (allowSandboxUpgrade && priorSession.sandbox === 'read-only')));
+        const ceiling = priorSession && !sandboxUpgraded && SANDBOX_RANK[priorSession.sandbox] < SANDBOX_RANK[hostDefaultSandbox]
+          ? priorSession.sandbox : hostDefaultSandbox;
+        let effectiveSandbox = ceiling;
+        if (sandbox) {
+          const reqSbx = String(sandbox).trim();
+          if (!VALID_SANDBOXES.includes(reqSbx)) {
+            throw new Error(`Invalid sandbox '${reqSbx}'. Expected one of: ${VALID_SANDBOXES.join(', ')}.`);
+          }
+          if (SANDBOX_RANK[reqSbx] > SANDBOX_RANK[ceiling]) {
+            throw new Error(`Requested sandbox '${reqSbx}' cannot increase ceiling '${ceiling}'.`);
+          }
+          effectiveSandbox = reqSbx;
+        }
+        if (sandboxCeiling && SANDBOX_RANK[effectiveSandbox] > SANDBOX_RANK[sandboxCeiling.sandbox]) {
+          effectiveSandbox = sandboxCeiling.sandbox;
+        }
+
+        const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, { probeTimeoutMs });
+
+        const targetModel = resolved.execModel || resolved.model;
+        if (!isPairingModelId(targetModel)) {
+          throw new Error(`Unsupported exec model '${targetModel}' for tier '${resolved.tier}'.`);
+        }
+
+        const requestedCli = String(args.cli || priorSession?.cli || '').trim().toLowerCase();
+        const cfgForDetect = codexCliPath
+          ? {
+              ...runtime.cfg,
+              codex: { ...(runtime.cfg?.codex || {}), cli_path: codexCliPath },
+              execution: {
+                ...(runtime.cfg?.execution || {}),
+                cli_paths: { ...(runtime.cfg?.execution?.cli_paths || {}), codex: codexCliPath },
+              },
+            }
+          : runtime.cfg;
+        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+        if (!resolvedRunner.ok) {
+          throw new Error(resolvedRunner.error);
+        }
+        const resolvedCli = resolvedRunner.cli;
+        const runner = resolvedRunner.runner;
+
+        const effort = resolved.effort;
+
+        const limits = runtime.cfg?.limits || {};
+        const { blocks, warnings } = readContextFiles(args?.file_paths, workdir, limits);
+
+        const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
+        const sameCli = priorSession && (priorSession.cli || 'codex') === resolvedCli;
+        const resumeId = nativeSessionId(priorSession);
+        const boardId = args.swarm_id || swarmId || env?.GEMPT_SWARM_ID || null;
+        const boardAgent = args.swarm_agent || swarmAgent || env?.GEMPT_AGENT_NAME || null;
+        const explicitWorker = Boolean(boardId && boardAgent);
+        const priorHasDynamicBoardTools = priorSession?.codex_dynamic_board_tools === true;
+        const compatibleBoardTools = resolvedCli !== 'codex' || (gptLead ? priorHasDynamicBoardTools
+          : explicitWorker || !priorHasDynamicBoardTools);
+        const canResumeRunner = Boolean(sameCli && (!sandboxUpgraded || resolvedCli === 'codex') && runner.capabilities.resume
+          && compatibleBoardTools && priorSession.runtime_capabilities?.resume !== false && resumeId);
+        const previousRunId = resolvedCli === 'gemini' && canResumeRunner
+          ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
+        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
+        const warmScope = { hostId, cwd: workdir, sessionsDir: resolvedSessionsDir };
+        const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
+          verification: args.verification, expectedReport: args.expected_report, writable: effectiveSandbox !== 'read-only' };
+        const workerPath = process.platform === 'win32' ? workerContext?.replaceAll('\\', '/') : workerContext;
+        const workerBrief = [gptLead && 'You are the GPT lead. Handle small or tightly coupled work yourself. For independent work use board_swarm(action="add") to dispatch helpers within the active-worker limit. Use board_join to collect receipts, verify the combined result, and report to Gemini.',
+          workerPath && `CLI fallback: use gempt board swarm add --args-json with a JSON object containing name and brief, or gempt board join. Pass --worker-context "${workerPath}". The context is valid for this turn.`].filter(Boolean).join('\n');
+        const withWorkerContext = (prompt) => [prompt, workerBrief].filter(Boolean).join('\n\n');
+        let turnContent;
+        function promptForTurn(resume) {
+          // Persist each turn's own input. Replaying a prompt that already contains the
+          // transcript would duplicate the entire history on every session fallback.
+          turnContent = resume && swarmWake
+            ? [goal, promptFields.writable && EDIT_GUIDANCE].filter(Boolean).join('\n\n')
+            : buildExecPrompt({ ...promptFields, isResume: resume });
+          if (resume) return withWorkerContext(turnContent);
+          const card = readWarmContext(warmScope);
+          if (!priorTurns.length) return withWorkerContext([turnContent, card].filter(Boolean).join('\n\n'));
+          const history = priorTurns.flatMap((entry) => {
+            if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
+            return [entry?.goal, entry?.reply ?? entry?.text].filter((text) => typeof text === 'string');
+          });
+          const heading = sandboxUpgraded && priorSession.sandbox === 'read-only'
+            ? 'Carryover from the prior read-only Codex thread (for context):'
+            : 'Carryover from the prior execution thread (for context):';
+          return withWorkerContext(buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
+            .filter(Boolean).join('\n\n') }));
+        }
+        const prompt = promptForTurn(canResumeRunner);
+
+        const timeoutSec = resolveExecTimeoutSec({ codex: runtime.cfg?.codex, timeoutSec: args.timeout_sec, effort });
+
+        if (resolvedCli === 'codex') {
+          const extraArgs = runtime.cfg?.codex?.extra_args;
+          if (extraArgs?.length && codexAppServerExtraArgs(extraArgs).length !== extraArgs.length) {
+            throw new Error('Unrestricted Codex extra_args conflict with gateway and sandbox enforcement.');
+          }
+        }
+        const sessionId = priorSession?.session_id || newExecSession;
+        const agent = callingAgent(callCtx) || priorSession?.agent || '';
+        const title = normalizeTitle(args.title, goal, workdir);
+        const forkSourceHasDynamicBoardTools = Boolean(swarmFork?.source?.dynamic_board_tools === true);
+        const access = args.access === 'inspect' || effectiveSandbox === 'read-only' ? 'inspect' : 'change';
+        const session = {
+          ...(priorSession || {}),
+          ...(resolvedCli === 'codex' ? { codex_dynamic_board_tools:
+            canResumeRunner ? priorHasDynamicBoardTools : explicitWorker } : {}),
+          title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
+          paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: resolved.tier, model: targetModel,
+          work_split: getWorkSplit(runtime.cfg), access,
+          reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
+          ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
+          ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
+        };
+        if (projection) {
+          const { updateWorker } = await import('../../../core/swarm-bus.mjs');
+          await updateWorker(projection.swarm_id, projection.swarm_agent, {
+            cli: resolvedCli, model: targetModel, tier: resolved.tier, access,
+          }, { sessionsDir: resolvedSessionsDir, expectedRun: args.run_id });
+        }
+        const source = swarmFork?.source;
+        const recordIdentity = (patch) => upsertRunLineage({ run_id: args.run_id, session_id: sessionId,
+          cli: resolvedCli, model: targetModel, ...patch }, { sessionsDir: resolvedSessionsDir });
+        recordIdentity({});
+        const parentId = source?.native_session_id || source?.id;
+        const nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
+          && source.model === targetModel && source.runtime_capabilities?.fork !== false
+          && typeof parentId === 'string' && parentId.trim()
+          ? { id: parentId, prompt: swarmFork.prompt } : null;
+        const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
+          effective_sandbox: effectiveSandbox, effective_effort: effort,
+          ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
+        saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
+          sandbox: effectiveSandbox, network_access: networkAccess });
+        if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
+        let res;
+        try {
+          res = await executeRunPipeline(resolvedCli, () => runner.runTurn({
+            nativeFork: nativeFork && { ...nativeFork, prompt: withWorkerContext(nativeFork.prompt) },
+            useBoardMcp: Boolean(resolvedCli === 'codex' && explicitWorker && (nativeFork
+              ? !forkSourceHasDynamicBoardTools : (canResumeRunner && !priorHasDynamicBoardTools))),
+            onSessionMissing: () => promptForTurn(false),
+            async onForkMode(mode) {
+              recordIdentity({ fork_mode: mode });
+              if (resolvedCli === 'codex') session.codex_dynamic_board_tools = mode === 'native'
+                ? (explicitWorker && forkSourceHasDynamicBoardTools) : explicitWorker;
+              if (!swarmId || !swarmAgent) return;
+              const { updateWorker } = await import('../../../core/swarm-bus.mjs');
+              await updateWorker(swarmId, swarmAgent, { fork_mode: mode }, { sessionsDir: resolvedSessionsDir, expectedRun: args.run_id });
+            },
+            cliPath: resolvedRunner.path,
+            configPath,
+            env,
+            runFile: execRunFile,
+            runDir: dirname(execRunFile),
+            previousRunDir: /^[a-f0-9]{32}$/.test(previousRunId) ? runDirectory(previousRunId, resolvedSessionsDir) : undefined,
+            sessionId,
+            prompt,
+            cwd: workdir,
+            model: targetModel,
+            effort,
+            sandbox: effectiveSandbox,
+            networkAccess,
+            requireExactSandbox: unrestrictedInspect || sandboxUpgraded,
+            threadId: canResumeRunner ? resumeId : undefined,
+            runnerSessionId: canResumeRunner ? resumeId : undefined,
+            sandboxUpgraded,
+            gatewayUrl: runtime.baseUrl,
+            apiKey: runtime.apiKey,
+            approvalPolicy: effectiveSandbox === 'danger-full-access' ? runtime.cfg?.codex?.approval_policy || 'never' : 'never',
+            timeoutSec,
+            sessionsDir: resolvedSessionsDir,
+            swarmId: boardId,
+            swarmAgent: boardAgent,
+            onIdentity(threadId, turnId, observedSandbox, runnerSid) {
+              session.native_session_id = runnerSid || (resolvedCli === 'codex' ? threadId : null);
+              recordIdentity({ native_session_id: session.native_session_id });
+              session.cli = resolvedCli;
+              session.codex_thread_id = threadId;
+              session.runner_session_id = runnerSid || null;
+              session.turn_id = turnId;
+              session.sandbox = observedSandbox;
+              saveSession(resolvedSessionsDir, session);
+            },
+          }), { runId: args.run_id, turnId: () => session.turn_id });
+        } catch (err) {
+          if (!priorSession && !session.codex_thread_id) {
+            try { rmSync(sessionPath(resolvedSessionsDir, sessionId), { force: true }); } catch { /* Best effort. */ }
+          }
+          if (err instanceof TurnInterrupted || err?.remoteTurnUnconfirmed || err?.details?.code?.startsWith('CODEX_')) throw err;
+          const msg = String(err?.message || err);
+          const hint = buildEscalationSuggestion({
+            mode: 'exec',
+            tier: resolved.tier,
+            effort,
+            timedOut: msg.toLowerCase().includes('timed out'),
+            errorMessage: msg,
+          });
+          throw new Error(hint && !msg.includes(hint) ? `${msg} | ${hint}` : msg);
+        }
+
+        const turn = priorTurns.filter((entry) => !entry.role || entry.role === 'user').length + 1;
+        const timestamp = nowIso();
+        const record = JSON.parse(readFileSync(execRunFile, 'utf8'));
+        const runtimeMeta = {
+          ...requestedSettings,
+          transport: res.transport ?? record.transport ?? null,
+          applied_effort: res.appliedEffort !== undefined ? res.appliedEffort : record.applied_effort ?? null,
+          effective_effort: res.appliedEffort !== undefined ? res.appliedEffort : record.applied_effort ?? effort,
+          applied_read_only: res.appliedReadOnly !== undefined ? res.appliedReadOnly
+            : record.applied_read_only ?? (effectiveSandbox === 'read-only' ? 'access_inspect' : null),
+          runtime_capabilities: { ...runner.capabilities, ...record.runtime_capabilities, ...res.runtimeCapabilities },
+          native_session_id: res.nativeSessionId || res.runnerSessionId || nativeSessionId(record),
+        };
+        saveRun(execRunFile, { ...record, ...runtimeMeta });
+        const boardToolMode = !explicitWorker ? 'none'
+          : (res.boardToolMode || (resolvedCli === 'codex'
+            ? (session.codex_dynamic_board_tools ? 'dynamic' : 'mcp')
+            : (runner.capabilities.boardMcp ? 'mcp' : 'cli')));
+        const boardCapable = boardToolMode !== 'none';
+        const boardTelemetry = {
+          board_tool_mode: boardToolMode,
+          board_capable: boardCapable,
+          ...(Number.isInteger(res.boardToolErrors) && res.boardToolErrors > 0 ? { board_tool_errors: res.boardToolErrors } : {}),
+        };
+        saveSession(resolvedSessionsDir, {
+          ...session,
+          ...boardTelemetry,
+          ...runtimeMeta,
+          cli: resolvedCli,
+          sandbox: res.sandbox,
+          codex_thread_id: res.threadId,
+          ...(res.runnerSessionId ? { runner_session_id: res.runnerSessionId } : {}),
+          turn_id: res.turnId,
+          turns: [...priorTurns, { role: 'user', content: res.forkMode === 'native' ? nativeFork.prompt : turnContent }, { role: 'assistant', content: res.text }],
+          turn_details: {
+            ...priorSession?.turn_details,
+            [turn]: {
+              goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: resolved.tier, model: targetModel,
+              work_split: session.work_split, access: session.access,
+              reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
+              context_tokens: res.contextTokens,
+              elapsed_sec: res.elapsedSec, usage: res.usage, verification: args.verification, commands: res.commands,
+            },
+          },
+        });
+
+        saveWarmContext(warmScope, { text: res.text, lastMessage: record.progress?.last_message, commands: res.commands,
+          journalFile: join(dirname(execRunFile), 'events.jsonl'), threadId: res.threadId, turnId: res.turnId,
+          paths: [...blocks.map(block => block.path), ...(record.progress?.touched_files || [])] });
+
+        const summary = formatSummaryHeader({
+          mode: 'exec',
+          tier: resolved.tier,
+          model: targetModel,
+          effort: runtimeMeta.applied_effort || (effort ? 'not_applied' : 'default'),
+          sessionId,
+          elapsedSec: res.elapsedSec,
+          usage: res.usage,
+          extra: {
+            ...(resolvedCli !== 'codex' ? { cli: resolvedCli } : {}),
+            requested_effort: requestedSettings.requested_effort,
+            applied_effort: runtimeMeta.applied_effort ?? 'none',
+            applied_read_only: runtimeMeta.applied_read_only ?? 'none',
+            transport: runtimeMeta.transport,
+            sandbox: res.sandbox,
+            codex_thread: res.threadId,
+            escalated: resolved.escalated ? 'yes' : '',
+            auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
+          },
+        });
+        return {
+          summary,
+          ...runtimeMeta,
+          ...boardTelemetry,
+          ...(swarmFork ? { fork_mode: res.forkMode || 'summary_fallback' } : {}),
+          text: `${summary}\n\n${res.text}`,
+          session_id: sessionId,
+          cli: resolvedCli,
+          title,
+          host_conversation_id: hostId, policy_conversation_id: policyHost,
+          turns: turn,
+          timestamp,
+          codex_thread_id: res.threadId,
+          ...(res.runnerSessionId ? { runner_session_id: res.runnerSessionId } : {}),
+          turn_id: res.turnId,
+          tier: resolved.tier,
+          model: targetModel,
+          reasoning_effort: effort,
+          escalated: resolved.escalated,
+          auto_effort: autoEffortInfo,
+          sandbox: res.sandbox,
+          ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd } : {}),
+          ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
+          cwd: workdir,
+          elapsed_sec: Number(res.elapsedSec.toFixed(2)),
+          commands: res.commands,
+          usage: res.usage,
+          warnings,
+          agent,
+        };
+      },
+    },
+  };
+  return tools;
+}
