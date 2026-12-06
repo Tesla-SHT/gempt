@@ -7,7 +7,7 @@ import { readHostContext } from './host-context.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journal.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
-import { listIndexedRunEntries, readIndexedRunEntry, upsertRunIndex } from './run-store.mjs';
+import { listIndexedRunEntries, readIndexedRunEntry, upsertRunIndex, indexedRunEntriesCurrent } from './run-store.mjs';
 import { isValidSessionId, resolvePath, validateSessionId, withLockSync } from './state.mjs';
 import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
 import { recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
@@ -78,7 +78,7 @@ const runDirectories = new Map();
 export function stateEntries(sessionsDir, { fresh = false } = {}) {
   try {
     const indexed = listIndexedRunEntries({ sessionsDir, includeState: false });
-    if (indexed) return indexed.map(({ id, stat, mtime }) => ({ id, stat, mtime }));
+    if (indexed && indexedRunEntriesCurrent(sessionsDir, indexed)) return indexed.map(({ id, stat, mtime }) => ({ id, stat, mtime }));
   } catch { /* Fall back to the legacy directory scan. */ }
   const parent = join(resolveSessionsDir(sessionsDir), 'runs');
   const parentStat = statSync(parent, { throwIfNoEntry: false });

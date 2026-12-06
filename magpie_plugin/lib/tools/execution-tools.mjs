@@ -29,7 +29,7 @@ import {
   CONSULT_SYSTEM_PROMPT, CONSULT_TIERS, EXEC_STRIP_ENV, SANDBOX_RANK,
   VALID_API_MODES, VALID_EFFORTS_SET,
 } from './constants.mjs';
-import { buildConsultMessages, buildExecPrompt, readContextFiles } from './context.mjs';
+import { buildConsultMessages, buildExecPrompt, readContextFiles, EDIT_GUIDANCE } from './context.mjs';
 import { callChat, callResponses, isLoopbackUrl, shouldRetryFallback } from './gateway.mjs';
 import { callingAgent, emptyReasoningBudgetWarning, isExecEnabled, selectExecSandbox } from './registration.mjs';
 import { formatSummaryHeader, generateSessionId, loadSession, nowIso, saveSession, sessionPath } from './session.mjs';

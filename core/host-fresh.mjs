@@ -1,11 +1,11 @@
-import { promises as fs, closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { promises as fs, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { hash as digest } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { addReceipt, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
-import { listIndexedRunEntries } from './run-store.mjs';
+import { indexedRunEntriesCurrent, listIndexedRunEntries } from './run-store.mjs';
 import { atomicJson, isValidSessionId } from './state.mjs';
 
 export { classifyRatioModel, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION } from './run-journal.mjs';
@@ -427,12 +427,13 @@ function addLatest(latest, receipt) {
 }
 
 function indexedReceiptSnapshot(sessions) {
+  if (existsSync(join(sessions, '.fresh-cursors', 'run-receipts-v2.jsonl'))) return null;
   let entries;
   try { entries = listIndexedRunEntries({ sessionsDir: sessions, includeState: true }); } catch { return null; }
-  if (!entries) return null;
+  if (!entries?.length || !indexedRunEntriesCurrent(sessions, entries)) return null;
   const receipts = [], latest = [];
   const counts = { managed: entries.length, legacy: 0, pending: 0 };
-  const diagnostics = { stateStats: 0, stateReads: 0, journalBytes: 0, journalFallback: false };
+  const diagnostics = { stateStats: entries.length, stateReads: 0, journalBytes: 0, journalFallback: false };
   for (const entry of entries) {
     let receipt;
     try { receipt = summarizeRunReceipt(entry.record, entry.stat); } catch { continue; }

@@ -294,10 +294,9 @@ function readActivityFile(file, since = -Infinity) {
 }
 
 function sessionsFingerprint(dir) {
-  const dirSig = statSignature(dir);
-  if (dirSig === 'missing') return 'missing';
+  if (!existsSync(dir)) return 'missing';
   const entries = activityEntries(dir);
-  const parts = [`d:${dirSig}`];
+  const parts = [];
   const sessionParts = [];
   let hasRunsDir = false;
   for (const entry of entries) {

@@ -8,7 +8,7 @@ import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { ACTIVE_STATES, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
-import { listIndexedRunEntries, readIndexedRunEntry } from './run-store.mjs';
+import { indexedRunEntriesCurrent, listIndexedRunEntries, readIndexedRunEntry } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
@@ -161,7 +161,7 @@ export function scopedRunRecords(args, options) {
   const items = [];
   let entries;
   try { entries = listIndexedRunEntries({ sessionsDir, includeState: true }); } catch { /* Use the directory scan. */ }
-  const candidates = entries ?? stateEntries(sessionsDir);
+  const candidates = entries && indexedRunEntriesCurrent(sessionsDir, entries) ? entries : stateEntries(sessionsDir);
   for (const entry of candidates) {
     const { id, stat } = entry;
     try {

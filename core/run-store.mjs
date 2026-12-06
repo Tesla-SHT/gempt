@@ -226,3 +226,21 @@ export function listIndexedRuns(options = {}) {
   return withRunStoreSync(sessionsDir, (conn) => conn.all(sql, ...params)
     .map((row) => rowEntry(row, true)?.record).filter(Boolean), db);
 }
+
+export function indexedRunEntriesCurrent(sessionsDir, entries) {
+  if (!Array.isArray(entries)) return false;
+  const runs = join(resolveSessionsDir(sessionsDir), 'runs');
+  let directories;
+  try { directories = readdirSync(runs, { withFileTypes: true }); } catch { return entries.length === 0; }
+  const actual = directories.filter((entry) => entry.isDirectory());
+  if (actual.length !== entries.length) return false;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  for (const directory of actual) {
+    const entry = byId.get(directory.name);
+    if (!entry) return false;
+    const stat = statSync(join(runs, directory.name, 'state.json'), { throwIfNoEntry: false });
+    if (!stat?.isFile() || !entry.stat || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino ||
+        stat.size !== entry.stat.size || stat.mtimeMs !== entry.stat.mtimeMs || stat.ctimeMs !== entry.stat.ctimeMs) return false;
+  }
+  return true;
+}

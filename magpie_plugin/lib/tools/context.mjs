@@ -143,7 +143,7 @@ export function buildConsultMessages({ goal, context = '', fileBlocks = [], cons
   return [...messages, { role: 'user', content: sections.join('\n\n') }];
 }
 
-const EDIT_GUIDANCE = 'For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.';
+export const EDIT_GUIDANCE = 'For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.';
 
 export function buildExecPrompt({
   goal,

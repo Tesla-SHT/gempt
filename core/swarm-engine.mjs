@@ -505,11 +505,13 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), swarm.host_conversation_id);
   const mode = getWorkSplit(cfg);
   const deliveries = [];
+  const onlySeqs = Array.isArray(options.onlySeqs) && options.onlySeqs.length ? new Set(options.onlySeqs) : null;
 
   for (let worker of roster) {
     if (worker.implicit || worker.role === 'monitor' || worker.state === 'killed' || (worker.state === 'working' && worker.parked_on?.startsWith('board_wait'))) continue;
     if (worker.state === 'waiting' && dependenciesOf(worker).length) continue;
-    const unread = await listUndeliveredForWorker(swarmId, worker.name, { since: 0, sessionsDir: ctx.sessionsDir });
+    const unread = (await listUndeliveredForWorker(swarmId, worker.name, { since: 0, sessionsDir: ctx.sessionsDir }))
+      .filter((message) => !onlySeqs || onlySeqs.has(message.seq));
     if (!unread.length) continue;
     if (mode === 'gemini') {
       const { reason } = checkWorkSplitDispatch(mode, 'gpt_swarm', { action: 'wake' });
@@ -752,6 +754,9 @@ export async function onWorkerTurnFinished({
     board_posts_worker: authored.length,
     board_posts_auto: posts.length - authored.length + Number(Boolean(autoPost)),
   };
+  const pending = nextState === 'waiting'
+    ? await listUndeliveredForWorker(swarmId, swarmAgent, { since: 0, sessionsDir: resolvedSessions })
+    : [];
   await beforeDelivery?.(boardStats);
   const finished = await updateWorker(swarmId, swarmAgent, {
     state: nextState,
@@ -795,14 +800,14 @@ export async function onWorkerTurnFinished({
   }
   let deliveries = [];
   if (!implicit) {
-    const pending = nextState === 'waiting'
-      ? await listUndeliveredForWorker(swarmId, swarmAgent, { since: 0, sessionsDir: resolvedSessions })
-      : [];
     if (pending.length) {
       await updateWorker(swarmId, swarmAgent, { last_park_blocked_seq: pending.at(-1).seq }, { sessionsDir: resolvedSessions });
     }
     if (pending.length || autoPost) {
-      deliveries = await routeBoardDeliveries(swarmId, deliveryOptions);
+      deliveries = await routeBoardDeliveries(swarmId, {
+        ...deliveryOptions,
+        onlySeqs: [...pending.map(({ seq }) => seq), ...(autoPost ? [autoPost.seq] : [])],
+      });
     }
   }
   return { state: nextState, auto_post: autoPost, deliveries, ...boardStats };

@@ -8,7 +8,7 @@ import { readHostContext } from './host-context.mjs';
 import { cacheHitRatio } from './token-usage.mjs';
 import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMemberActivity, readRunCached, runSummary } from './live-service.mjs';
 import { interruptRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
-import { listIndexedRunEntries } from './run-store.mjs';
+import { indexedRunEntriesCurrent, listIndexedRunEntries } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
@@ -650,6 +650,7 @@ function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
   const matching = [];
   let entries;
   try { entries = listIndexedRunEntries({ sessionsDir, includeState: true }); } catch { /* Use the directory scan. */ }
+  if (entries && !indexedRunEntriesCurrent(sessionsDir, entries)) entries = null;
   for (const entry of entries ?? stateEntries(sessionsDir)) {
     const { id, stat } = entry;
     let record;
