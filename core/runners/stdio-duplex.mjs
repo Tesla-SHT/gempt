@@ -6,8 +6,9 @@ import { resolveExecutableInvocation, terminateProcessTree } from './detect.mjs'
 function responseError(error) {
   const cause = error instanceof Error ? error : new Error(String(error?.message || error || 'Stdio request failed.'));
   if (error && typeof error === 'object') {
-    if (error.code != null) cause.code = error.code;
-    if (error.data !== undefined) cause.data = error.data;
+    const details = /** @type {Record<string, any>} */ (error);
+    if (details.code != null) Object.assign(cause, { code: details.code });
+    if (details.data !== undefined) Object.assign(cause, { data: details.data });
   }
   return cause;
 }
@@ -23,14 +24,14 @@ export class StdioDuplex {
     cwd,
     env = process.env,
     npmEntryRelative = '',
-    spawnOptions = {},
+    spawnOptions = /** @type {Record<string, any>} */ ({}),
     onMessage,
     onMalformedLine,
     onStderr,
     onError,
     onClose,
     formatExitError,
-  }) {
+  } = /** @type {Record<string, any>} */ ({})) {
     if (!cliPath) throw new Error('Executable path is required.');
     this.cliPath = cliPath;
     this.pending = new Map();
@@ -62,6 +63,7 @@ export class StdioDuplex {
       this._rejectExit = reject;
     });
     this.exitPromise.catch(() => {});
+    /** @type {Promise<void>} */
     this.readlineClosed = new Promise((resolve) => { this._resolveReadlineClosed = resolve; });
 
     this.stdin?.on('error', () => {});
@@ -128,7 +130,7 @@ export class StdioDuplex {
     onMessage?.(message);
   }
 
-  _settle(request, { value, error } = {}) {
+  _settle(request, { value, error } = /** @type {Record<string, any>} */ ({})) {
     if (request.settled) return;
     request.settled = true;
     request.cancelTimer?.();
@@ -159,7 +161,7 @@ export class StdioDuplex {
     else this.stdin.end(String(value));
   }
 
-  request(message, { onResponse, timeoutSec = null, timeoutMessage = '' } = {}) {
+  request(message, { onResponse, timeoutSec = null, timeoutMessage = '' } = /** @type {Record<string, any>} */ ({})) {
     const id = message?.id;
     if (id == null) throw new Error('Stdio requests require an id.');
     return new Promise((resolve, reject) => {
@@ -180,7 +182,7 @@ export class StdioDuplex {
     });
   }
 
-  jsonRpcRequest(method, params, options = {}) {
+  jsonRpcRequest(method, params, options = /** @type {Record<string, any>} */ ({})) {
     const id = options.id ?? (this._jsonRpcSeq = (this._jsonRpcSeq || 0) + 1);
     return this.request({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }, options);
   }
@@ -220,7 +222,7 @@ export class StdioDuplex {
     return result;
   }
 
-  close({ graceMs = 1000, endStdin = true, terminate = true } = {}) {
+  close({ graceMs = 1000, endStdin = true, terminate = true } = /** @type {Record<string, any>} */ ({})) {
     if (this._closePromise) return this._closePromise;
     this._closePromise = (async () => {
       this.closed = true;

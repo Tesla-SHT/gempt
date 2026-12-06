@@ -75,7 +75,7 @@ function isRegularWorker(worker) {
   return !['coordinator', 'monitor', 'narrator'].includes(worker.role);
 }
 
-function resolveEngineContext(args = {}, options = {}) {
+function resolveEngineContext(args = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({})) {
   const env = options.env || process.env;
   const configPath = resolveConfigPath(options.configPath || env.GEMPT_CONFIG);
   const sessionsDir = resolveSessionsDir(options.sessionsDir || env.GEMPT_SESSIONS_DIR);
@@ -108,7 +108,7 @@ function resolveEngineContext(args = {}, options = {}) {
   };
 }
 
-export function buildWorkerInstructions({ swarmId, workerName, brief, seq, registry = [], channels, role, forkContext, nativeParent, shardInstruction, owner = 'coordinator' }) {
+export function buildWorkerInstructions({ swarmId, workerName, brief, seq, registry = [], channels, role, forkContext, nativeParent, shardInstruction, owner = 'coordinator' } = /** @type {Record<string, any>} */ ({})) {
   const cliRead = 'CLI fallback (identity from env): `gempt board read --seqs N`, `gempt board roster`.';
   const cliWait = 'Idle: board_wait or `gempt board wait --since N` using the highest seq you actually read without gaps. Mentions wake by default; --no-mentions-only includes visible posts. End your turn on `parked: true`.';
   const reporting = [
@@ -152,7 +152,7 @@ export function buildWorkerInstructions({ swarmId, workerName, brief, seq, regis
   ].join('\n');
 }
 
-export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } = {}) {
+export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } = /** @type {Record<string, any>} */ ({})) {
   const marker = '[earlier history truncated]';
   const start = Math.max(0, messages.length - maxPosts);
   const selected = [];
@@ -173,7 +173,7 @@ export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } 
   return [truncated ? marker : '', ...selected].filter(Boolean).join('\n');
 }
 
-async function withHeadNudge(goal, swarmId, worker, sessionsDir, delivery = {}) {
+async function withHeadNudge(goal, swarmId, worker, sessionsDir, delivery = /** @type {Record<string, any>} */ ({})) {
   const covered = new Set(delivery.inline), referenced = new Set(delivery.referenced);
   const recent = await readBoardMessages(swarmId, { viewer: worker.name, since: worker.last_read_seq, sessionsDir,
     advanceCursor: false, includeControl: false, limit: Infinity });
@@ -282,7 +282,7 @@ function parentOf(worker) {
   return worker.parent_run_id ? { name: worker.added_by, runId: worker.parent_run_id } : undefined;
 }
 
-async function resolveDependencyRef(ref, roster, ctx, swarmId, { strict = true } = {}) {
+async function resolveDependencyRef(ref, roster, ctx, swarmId, { strict = true } = /** @type {Record<string, any>} */ ({})) {
   const value = String(ref || '').trim();
   const worker = roster.find((item) => item.name === value) || roster.find((item) => item.run_id === value);
   if (worker) return { ref: value, worker, runId: worker.run_id || value };
@@ -445,7 +445,7 @@ async function dispatchBlockedWorker({ worker, meta, swarm, registry, ctx, polic
   return saved;
 }
 
-export async function progressDependencies(swarmId, options = {}) {
+export async function progressDependencies(swarmId, options = /** @type {Record<string, any>} */ ({})) {
   const ctx = resolveEngineContext({}, options);
   const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
   if (!overview) return [];
@@ -496,7 +496,7 @@ export async function progressDependencies(swarmId, options = {}) {
   return progressed;
 }
 
-export async function routeBoardDeliveries(swarmId, options = {}) {
+export async function routeBoardDeliveries(swarmId, options = /** @type {Record<string, any>} */ ({})) {
   const ctx = resolveEngineContext({}, options);
   await progressDependencies(swarmId, { ...options, configPath: ctx.configPath, sessionsDir: ctx.sessionsDir, env: ctx.env });
   const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
@@ -713,7 +713,7 @@ export async function routeBoardDeliveries(swarmId, options = {}) {
 export async function onWorkerTurnFinished({
   swarmId, swarmAgent, runId, sessionId, startedAt, outcome, result, error, recovered = false,
   sessionsDir, configPath, env = process.env, dispatchRunImpl, steerRunImpl, replyToolCallImpl, readRunImpl, beforeDelivery,
-}) {
+} = /** @type {Record<string, any>} */ ({})) {
   if (!swarmId || !swarmAgent) return null;
   const resolvedSessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
   const worker = await getWorker(swarmId, swarmAgent, { sessionsDir: resolvedSessions });
@@ -861,7 +861,7 @@ function resolveActionSwarmId(swarmId, ctx, actor) {
   return resolveSwarmId({ ...ctx, swarmId, bindingCwd: !actor || actor === 'coordinator' ? ctx.cwd : undefined });
 }
 
-export async function handleSwarmAction(args = {}, options = {}) {
+export async function handleSwarmAction(args = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({})) {
   const action = String(args.action || 'status').trim();
   if (!VALID_SWARM_ACTIONS.includes(action)) {
     throw new Error(`Invalid swarm action '${action}'. Choose one of: ${VALID_SWARM_ACTIONS.join(', ')}.`);
@@ -898,7 +898,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
     const unavailableModels = new Set(catalog.unavailable_models || []);
     const tiers = TIER_ORDER.map((id) => buildTierView(id, cfg.tiers?.[id], cfg.routing_policy?.default_tier || 'sonnet'));
     const models = new Map();
-    const add = (id, tier, { configured = false } = {}) => {
+    const add = (id, tier, { configured = false } = /** @type {Record<string, any>} */ ({})) => {
       if (!id || typeof id !== 'string') return;
       if (gatewayReachable && unavailableModels.has(id)) return;
       if (gatewayReachable && !configured && !liveModels.has(id)) return;
@@ -1356,7 +1356,7 @@ export async function handleSwarmAction(args = {}, options = {}) {
   }
 }
 
-export async function handleBoardAction(args = {}, options = {}) {
+export async function handleBoardAction(args = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({})) {
   const action = String(args.action || 'read').trim();
   if (!VALID_BOARD_ACTIONS.includes(action)) {
     throw new Error(`Invalid board action '${action}'. Choose one of: ${VALID_BOARD_ACTIONS.join(', ')}.`);

@@ -40,7 +40,7 @@ function lookupRecord(records, ...keys) {
 
 export function filterStaleSystemAttention(systemAttention, {
   roster = [], messages = [], records = new Map(), since = 0,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const sinceMessage = messages.find((message) => Number(message.seq) === Number(since));
   const sinceAt = timestamp(sinceMessage?.created_at ?? sinceMessage?.time);
   const activeRecords = records instanceof Map ? [...records.values()] : Object.values(records || {});
@@ -72,6 +72,7 @@ function activity(record, sessionsDir, fallback) {
     timestamp(record.progress?.updated_at), timestamp(record.updated_at), timestamp(record.started_at), timestamp(record.created_at)) };
 }
 
+/** @param {Record<string, any>} info */
 function journalHeartbeat({ journal, stats }, cache) {
   if (!stats?.size) return {};
   let tail = cache.get(journal);
@@ -209,7 +210,7 @@ function summarizeCommand(entry, reportedFailures = []) {
   return summary;
 }
 
-export function fullRunReceipt(record, { raw = false } = {}) {
+export function fullRunReceipt(record, { raw = false } = /** @type {Record<string, any>} */ ({})) {
   const { before, after, config_path, source, pid, ...receipt } = record;
   const files = changedFiles(record);
   if (files) receipt.changed_files = files;
@@ -260,7 +261,7 @@ function isAttentionWorker(worker) {
 export async function waitForBoard(swarmId, {
   since = 0, allMessages = false, channel, sessionsDir, pollIntervalMs, timeoutMs = Infinity,
   heartbeatSec = HEARTBEAT_SEC, staleSec = STALE_SEC, staleSecExplicit = false,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const after = Math.max(0, Math.trunc(Number(since) || 0));
   const deadline = Number.isFinite(timeoutMs) ? performance.now() + timeoutMs : Infinity;
   const monitor = waitMonitor(heartbeatSec, staleSec, sessionsDir, !staleSecExplicit);
@@ -381,7 +382,7 @@ function boardQuestion(message) {
       + ` --reply-to ${message.seq} --text "@${message.from_agent} <answer>"` };
 }
 
-export async function waitForChildren(parentRunId, { sessionsDir, configPath, env, heartbeatSec = HEARTBEAT_SEC } = {}) {
+export async function waitForChildren(parentRunId, { sessionsDir, configPath, env, heartbeatSec = HEARTBEAT_SEC } = /** @type {Record<string, any>} */ ({})) {
   const parent = readRun(parentRunId, sessionsDir);
   const monitor = waitMonitor(heartbeatSec, 0, sessionsDir);
   let runs = childRuns(parentRunId, sessionsDir);
@@ -436,16 +437,17 @@ async function waitForRunsFailFast(runIds, { sessionsDir, env, configPath, heart
   }
 }
 
-export async function runWait(args, { sessionsDir, readOnly = false, command = 'gempt-wait' } = {}) {
+export async function runWait(args, { sessionsDir, readOnly = false, command = 'gempt-wait' } = /** @type {Record<string, any>} */ ({})) {
   const legacy = args[0] === 'status';
   const usage = legacy ? STATUS_USAGE : waitUsage(command);
   try {
+    /** @type {import('node:util').ParseArgsOptionsConfig} */
     const monitorOptions = {
       help: { type: 'boolean', short: 'h' },
       'heartbeat-sec': { type: 'string' },
       'stale-sec': { type: 'string' },
     };
-    const { values, positionals } = parseArgs({ args: legacy ? args.slice(1) : args, allowPositionals: !legacy,
+    const { values: parsedValues, positionals } = parseArgs({ args: legacy ? args.slice(1) : args, allowPositionals: !legacy,
       options: { ...monitorOptions, ...(legacy ? { 'run-id': { type: 'string' }, 'run-ids': { type: 'string' },
         wait: { type: 'boolean' }, 'wait-all': { type: 'boolean' } } : {
           all: { type: 'boolean' },
@@ -459,6 +461,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
           channel: { type: 'string' },
           'all-messages': { type: 'boolean' },
         }) } });
+    const values = /** @type {Record<string, any>} */ (parsedValues);
     if (values.help) {
       console.log(usage);
       return 0;
@@ -466,7 +469,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     const seconds = (key, fallback) => {
       if (values[key] === undefined) return fallback;
       const value = Number(values[key]);
-      if (!values[key].trim() || !Number.isFinite(value) || value < 0) throw new Error(`Invalid --${key} value.`);
+      if (!String(values[key]).trim() || !Number.isFinite(value) || value < 0) throw new Error(`Invalid --${key} value.`);
       return value;
     };
     const heartbeatSec = seconds('heartbeat-sec', HEARTBEAT_SEC);

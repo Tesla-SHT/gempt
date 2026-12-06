@@ -79,7 +79,7 @@ export function appServerStatePath(configPath, env = process.env) {
   return join(dirname(config), 'app-server' + configFileSuffix(config) + '.json');
 }
 
-export function readAppServerState(configPath, env, { newTurn = false } = {}) {
+export function readAppServerState(configPath, env, { newTurn = false } = /** @type {Record<string, any>} */ ({})) {
   let state;
   try { state = JSON.parse(readFileSync(appServerStatePath(configPath, env), 'utf8')); } catch { /* Missing state. */ }
   if (state?.status === 'quarantine') {
@@ -90,7 +90,7 @@ export function readAppServerState(configPath, env, { newTurn = false } = {}) {
   throw new Error(UNAVAILABLE);
 }
 
-export async function connectAppServer(state, onEvent = () => {}, { timeoutMs = 3000 } = {}) {
+export async function connectAppServer(state, onEvent = /** @type {(message: any) => void} */ (() => {}), { timeoutMs = 3000 } = /** @type {Record<string, any>} */ ({})) {
   let socket;
   let id = 0;
   const pending = new Map();

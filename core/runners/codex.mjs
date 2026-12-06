@@ -21,7 +21,7 @@ function turnEvidence(turn) {
 
 async function controlTurn(record, method, message, {
   configPath, env = process.env, getState, connect = connectAppServer, confirmMs = 500, settleTurn,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const runId = record.run_id;
   const threadId = threadOf(record);
   const turnId = turnOf(record);
@@ -69,9 +69,9 @@ async function controlTurn(record, method, message, {
     }
     if (isInterrupt && isUnconfirmed && !observedTerminal && !note && confirmMs > 0 && !client.disconnected) {
       await new Promise((resolve) => {
-        const timer = setTimeout(() => { resolveTerminal = undefined; resolve(); }, confirmMs);
-        resolveTerminal = () => { clearTimeout(timer); resolveTerminal = undefined; resolve(); };
-        client.onFailure?.(() => { clearTimeout(timer); resolveTerminal = undefined; resolve(); });
+        const timer = setTimeout(() => { resolveTerminal = undefined; resolve(undefined); }, confirmMs);
+        resolveTerminal = () => { clearTimeout(timer); resolveTerminal = undefined; resolve(undefined); };
+        client.onFailure?.(() => { clearTimeout(timer); resolveTerminal = undefined; resolve(undefined); });
       });
     }
     if (isInterrupt && (note || isUnconfirmed) && !terminalTurn(observedTerminal)) {
@@ -114,7 +114,7 @@ export const codexRunner = {
     usage: true,
   }),
 
-  detect(cfg = {}, env = process.env, opts = {}) {
+  detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
     const configured = String(cfg?.execution?.cli_paths?.codex || cfg?.codex?.cli_path || '').trim();
     const detection = detectCodexBinary(configured, env, opts);
     const resolvedPath = detection.cli;
@@ -141,7 +141,7 @@ export const codexRunner = {
     return Boolean((action === 'interrupt' && record.remote_turn_unconfirmed) || (threadOf(record) && turnOf(record)));
   },
 
-  async probeTurn(record, { configPath, env, getState, connect = connectAppServer } = {}) {
+  async probeTurn(record, { configPath, env, getState, connect = connectAppServer } = /** @type {Record<string, any>} */ ({})) {
     const threadId = threadOf(record);
     const turnId = turnOf(record);
     if (!threadId || !turnId) return { status: 'unknown' };

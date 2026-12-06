@@ -62,7 +62,7 @@ function isUnderTmp(p) {
   }
 }
 
-export function resolveAgyBrainDir({ brainDir, configPath, magpieConfigDir, env = process.env } = {}) {
+export function resolveAgyBrainDir({ brainDir, configPath, magpieConfigDir, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   if (brainDir !== undefined) {
     const raw = String(brainDir || '').trim();
     return raw ? resolve(raw) : '';
@@ -75,7 +75,7 @@ export function resolveAgyBrainDir({ brainDir, configPath, magpieConfigDir, env 
   return resolve(join(homedir(), '.gemini', 'antigravity', 'brain'));
 }
 
-export function resolveMagpieDir({ magpieConfigDir, configPath, env = process.env } = {}) {
+export function resolveMagpieDir({ magpieConfigDir, configPath, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   if (magpieConfigDir !== undefined) {
     const raw = String(magpieConfigDir || '').trim();
     return raw ? resolve(raw) : '';
@@ -398,7 +398,7 @@ export function readTokenRatio({
   nowMs,
   requestTime,
   env = process.env,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const now = Number.isFinite(nowMs) ? nowMs : (requestTime ?? Date.now());
   const customHours = Number(windowHours);
   const selectedRange = RATIO_RANGES.includes(range) ? range
@@ -470,7 +470,7 @@ export function readTokenRatio({
   return snapshot;
 }
 
-export function resolveBudget(profile, options = {}) {
+export function resolveBudget(profile, options = /** @type {Record<string, any>} */ ({})) {
   const snapshot = readTokenRatio(options);
   const globalView = {
     ...freshTarget(profile, snapshot),

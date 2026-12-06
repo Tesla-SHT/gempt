@@ -52,7 +52,7 @@ function addLines(tokens, data) {
 const boundaryBytes = 256;
 
 function hash(bytes) {
-  return digest('sha256', bytes).toString('hex');
+  return digest('sha256', bytes);
 }
 
 const RANGE_HOURS = { '1h': 1, '6h': 6, '24h': 24, '7d': 168 };
@@ -68,7 +68,7 @@ function parseTimestampMs(raw) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-export function hostFreshSinceMs({ sinceMs, range, nowMs } = {}) {
+export function hostFreshSinceMs({ sinceMs, range, nowMs } = /** @type {Record<string, any>} */ ({})) {
   if (Number.isFinite(sinceMs)) return sinceMs;
   if (!RANGE_HOURS[range] && range !== 'today') return null;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -121,7 +121,7 @@ async function cachedSummaryAsync(cache, key, signature, parse, limit = 64) {
 
 const HOST_CACHE_LOGIC_FINGERPRINT = digest('sha256', [CACHE_LOGIC_FINGERPRINT, parseTimestampMs.toString(),
   hostFreshSinceMs.toString(), parseTranscriptSummary.toString(), consultSummary.toString()].join('\n'))
-  .toString('hex').slice(0, 20);
+  .slice(0, 20);
 
 function cacheRecord(data) {
   return { schema: CACHE_SCHEMA_VERSION, fingerprint: HOST_CACHE_LOGIC_FINGERPRINT, data };
@@ -444,7 +444,7 @@ function indexedReceiptSnapshot(sessions) {
   return { receipts, latest, counts, diagnostics, strictError: null };
 }
 
-export async function readRunReceiptSnapshotAsync(sessions, { strict = false } = {}) {
+export async function readRunReceiptSnapshotAsync(sessions, { strict = false } = /** @type {Record<string, any>} */ ({})) {
   const indexed = indexedReceiptSnapshot(sessions);
   if (indexed) return indexed;
   const runs = join(sessions, 'runs');
@@ -542,7 +542,7 @@ function receiptSnapshot(runs, entries, journal, prior, diagnostics, root, valid
   return { snapshot: { receipts, latest, counts, diagnostics, strictError }, files, terminal, changed, receiptChanged, validation: { root, rejected } };
 }
 
-export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
+export function readRunReceiptSnapshot(sessions, { strict = false } = /** @type {Record<string, any>} */ ({})) {
   const indexed = indexedReceiptSnapshot(sessions);
   if (indexed) return indexed;
   const runs = join(sessions, 'runs');
@@ -600,7 +600,7 @@ export function withRunReceipts(sessions, visit, options) {
 
 export function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
   ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot,
-  sinceMs, range, nowMs } = {}) {
+  sinceMs, range, nowMs } = /** @type {Record<string, any>} */ ({})) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
     const sessions = resolveSessionsDir(sessionsDir);
@@ -677,7 +677,7 @@ export function hostFreshTokens(conversationId, { sessionsDir, brainDir = proces
 
 export async function hostFreshTokensAsync(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
   ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot,
-  sinceMs, range, nowMs } = {}) {
+  sinceMs, range, nowMs } = /** @type {Record<string, any>} */ ({})) {
   const tokens = { gpt: 0, gemini: 0 };
   if (!isValidSessionId(conversationId)) return tokens;
   const sessions = resolveSessionsDir(sessionsDir);
@@ -758,14 +758,14 @@ function epochRatio(tokens, profile, epoch) {
   return { scope: 'host_conversation', ...shares, ...freshTarget(profile, shares) };
 }
 
-export function readHostFreshRatio(conversationId, options = {}) {
+export function readHostFreshRatio(conversationId, options = /** @type {Record<string, any>} */ ({})) {
   const state = options.configPath && isValidSessionId(conversationId) && readJsonSafe(hookStatePath(options.configPath, conversationId));
   const sinceMs = hostFreshSinceMs(options);
   const tokens = hostFreshTokens(conversationId, { ...options, sinceMs, transcriptPath: options.transcriptPath || state?.transcript_path });
   return epochRatio(tokens, normalizeWorkSplit(options.profile), sinceMs === null ? state?.fresh_epoch : undefined);
 }
 
-export async function readHostFreshRatioAsync(conversationId, options = {}) {
+export async function readHostFreshRatioAsync(conversationId, options = /** @type {Record<string, any>} */ ({})) {
   const state = options.configPath && isValidSessionId(conversationId)
     && await readJsonAsync(hookStatePath(options.configPath, conversationId));
   const sinceMs = hostFreshSinceMs(options);

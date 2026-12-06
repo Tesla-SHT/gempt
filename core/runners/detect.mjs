@@ -53,7 +53,7 @@ export function getExecutableSearchDirs(env = process.env, {
   platform = process.platform,
   home = homedir(),
   systemDirs = ['/opt/homebrew/bin', '/usr/local/bin'],
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const dirs = [];
   const seen = new Set();
   const add = (dir) => {
@@ -105,7 +105,7 @@ export function findExecutable({
   systemDirs,
   includeFallbackDirs = true,
   validateCandidate,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const dirs = includeFallbackDirs
     ? getExecutableSearchDirs(env, { platform, home, systemDirs })
     : String(getExecutablePath(env, platform)).split(delimiter).filter(Boolean);
@@ -183,7 +183,7 @@ export function resolveExecutableInvocation(cli, {
   env = process.env,
   platform = process.platform,
   npmEntryRelative = '',
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   if (!cli) throw new Error('Executable path is required.');
   const direct = (command, ...prefix) => ({ command, buildArgs: (args) => [...prefix, ...args], options: {} });
   if (/\.(?:mjs|cjs|js)$/i.test(cli)) {
@@ -248,7 +248,7 @@ export function clearCliHelpCache() {
   cliHelpCache.clear();
 }
 
-export function probeCliHelp(binPath, subcommandArgs = [], opts = {}) {
+export function probeCliHelp(binPath, subcommandArgs = [], opts = /** @type {Record<string, any>} */ ({})) {
   try {
     const key = JSON.stringify([binPath, subcommandArgs]);
     if (cliHelpCache.has(key)) return cliHelpCache.get(key);
@@ -265,7 +265,7 @@ export function probeCliHelp(binPath, subcommandArgs = [], opts = {}) {
   }
 }
 
-export function cliSupportsFlag(binPath, flagPattern, subcommandArgs = [], opts = {}) {
+export function cliSupportsFlag(binPath, flagPattern, subcommandArgs = [], opts = /** @type {Record<string, any>} */ ({})) {
   const help = probeCliHelp(binPath, subcommandArgs, opts);
   if (!help.ok) return false;
   if (flagPattern instanceof RegExp) return new RegExp(flagPattern).test(help.text);
@@ -280,8 +280,8 @@ export function buildRunnerBaseEnv({
   swarmAgent = '',
   sessionsDir = '',
   configPath = '',
-  extra = {},
-} = {}) {
+  extra = /** @type {Record<string, any>} */ ({}),
+} = /** @type {Record<string, any>} */ ({})) {
   const childEnv = { ...env };
   for (const key of Object.keys(childEnv)) {
     if (STRIPPED_INHERITED_ENV.includes(key.toUpperCase())) delete childEnv[key];

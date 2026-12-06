@@ -82,7 +82,7 @@ function rowEntry(row, includeState = true) {
     updated_at: row.updated_at, created_at: row.created_at };
 }
 
-function upsertRow(conn, record, stat, { onlyIfMissing = false } = {}) {
+function upsertRow(conn, record, stat, { onlyIfMissing = false } = /** @type {Record<string, any>} */ ({})) {
   if (!RUN_ID_RE.test(record?.run_id || '') || typeof record.state !== 'string') return null;
   const times = indexTimes(record, stat);
   const values = [
@@ -126,7 +126,7 @@ export function runStoreEnabled() {
   return !disabled();
 }
 
-export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true } = {}) {
+export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled()) return null;
   const resolved = resolveSessionsDir(sessionsDir);
   mkdirSync(resolved, { recursive: true });
@@ -170,27 +170,27 @@ export async function withRunStore(sessionsDir, fn, existingDb) {
   try { return await fn(db); } finally { db.close(); }
 }
 
-export function upsertRunIndex(record, { sessionsDir, db, stat } = {}) {
+export function upsertRunIndex(record, { sessionsDir, db, stat } = /** @type {Record<string, any>} */ ({})) {
   if (disabled() || !RUN_ID_RE.test(record?.run_id || '')) return null;
   return withRunStoreSync(sessionsDir, (conn) => upsertRow(conn, record, stat
     ?? statSync(join(resolveSessionsDir(sessionsDir), 'runs', record.run_id, 'state.json'), { throwIfNoEntry: false })), db);
 }
 
-export function removeRunIndex(runId, { sessionsDir, db } = {}) {
+export function removeRunIndex(runId, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   if (disabled() || !RUN_ID_RE.test(runId || '')) return false;
   return Boolean(withRunStoreSync(sessionsDir, (conn) => conn.run('DELETE FROM runs WHERE run_id=?', runId).changes, db));
 }
 
-export function readIndexedRunEntry(runId, { sessionsDir, db } = {}) {
+export function readIndexedRunEntry(runId, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   if (disabled() || !RUN_ID_RE.test(runId || '')) return null;
   return withRunStoreSync(sessionsDir, (conn) => rowEntry(conn.get('SELECT * FROM runs WHERE run_id=?', runId)), db);
 }
 
-export function readIndexedRun(runId, options = {}) {
+export function readIndexedRun(runId, options = /** @type {Record<string, any>} */ ({})) {
   return readIndexedRunEntry(runId, options)?.record ?? null;
 }
 
-export function listIndexedRunEntries({ sessionsDir, db, includeState = true } = {}) {
+export function listIndexedRunEntries({ sessionsDir, db, includeState = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled()) return null;
   const columns = includeState ? '*' : `run_id, updated_at, created_at, mtime_ms, size, dev, ino, ctime_ms`;
   return withRunStoreSync(sessionsDir, (conn) => conn
@@ -198,7 +198,7 @@ export function listIndexedRunEntries({ sessionsDir, db, includeState = true } =
     .map((row) => rowEntry(row, includeState)).filter(Boolean), db);
 }
 
-export function listIndexedRuns(options = {}) {
+export function listIndexedRuns(options = /** @type {Record<string, any>} */ ({})) {
   const { sessionsDir, db, hostConversationId, hostConversationIds, state, states, rootRunId,
     parentRunId, sessionId, updatedSince, limit } = options;
   if (disabled()) return null;

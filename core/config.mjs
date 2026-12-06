@@ -49,7 +49,7 @@ export function getExecutionConfig(cfg) {
   return { default_cli, cli_paths };
 }
 
-export function getExecSandboxConfig(cfg, { access, sandbox } = {}) {
+export function getExecSandboxConfig(cfg, { access, sandbox } = /** @type {Record<string, any>} */ ({})) {
   const codex = cfg?.codex;
   const defaultSandbox = VALID_SANDBOXES.includes(codex?.default_sandbox) ? codex.default_sandbox : 'workspace-write';
   const unrestrictedInspect = access === 'inspect' && codex?.unrestricted_inspect === true;
@@ -269,13 +269,13 @@ export function writeConfigAtomic(resolvedConfigPath, nextObj) {
   }
 }
 
-export function withConfigTransaction(configPath, mutator, { create = false } = {}) {
+export function withConfigTransaction(configPath, mutator, { create = false } = /** @type {Record<string, any>} */ ({})) {
   const resolved = resolveConfigPath(configPath);
   const lockPath = `${resolved}.lock`;
   try {
     return withLockSync(lockPath, () => {
       let loaded = readExistingConfigObject(resolved);
-      if (create && loaded.status === 404) loaded = { ok: true, path: resolved, data: {} };
+      if (create && loaded.status === 404) loaded = { ok: true, status: 200, path: resolved, data: {} };
       if (!loaded.ok) return loaded;
       const result = mutator(loaded);
       if (!result || result.ok === false || !result.next) return result;
@@ -292,7 +292,7 @@ export function withConfigTransaction(configPath, mutator, { create = false } = 
   }
 }
 
-export function setDefaultTier(tier, { configPath } = {}) {
+export function setDefaultTier(tier, { configPath } = /** @type {Record<string, any>} */ ({})) {
   const normalized = normalizeDefaultTier(tier);
   if (!normalized) {
     return {
@@ -319,7 +319,7 @@ export function setDefaultTier(tier, { configPath } = {}) {
   }));
 }
 
-export function setPairing(family, model, { configPath } = {}) {
+export function setPairing(family, model, { configPath } = /** @type {Record<string, any>} */ ({})) {
   return withConfigTransaction(configPath, (loaded) => editPairing(loaded, family, model));
 }
 
@@ -357,7 +357,7 @@ export function workSplitBypass(configPath, host) {
   return Boolean(state?.turn_key && state.fresh_bypass_turn === state.turn_key);
 }
 
-export function checkWorkSplitDispatch(mode, toolName, toolArgs = {}, { worker = false, bypass = false } = {}) {
+export function checkWorkSplitDispatch(mode, toolName, toolArgs = /** @type {Record<string, any>} */ ({}), { worker = false, bypass = false } = /** @type {Record<string, any>} */ ({})) {
   const normalized = normalizeWorkSplit(mode) ?? DEFAULT_WORK_SPLIT;
   const isSwarmDispatch = toolName === 'gpt_swarm'
     && !SWARM_MAINTENANCE_ACTIONS.has(String(toolArgs?.action || 'status').trim());
@@ -425,7 +425,7 @@ export function editConcurrency({ data }, value) {
   return { next: { ...data, routing_policy: { ...data.routing_policy, concurrency: value } } };
 }
 
-export function setConcurrency(value, { configPath } = {}) {
+export function setConcurrency(value, { configPath } = /** @type {Record<string, any>} */ ({})) {
   return withConfigTransaction(configPath, (loaded) => editConcurrency(loaded, value));
 }
 
@@ -557,7 +557,7 @@ export function editConversationPolicy(data, hostId, edit) {
   return { next: { ...data, conversation_bindings: bindings }, response: result.response };
 }
 
-export function changeProfile(body, { configPath, conversationId, scope } = {}) {
+export function changeProfile(body, { configPath, conversationId, scope } = /** @type {Record<string, any>} */ ({})) {
   const target = scope ?? (conversationId ? 'conversation' : 'global');
   const host = target === 'conversation' ? conversationId : null;
   if (!body || !['conversation', 'global'].includes(target) || (target === 'conversation' && !host)) return { ok: false, status: 400, error: 'Invalid profile operation.' };
@@ -609,7 +609,7 @@ export function changeProfile(body, { configPath, conversationId, scope } = {}) 
   }, { create: true });
 }
 
-export function setDefaultSandbox(sandbox, { configPath } = {}) {
+export function setDefaultSandbox(sandbox, { configPath } = /** @type {Record<string, any>} */ ({})) {
   return withConfigTransaction(configPath, (loaded) => editDefaultSandbox(loaded, sandbox));
 }
 
@@ -640,11 +640,11 @@ export function editDefaultSandbox(loaded, sandbox) {
   };
 }
 
-export function setEffortSettings(settings = {}, { configPath } = {}) {
+export function setEffortSettings(settings = /** @type {Record<string, any>} */ ({}), { configPath } = /** @type {Record<string, any>} */ ({})) {
   return withConfigTransaction(configPath, (loaded) => editEffortSettings(loaded, settings));
 }
 
-export function editEffortSettings(loaded, { mcpEffort, tierEffort, tier, autoEffort }) {
+export function editEffortSettings(loaded, { mcpEffort, tierEffort, tier, autoEffort } = /** @type {Record<string, any>} */ ({})) {
   const existingPolicy = loaded.data.routing_policy && typeof loaded.data.routing_policy === 'object'
     ? loaded.data.routing_policy
     : {};

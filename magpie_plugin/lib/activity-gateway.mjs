@@ -198,11 +198,11 @@ async function nativePrices(base, apiKey, query, rows, prices, signal) {
   const now = new Date();
   const day = 86_400_000;
   const period = earliest >= new Date(now).setHours(0, 0, 0, 0) ? 'today'
-    : earliest >= now - 7 * day ? '7d' : earliest >= now - 30 * day ? '30d' : 'all';
+    : earliest >= now.getTime() - 7 * day ? '7d' : earliest >= now.getTime() - 30 * day ? '30d' : 'all';
   // The native endpoint is paginated. Search by session when the ledger has one.
   for (let offset = 0; remaining.size && offset < 5000;) {
     const url = new URL('/v1/magpie/usage/requests', base);
-    url.search = new URLSearchParams({ period, limit: '500', offset, ...query });
+    url.search = new URLSearchParams({ period, limit: '500', offset, ...query }).toString();
     const res = await fetch(url, { redirect: 'error', signal,
       headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} });
     if (!res.ok) break;
@@ -217,7 +217,7 @@ async function nativePrices(base, apiKey, query, rows, prices, signal) {
   }
 }
 
-async function fillPrices(cache, linked, { baseUrl, apiKey } = {}) {
+async function fillPrices(cache, linked, { baseUrl, apiKey } = /** @type {Record<string, any>} */ ({})) {
   const groups = new Map();
   for (const rows of linked.values()) {
     for (const row of rows) {

@@ -214,12 +214,12 @@ export function resolveLineageCacheKey(row, parent) {
   return id && id.length > 64 ? groupHash([row.protocol, id]) : id || null;
 }
 
-export function getRunLineage(runId, { sessionsDir, db } = {}) {
+export function getRunLineage(runId, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   return withLineageDb(sessionsDir, (conn) => conn.get('SELECT * FROM run_lineage WHERE run_id=?', runId), db);
 }
 
 // Only a Codex Responses registration can authorize a proxy rewrite.
-export function findCacheKeyByNativeSession(id, { sessionsDir, db, model } = {}) {
+export function findCacheKeyByNativeSession(id, { sessionsDir, db, model } = /** @type {Record<string, any>} */ ({})) {
   if (!id || typeof id !== 'string') return null;
   return withLineageDb(sessionsDir, (conn) => conn.get(`SELECT r.*, COALESCE(root.parent_native_session_id, root.native_session_id) AS root_thread_id
     FROM run_lineage r LEFT JOIN run_lineage root ON root.run_id=r.root_run_id AND root.cli=r.cli
@@ -232,7 +232,7 @@ const lineageColumns = ['run_id', 'swarm_id', 'worker_name', 'session_id', 'pare
   'parent_worker', 'cli', 'model', 'protocol', 'native_session_id', 'parent_native_session_id', 'fork_mode',
   'cache_group_key', 'worktree_path', 'source_cwd', 'created_at', 'updated_at'];
 
-export function upsertRunLineage(patch, { sessionsDir, db, rootTurn = false } = {}) {
+export function upsertRunLineage(patch, { sessionsDir, db, rootTurn = false } = /** @type {Record<string, any>} */ ({})) {
   if (!patch.run_id) throw new Error('Lineage requires a run_id.');
   return withLineageDb(sessionsDir, (conn) => conn.transaction(() => {
     const old = getRunLineage(patch.run_id, { db: conn });
@@ -302,7 +302,7 @@ export function parseMentions(text) {
   return out;
 }
 
-export function parseScreenshots(text, { absoluteImagesOnly = false } = {}) {
+export function parseScreenshots(text, { absoluteImagesOnly = false } = /** @type {Record<string, any>} */ ({})) {
   if (typeof text !== 'string' || !text) return [];
   const out = [];
   for (const match of text.matchAll(SCREENSHOT_RE)) {
@@ -406,7 +406,7 @@ export function soloWorkerName(sessionId) {
   return deterministicId('solo', sessionId);
 }
 
-export async function resolveSwarmId({ swarmId, hostConversationId, cwd, sessionsDir, db, workspaceRoots, bindingCwd, envRoot } = {}) {
+export async function resolveSwarmId({ swarmId, hostConversationId, cwd, sessionsDir, db, workspaceRoots, bindingCwd, envRoot } = /** @type {Record<string, any>} */ ({})) {
   if (typeof swarmId === 'string' && swarmId.trim()) {
     const id = validateSwarmId(swarmId);
     if (workspaceRoots) {
@@ -434,7 +434,7 @@ export async function resolveSwarmId({ swarmId, hostConversationId, cwd, session
   }, db);
 }
 
-function ensureSwarmInDb(conn, { swarmId, hostConversationId = null, cwd = null, title = null, goalTitle = null, goalLine = null, threads } = {}) {
+function ensureSwarmInDb(conn, { swarmId, hostConversationId = null, cwd = null, title = null, goalTitle = null, goalLine = null, threads } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   const now = nowIso();
   const existing = conn.get('SELECT * FROM swarms WHERE id = ?', id);
@@ -485,14 +485,14 @@ function ensureSwarmInDb(conn, { swarmId, hostConversationId = null, cwd = null,
 
 export async function ensureSwarm({
   swarmId, hostConversationId, cwd, title, goalTitle, goalLine, threads, sessionsDir, db,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   return withDb(sessionsDir, async (conn) => {
     const id = await resolveSwarmId({ swarmId, hostConversationId, cwd, sessionsDir, db: conn });
     return ensureSwarmInDb(conn, { swarmId: id, hostConversationId, cwd, title, goalTitle, goalLine, threads });
   }, db);
 }
 
-export async function setSwarmTitle(swarmId, title, { hostConversationId, cwd, sessionsDir, db } = {}) {
+export async function setSwarmTitle(swarmId, title, { hostConversationId, cwd, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const cleanTitle = String(title || '').trim();
   if (!cleanTitle) throw new Error('Swarm title must be a non-empty string.');
   return withDb(sessionsDir, (conn) => {
@@ -503,7 +503,7 @@ export async function setSwarmTitle(swarmId, title, { hostConversationId, cwd, s
   }, db);
 }
 
-export async function setSwarmPlan(swarmId, { goal, tasks, threads } = {}, { hostConversationId, cwd, sessionsDir, db } = {}) {
+export async function setSwarmPlan(swarmId, { goal, tasks, threads } = /** @type {Record<string, any>} */ ({}), { hostConversationId, cwd, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   return withDb(sessionsDir, (conn) => conn.transaction(() => {
     const id = validateSwarmId(swarmId);
     const swarm = ensureSwarmInDb(conn, { swarmId: id, hostConversationId, cwd });
@@ -543,14 +543,14 @@ export async function setSwarmPlan(swarmId, { goal, tasks, threads } = {}, { hos
   }), db);
 }
 
-export async function upsertWorker(swarmId, worker, { hostConversationId, cwd, sessionsDir, db } = {}) {
+export async function upsertWorker(swarmId, worker, { hostConversationId, cwd, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   if (!worker || typeof worker !== 'object') throw new Error('Worker record is required.');
   const name = validateWorkerName(worker.name);
   return withDb(sessionsDir, (conn) => conn.transaction(() =>
     saveWorker(conn, validateSwarmId(swarmId), name, worker, { hostConversationId, cwd })), db);
 }
 
-function saveWorker(conn, id, name, worker, { hostConversationId, cwd }) {
+function saveWorker(conn, id, name, worker, { hostConversationId, cwd } = /** @type {Record<string, any>} */ ({})) {
   ensureSwarmInDb(conn, { swarmId: id, hostConversationId, cwd });
   const now = nowIso();
   const patch = serializeWorkerPatch(worker);
@@ -589,7 +589,7 @@ function ownerDepth(owner, roster) {
   return seen.size;
 }
 
-function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers, maxDepth, readySeats }) {
+function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers, maxDepth, readySeats } = /** @type {Record<string, any>} */ ({})) {
   const byName = new Map(roster.map((worker) => [worker.name, worker]));
   for (const worker of incoming) {
     const parent = byName.get(worker.added_by);
@@ -606,7 +606,7 @@ function validateWorkerSlots(roster, incoming, { concurrencyId, maxActiveWorkers
   }
 }
 
-export async function addWorkerBriefs(swarmId, specs, options = {}) {
+export async function addWorkerBriefs(swarmId, specs, options = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
     checkWorkerTurn(conn, id, options.workerTurn);
@@ -646,7 +646,7 @@ const WORKER_UPDATABLE_COLS = [
   'state', 'run_id', 'session_id', 'brief', 'task_summary', 'last_seq', 'parked_on', 'error',
 ];
 
-export async function updateWorker(swarmId, name, patch = {}, { sessionsDir, db, expectedState, expectedRun, workerTurn } = {}) {
+export async function updateWorker(swarmId, name, patch = /** @type {Record<string, any>} */ ({}), { sessionsDir, db, expectedState, expectedRun, workerTurn } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   const workerName = name === 'coordinator' ? name : validateWorkerName(name);
   return withDb(sessionsDir, (conn) => withWorkerTurn(conn, id, workerTurn, () => {
@@ -672,7 +672,7 @@ export async function updateWorker(swarmId, name, patch = {}, { sessionsDir, db,
   }), db);
 }
 
-export async function claimWorkerWake(swarmId, worker, patch, options = {}) {
+export async function claimWorkerWake(swarmId, worker, patch, options = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
     checkWorkerTurn(conn, id, options.workerTurn);
@@ -685,7 +685,7 @@ export async function claimWorkerWake(swarmId, worker, patch, options = {}) {
   }), options.db);
 }
 
-export async function retireChildWorkers(swarmId, parentRunId, { sessionsDir } = {}) {
+export async function retireChildWorkers(swarmId, parentRunId, { sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, (conn) => conn.transaction(() => {
     const retired = conn.all(`SELECT * FROM roster WHERE swarm_id = ? AND parent_run_id = ?
@@ -699,11 +699,11 @@ export async function retireChildWorkers(swarmId, parentRunId, { sessionsDir } =
   }));
 }
 
-export async function killWorkerRecord(swarmId, name, { error = null, ...options } = {}) {
+export async function killWorkerRecord(swarmId, name, { error = null, ...options } = /** @type {Record<string, any>} */ ({})) {
   return updateWorker(swarmId, name, { state: 'killed', parked_on: null, desired_runtime: null, error }, options);
 }
 
-export async function cleanKilledWorkspace(swarmId, killed, clean, { sessionsDir } = {}) {
+export async function cleanKilledWorkspace(swarmId, killed, clean, { sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   // A worker name can be reused while the interrupt is in flight. Hold the
   // roster write lock until this run's directory and its pointer are retired.
   return withDb(sessionsDir, (conn) => conn.transaction(() => {
@@ -715,14 +715,14 @@ export async function cleanKilledWorkspace(swarmId, killed, clean, { sessionsDir
   }));
 }
 
-export async function getWorker(swarmId, name, { sessionsDir, db } = {}) {
+export async function getWorker(swarmId, name, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   const workerName = name === 'coordinator' ? name : validateWorkerName(name);
   return withDb(sessionsDir, (conn) =>
     formatWorker(conn.get('SELECT * FROM roster WHERE swarm_id = ? AND name = ?', id, workerName)), db);
 }
 
-export async function listRoster(swarmId, { includeKilled = true, includeCoordinator = false, sessionsDir, db } = {}) {
+export async function listRoster(swarmId, { includeKilled = true, includeCoordinator = false, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, async (conn) => {
     const sql = includeKilled
@@ -756,7 +756,7 @@ export async function listRoster(swarmId, { includeKilled = true, includeCoordin
   }, db);
 }
 
-export async function listSwarms({ hostConversationId, cwd, limit = 20, sessionsDir, db } = {}) {
+export async function listSwarms({ hostConversationId, cwd, limit = 20, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const max = Math.max(1, Math.min(200, Number(limit) || 20));
   return withDb(sessionsDir, (conn) => {
     let rows;
@@ -820,7 +820,7 @@ function withWarnings(message, registry) {
 function appendMessage(conn, id, {
   from = 'coordinator', kind = 'message', text, mentions, screenshots, replyToSeq = null,
   meta = null, channel = MAIN, control = null, requestId = null,
-}, { skipRateLimit = false } = {}) {
+} = /** @type {Record<string, any>} */ ({}), { skipRateLimit = false } = /** @type {Record<string, any>} */ ({})) {
   if (requestId != null) {
     const existing = conn.get('SELECT * FROM messages WHERE swarm_id = ? AND request_id = ?', id, requestId);
     if (existing) {
@@ -861,7 +861,7 @@ function appendMessage(conn, id, {
   return withWarnings(formatMessage(conn.get('SELECT * FROM messages WHERE seq = ?', res.lastInsertRowid)), registry);
 }
 
-export async function withLiveNarrator(swarmId, name, publish, { sessionsDir, workerTurn } = {}) {
+export async function withLiveNarrator(swarmId, name, publish, { sessionsDir, workerTurn } = /** @type {Record<string, any>} */ ({})) {
   return withDb(sessionsDir, (conn) => conn.transaction(() => {
     const member = conn.get('SELECT role, run_id, state FROM roster WHERE swarm_id = ? AND name = ?', swarmId, name);
     if (member?.role !== 'narrator' || member.state === 'killed') throw new Error('Only a live narrator can publish a view.');
@@ -889,7 +889,7 @@ function withWorkerTurn(conn, id, turn, write) {
   });
 }
 
-export async function postBoardMessage(swarmId, input = {}, options = {}) {
+export async function postBoardMessage(swarmId, input = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(options.sessionsDir, (conn) => conn.transaction(() => {
     ensureSwarmInDb(conn, { ...options, swarmId: id });
@@ -913,7 +913,7 @@ function changeChannel(swarmId, options, prepare) {
   }), options.db);
 }
 
-export async function createChannel(id, { actor = 'coordinator', channel, topic = '' }, options = {}) {
+export async function createChannel(id, { actor = 'coordinator', channel, topic = '' }, options = /** @type {Record<string, any>} */ ({})) {
   validateChannelName(channel);
   validateTopic(topic);
   return changeChannel(id, options, (_conn, _id, registry) => {
@@ -923,7 +923,7 @@ export async function createChannel(id, { actor = 'coordinator', channel, topic 
   });
 }
 
-export async function archiveChannel(id, { actor = 'coordinator', channel }, options = {}) {
+export async function archiveChannel(id, { actor = 'coordinator', channel }, options = /** @type {Record<string, any>} */ ({})) {
   return changeChannel(id, options, (_conn, _id, registry) => {
     const entry = requireActive(registry, validateChannelName(channel));
     if (actor !== 'coordinator' && entry.created_by !== actor) throw new Error(`Only coordinator or creator may archive #${channel}.`);
@@ -931,7 +931,7 @@ export async function archiveChannel(id, { actor = 'coordinator', channel }, opt
   });
 }
 
-export async function subscribeChannels(id, { actor = 'coordinator', op, channel, targets = [actor] }, options = {}) {
+export async function subscribeChannels(id, { actor = 'coordinator', op, channel, targets = [actor] }, options = /** @type {Record<string, any>} */ ({})) {
   if (!['subscribe', 'unsubscribe'].includes(op)) throw new Error('Invalid subscription operation.');
   if (!Array.isArray(targets) || !targets.length) throw new Error('Subscription targets must be a nonempty list.');
   return changeChannel(id, options, (conn, swarmId, registry) => {
@@ -961,7 +961,7 @@ function channelMembers(registry, roster) {
   }).map((w) => w.name) }));
 }
 
-export async function listChannels(swarmId, { db, sessionsDir } = {}) {
+export async function listChannels(swarmId, { db, sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, (conn) => channelMembers(registryInDb(conn, id),
     conn.all('SELECT * FROM roster WHERE swarm_id = ? ORDER BY name', id).map(formatWorker)), db);
@@ -971,12 +971,12 @@ function advanceRead(conn, id, viewer, seq) {
   conn.run('UPDATE roster SET last_read_seq = MAX(last_read_seq, ?) WHERE swarm_id = ? AND name = ?', seq, id, viewer);
 }
 
-export async function markRead(swarmId, name, seq, { db, sessionsDir } = {}) {
+export async function markRead(swarmId, name, seq, { db, sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   if (!Number.isSafeInteger(seq) || seq < 0) throw new Error('Invalid read sequence.');
   return withDb(sessionsDir, (conn) => advanceRead(conn, validateSwarmId(swarmId), name, seq), db);
 }
 
-export async function parkWorker(swarmId, name, { since, mentionsOnly = true, channel, db, sessionsDir, workerTurn } = {}) {
+export async function parkWorker(swarmId, name, { since, mentionsOnly = true, channel, db, sessionsDir, workerTurn } = /** @type {Record<string, any>} */ ({})) {
   if (!Number.isSafeInteger(since) || since < 0) throw new Error('Pass the highest sequence actually read as since.');
   return updateWorker(swarmId, name, { wake_mode: mentionsOnly ? 'mentions' : 'anything', wait_since: since,
     parked_on: channel ? 'board_wait:' + channel : 'board_wait' }, { db, sessionsDir, workerTurn });
@@ -984,10 +984,10 @@ export async function parkWorker(swarmId, name, { since, mentionsOnly = true, ch
 
 export async function readBoardMessages(swarmId, {
   since, seqs, limit = 20, channel, viewer, includeControl = true, advanceCursor = true, sessionsDir, db, workerTurn,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, (conn) => {
-    const args = [id], conditions = ['swarm_id = ?'];
+    const args = /** @type {any[]} */ ([id]), conditions = ['swarm_id = ?'];
     const worker = viewer && formatWorker(conn.get('SELECT * FROM roster WHERE swarm_id = ? AND name = ?', id, viewer));
     const exact = Array.isArray(seqs);
     const max = limit === Infinity ? Infinity : Math.max(1, Math.min(500, Number(limit) || 20));
@@ -1025,7 +1025,7 @@ export async function readBoardMessages(swarmId, {
   }, db);
 }
 
-export async function readWorkerTurnPosts(swarmId, workerName, { runId, startedAt, sessionsDir } = {}) {
+export async function readWorkerTurnPosts(swarmId, workerName, { runId, startedAt, sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const start = Date.parse(startedAt);
   return withDb(sessionsDir, (conn) => conn.all(`SELECT * FROM messages
     WHERE swarm_id = ? AND from_agent = ? AND (json_extract(meta_json, '$.run_id') = ? OR created_at >= ?)
@@ -1034,7 +1034,7 @@ export async function readWorkerTurnPosts(swarmId, workerName, { runId, startedA
     msg.meta?.run_id && runId ? msg.meta.run_id === runId : Date.parse(msg.created_at) >= start));
 }
 
-export async function getBoardHead(swarmId, { sessionsDir, db } = {}) {
+export async function getBoardHead(swarmId, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, (conn) => {
     const row = conn.get('SELECT COALESCE(MAX(seq), 0) AS head FROM messages WHERE swarm_id = ?', id);
@@ -1049,7 +1049,7 @@ export function mentionMatchesAgent(mentions, agentName) {
   return mentions.some((m) => m === target || m === 'all' || m === prefix);
 }
 
-export async function listUndeliveredForWorker(swarmId, workerName, { since = 0, channel, includeDelivered = false, sessionsDir, db } = {}) {
+export async function listUndeliveredForWorker(swarmId, workerName, { since = 0, channel, includeDelivered = false, sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   const target = validateWorkerName(workerName);
   return withDb(sessionsDir, (conn) => conn.transaction(() => {
@@ -1141,7 +1141,7 @@ export function classifyHistoricalAttention(item, roster = [], nowMs = Date.now(
     && attentionTimeMs(other.finished_at || other.updated_at || other.started_at || other.created_at) > timestamp);
 }
 
-function attentionFields(worker, extra = {}) {
+function attentionFields(worker, extra = /** @type {Record<string, any>} */ ({})) {
   const item = {
     run_id: worker?.run_id || null,
     display_title: worker?.display_title || worker?.name || extra.agent || '',
@@ -1204,7 +1204,7 @@ export function detectSystemAttention(swarm, roster, messages, channels, nowMs =
   return items;
 }
 
-export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, db, readThrough } = {}) {
+export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, db, readThrough } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   const target = String(targetAgent || '').trim().toLowerCase();
   if (!target) throw new Error('targetAgent is required.');
@@ -1239,7 +1239,7 @@ export async function markDelivered(swarmId, seqs, targetAgent, { sessionsDir, d
   }), db);
 }
 
-export async function getSwarmOverview(swarmId, { messageLimit = 20, analytics = false, includeCoordinator = false, sessionsDir, db, checkScope } = {}) {
+export async function getSwarmOverview(swarmId, { messageLimit = 20, analytics = false, includeCoordinator = false, sessionsDir, db, checkScope } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
   return withDb(sessionsDir, async (conn) => {
     const swarm = formatSwarm(conn.get('SELECT * FROM swarms WHERE id = ?', id));
@@ -1264,7 +1264,7 @@ export async function getSwarmOverview(swarmId, { messageLimit = 20, analytics =
 
 // Board rows come from one SQLite transaction. Run journals and narrator
 // files are projected separately and cannot change the board cursor.
-function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () => true, includeActiveCounts = false }) {
+function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () => true, includeActiveCounts = false } = /** @type {Record<string, any>} */ ({})) {
   const activeCount = includeActiveCounts ? `, (SELECT COUNT(*) FROM roster WHERE swarm_id = swarms.id
     AND name != 'coordinator' AND state IN ('working', 'waiting_reply')) AS active_workers` : '';
   const swarms = conn.all(`SELECT swarms.*${activeCount} FROM swarms ORDER BY updated_at DESC, id`).map((row) => ({
@@ -1301,7 +1301,7 @@ function collectSnapshot(conn, { swarmId, conversationId, scope, inScope = () =>
     edges: computeMentionEdges(messages, roster, channels),
     attention: detectSystemAttention(chosen, roster, messages, channels) };
 }
-export async function readSwarmSnapshot({ sessionsDir, ...options } = {}) {
+export async function readSwarmSnapshot({ sessionsDir, ...options } = /** @type {Record<string, any>} */ ({})) {
   return withDb(sessionsDir, (conn) => conn.transaction(() => collectSnapshot(conn, options)));
 }
 

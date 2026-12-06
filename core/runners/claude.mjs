@@ -55,7 +55,7 @@ export const claudeRunner = {
     usage: true,
   }),
 
-  detect(cfg = {}, env = process.env, opts = {}) {
+  detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
     const configured = String(cfg?.execution?.cli_paths?.claude || '').trim();
     const resolvedPath = findExecutable({
       configuredPath: configured,
@@ -398,7 +398,7 @@ export const claudeRunner = {
     return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: this.id };
   },
 
-  async interrupt(record, { runDir } = {}) {
+  async interrupt(record, { runDir } = /** @type {Record<string, any>} */ ({})) {
     closeClaudeControl(liveControls.get(record?.run_id));
     if (runDir) markRunInterruptRequested(runDir);
     terminateProcessTree(record.runner_pid || record.pid);

@@ -21,7 +21,7 @@ export function isSameOrInside(candidate, root) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-export function normalizeWorkspaceCwd(rawCwd, { configPath, magpieConfigDir, env = process.env } = {}) {
+export function normalizeWorkspaceCwd(rawCwd, { configPath, magpieConfigDir, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
     throw new Error('cwd is required and must be a non-empty directory path.');
   }

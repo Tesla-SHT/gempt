@@ -21,7 +21,7 @@ export function configuredExecTimeoutSec(codex) {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_EXEC_TIMEOUT_SEC;
 }
 
-export function resolveExecTimeoutSec({ codex, timeoutSec, effort } = {}) {
+export function resolveExecTimeoutSec({ codex, timeoutSec, effort } = /** @type {Record<string, any>} */ ({})) {
   const explicit = validateExecTimeoutSec(timeoutSec);
   if (explicit !== undefined) return explicit;
   const configured = configuredExecTimeoutSec(codex);
@@ -65,6 +65,7 @@ const TIER_BASE_SCORES = Object.freeze({
   fable: 6,
 });
 
+/** @type {Array<[number, string, RegExp]>} */
 const SIGNAL_RULES = [
   [
     3,
@@ -112,7 +113,7 @@ export function isAstraModel(modelId) {
   return String(modelId || '').toLowerCase().includes('astra');
 }
 
-export function effortTimeoutFloor(effort, { mode = 'exec' } = {}) {
+export function effortTimeoutFloor(effort, { mode = 'exec' } = /** @type {Record<string, any>} */ ({})) {
   const key = String(effort || 'medium').trim().toLowerCase();
   const table = mode === 'consult' ? EFFORT_CONSULT_TIMEOUT_SEC : EFFORT_EXEC_TIMEOUT_SEC;
   const fallback = mode === 'consult' ? 180 : table.medium;
@@ -129,7 +130,7 @@ export function classifyTaskEffort({
   constraints = '',
   fileCount = 0,
   isResume = false,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const cleanTier = String(tier || 'sonnet').trim().toLowerCase() || 'sonnet';
   const baseEffort = String(tierDefaultEffort || TIER_DEFAULT_EFFORTS[cleanTier] || 'medium').trim().toLowerCase();
 
@@ -223,7 +224,7 @@ export function buildEscalationSuggestion({
   verificationStatus = '',
   timedOut = false,
   errorMessage = '',
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const needsHelp = Boolean(
     timedOut || errorMessage || (mode === 'exec' && (verificationStatus === 'failed' || verificationStatus === 'unverified')),
   );

@@ -90,7 +90,7 @@ export function saveCompletedRun(file, record, sessionsDir) {
   saveRun(file, record);
 }
 
-function applyTerminal(record, turn, evidence = {}) {
+function applyTerminal(record, turn, evidence = /** @type {Record<string, any>} */ ({})) {
   record.state = turn.status === 'completed' ? 'finished' : turn.status;
   record.finished_at = Number.isFinite(turn.completedAt) ? new Date(turn.completedAt * 1000).toISOString()
     : record.finished_at || new Date().toISOString();
@@ -121,7 +121,7 @@ function applyTerminal(record, turn, evidence = {}) {
   return record;
 }
 
-export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegacyId = false } = {}) {
+export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegacyId = false } = /** @type {Record<string, any>} */ ({})) {
   const path = join(runDirectory(runId, sessionsDir), 'state.json');
   const indexed = indexedRunEntry(runId, sessionsDir);
   stat ??= statSync(path, { throwIfNoEntry: false });
@@ -269,7 +269,7 @@ async function settleTurn(record, turn, options, evidence) {
 const pendingProbes = new Map();
 const retryAfter = new Map();
 
-export async function refreshRun(record, options = {}) {
+export async function refreshRun(record, options = /** @type {Record<string, any>} */ ({})) {
   if (!ACTIVE_STATES.has(record.state) && record.swarm_id && !record.parent_run_id && !record.implicit_swarm_worker) {
     await cascadeChildRuns(record, options);
   }
@@ -298,7 +298,7 @@ export async function refreshRun(record, options = {}) {
 export async function waitForRuns(runIds, {
   waitAll = false, timeoutSec, sessionsDir, env, configPath, pollInterval, pollIntervalMs, shouldReturn,
   heartbeatSec, staleSec,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const ids = normalizeRunIds(runIds);
   if (timeoutSec != null && !Number.isFinite(timeoutSec) && timeoutSec !== Infinity) throw new Error('Invalid wait timeout.');
   const deadline = timeoutSec == null ? Infinity : performance.now() + timeoutSec * 1000;
@@ -331,7 +331,7 @@ export async function waitForRun(runId, opts) {
   return (await waitForRuns([runId], opts)).runs[runId];
 }
 
-async function controlRun(runId, action, message, options = {}) {
+async function controlRun(runId, action, message, options = /** @type {Record<string, any>} */ ({})) {
   const record = readRun(runId, options.sessionsDir);
   const cli = cliOf(record);
   const runner = getRunner(cli);
@@ -350,7 +350,7 @@ async function controlRun(runId, action, message, options = {}) {
     ...options,
     env: options.env ?? process.env,
     runDir: runDirectory(runId, options.sessionsDir),
-    settleTurn(turn, receipt = {}) {
+    settleTurn(turn, receipt = /** @type {Record<string, any>} */ ({})) {
       return settleTurn(record, turn, { ...options, ...receipt });
     },
   };
@@ -399,7 +399,7 @@ async function cancelBoundRun(record, options) {
   return { ok: true, run_id: latest.run_id, state: 'cancelling' };
 }
 
-export async function cascadeChildRuns(parent, options = {}) {
+export async function cascadeChildRuns(parent, options = /** @type {Record<string, any>} */ ({})) {
   if (!parent.swarm_id || parent.parent_run_id || parent.implicit_swarm_worker) return [];
   const sessionsDir = resolveSessionsDir(options.sessionsDir);
   const children = await withLock(parentClaimPath(false, { runId: parent.run_id }, sessionsDir), async () => {
@@ -411,7 +411,7 @@ export async function cascadeChildRuns(parent, options = {}) {
   }))));
 }
 
-export async function reapOrphanedChildren(options = {}) {
+export async function reapOrphanedChildren(options = /** @type {Record<string, any>} */ ({})) {
   const { sessionsDir } = options;
   const parents = new Set(scanRuns(sessionsDir, (run) => run.parent_run_id && isRunOccupying(run)).map((run) => run.parent_run_id));
   for (const id of parents) {
@@ -424,7 +424,7 @@ export async function reapOrphanedChildren(options = {}) {
   }
 }
 
-export async function interruptRun(runId, options = {}) {
+export async function interruptRun(runId, options = /** @type {Record<string, any>} */ ({})) {
   const record = readRun(runId, options.sessionsDir);
   if ((!record.swarm_id || record.implicit_swarm_worker) && !record.parent_run_id) {
     return controlRun(runId, 'interrupt', undefined, options);
@@ -434,7 +434,7 @@ export async function interruptRun(runId, options = {}) {
   return { ...primary, ...(children.length ? { children } : {}) };
 }
 
-export function replyToolCall(runId, callId, answer, { success = true, sessionsDir } = {}) {
+export function replyToolCall(runId, callId, answer, { success = true, sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const path = toolReplyPath(runDirectory(runId, sessionsDir), callId);
   if (typeof answer !== 'string' || typeof success !== 'boolean') {
     throw new Error('Tool reply requires a text answer and boolean success.');
@@ -496,7 +496,7 @@ export function childRuns(parentRunId, sessionsDir) {
 
 const workerKey = (file) => createHash('sha256').update(basename(file)).digest('hex');
 
-export function readWorkerContext(path, { configPath } = {}) {
+export function readWorkerContext(path, { configPath } = /** @type {Record<string, any>} */ ({})) {
   const file = resolvePath(path);
   const directory = dirname(file);
   const runId = basename(directory);
@@ -526,11 +526,11 @@ function createWorkerContext(directory) {
   return file;
 }
 
-export function rootRunTotalsFor(sessionsDir, predicate = () => true) {
+export function rootRunTotalsFor(sessionsDir, predicate = /** @type {(run: Record<string, any>) => boolean} */ (() => true)) {
   return rootRunTotals(scanRuns(sessionsDir, (run) => run.root_run_id && predicate(run)));
 }
 
-export function listActiveRoster({ limit = 20, root, hostConversationId, sessionId, sessionsDir, includeUnconfirmed = true } = {}) {
+export function listActiveRoster({ limit = 20, root, hostConversationId, sessionId, sessionsDir, includeUnconfirmed = true } = /** @type {Record<string, any>} */ ({})) {
   const roster = [];
   const workspace = root && resolvePath(root);
   const foldSession = (id) => process.platform === 'win32' ? id?.toLowerCase() : id;
@@ -575,7 +575,7 @@ export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
   probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, swarmParent, policyConversationId,
   launchDetachedImpl = launchDetached,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
   if (!args.swarm_id && env.GEMPT_RUN_ID && env.GEMPT_SWARM_ID) throw new Error('Use gempt board swarm add to dispatch a helper from a worker.');
   const workspace = args.workspace || 'inherit';
@@ -879,7 +879,7 @@ export async function dispatchRun(args, {
 
 export async function tryDelegateDispatch(args, {
   env = process.env, configPath = args?.config_path, sessionsDir, magpieConfigDir, agent, waitSec = args?.wait_sec,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   if (String(env?.GEMPT_DISABLE_IPC_DISPATCH || '').trim() === '1') return null;
   const resolvedConfig = resolveConfigPath(configPath || env?.GEMPT_CONFIG);
   const configDir = dirname(resolvedConfig);

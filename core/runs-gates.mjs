@@ -36,7 +36,7 @@ function markQualityFailure(record, reason, message) {
   return record;
 }
 
-export function runVerificationCommand(record, { env = process.env } = {}) {
+export function runVerificationCommand(record, { env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const { command } = verificationSpec(record);
   if (!command) return null;
   const result = spawnSync(command, { cwd: record.cwd, env, shell: true, encoding: 'utf8',
@@ -69,7 +69,7 @@ function retryVerificationWorker(record, file, failure, env) {
   return repaired;
 }
 
-export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = {}) {
+export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = /** @type {Record<string, any>} */ ({})) {
   const spec = verificationSpec(record);
   let current = record;
   if (spec.command) {

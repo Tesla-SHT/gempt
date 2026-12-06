@@ -68,7 +68,7 @@ function waitForBackoff(ms, signal) {
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
-      resolve();
+      resolve(undefined);
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -80,7 +80,7 @@ export async function withTransportRetry(fn, {
   maxDelayMs = 5_000,
   jitter = Math.random,
   signal,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   if (typeof fn !== 'function') throw new TypeError('withTransportRetry requires a function.');
   if (!Number.isSafeInteger(retries) || retries < 0) throw new RangeError('retries must be a non-negative integer.');
   if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0 || !Number.isFinite(maxDelayMs) || maxDelayMs < 0) {

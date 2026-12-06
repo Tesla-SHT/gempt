@@ -78,7 +78,7 @@ async function releaseWorkerStatus(record, options) {
   });
 }
 
-export async function reapDeadLocalRuns(options = {}) {
+export async function reapDeadLocalRuns(options = /** @type {Record<string, any>} */ ({})) {
   const sessionsDir = resolveSessionsDir(options.sessionsDir);
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const maxHeartbeatAgeMs = options.maxHeartbeatAgeMs;

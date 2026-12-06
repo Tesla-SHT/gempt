@@ -247,7 +247,7 @@ function buildRequestBuckets(requests, range, now) {
       if (times.length) {
         const oldest = new Date(Math.min(...times));
         const oldestMid = new Date(oldest.getFullYear(), oldest.getMonth(), oldest.getDate(), 12, 0, 0, 0);
-        const span = Math.round((todayStart - oldestMid) / 86_400_000) + 1;
+        const span = Math.round((todayStart.getTime() - oldestMid.getTime()) / 86_400_000) + 1;
         dayCount = Math.min(60, Math.max(7, span));
       } else {
         dayCount = 7;
@@ -356,7 +356,7 @@ function buildHeatmap53w(requests, now) {
   };
 }
 
-export function buildRequestAnalytics(filteredRequests, unclippedRequests, { range = 'all', now = new Date() } = {}) {
+export function buildRequestAnalytics(filteredRequests, unclippedRequests, { range = 'all', now = new Date() } = /** @type {Record<string, any>} */ ({})) {
   let failed = 0;
   let retried = 0;
   let interrupted = 0;

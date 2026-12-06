@@ -907,6 +907,7 @@ function sessionInRange(session, inRange) {
     gateway_request_count: requests.reduce((total, row) => total + row.gateway_request_count, 0) };
 }
 
+/** @type {Array<[string, (row: any) => any]>} */
 const activityCsvFields = [
   ['时间', (r) => r.timestamp], ['请求 ID', (r) => r.id], ['会话 ID', (r) => r.session_id],
   ['标题', (r) => r.title], ['目标', (r) => r.goal], ['模式', (r) => r.mode], ['Agent', (r) => r.agent],

@@ -34,7 +34,7 @@ function fingerprint(path, cwd) {
   return [String(stat.mtimeNs), digest(readFileSync(path))];
 }
 
-function journalPaths({ journalFile, threadId, turnId }, cwd) {
+function journalPaths({ journalFile, threadId, turnId } = /** @type {Record<string, any>} */ ({}), cwd) {
   const paths = new Set();
   if (!journalFile || !threadId || !turnId) return paths;
   let fd;

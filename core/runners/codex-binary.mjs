@@ -82,7 +82,7 @@ function inspectCli(cli, options) {
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-export function detectCodexBinary(configured = '', env = process.env, options = {}) {
+export function detectCodexBinary(configured = '', env = process.env, options = /** @type {Record<string, any>} */ ({})) {
   let info;
   let reason = '';
   const explicit = configured || env.CODEX_CLI_PATH || env.CODEX_BIN || '';

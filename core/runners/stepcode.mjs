@@ -43,7 +43,7 @@ export function buildStepChildEnv({
   sessionsDir = '',
   configPath = '',
   realHome = userInfo().homedir,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const extra = { HOME: stepHome, STEP_BASE_URL: `${String(gatewayUrl).replace(/\/+$/, '')}/v1`, STEP_API_KEY: token };
   for (const [key, candidate] of [
     ['GH_CONFIG_DIR', join(realHome, '.config', 'gh')],
@@ -225,7 +225,7 @@ export const stepcodeRunner = {
     usage: true,
   }),
 
-  detect(cfg = {}, env = process.env, opts = {}) {
+  detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
     const configured = String(cfg?.execution?.cli_paths?.step || '').trim();
     const detection = { envVars: this.envVars, binaryNames: this.binaryNames, env, ...opts };
     let resolvedPath = findExecutable({ ...detection, configuredPath: configured });
@@ -309,7 +309,7 @@ export const stepcodeRunner = {
     return steerRpcRun(record, message, this.id);
   },
 
-  interrupt(record, opts = {}) {
+  interrupt(record, opts = /** @type {Record<string, any>} */ ({})) {
     return interruptRpcRun(record, opts, this.id);
   },
 };

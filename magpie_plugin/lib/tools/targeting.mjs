@@ -14,7 +14,7 @@ import { pickDelegatePlan } from '../../../core/magpie.mjs';
 import { CONSULT_TIERS, VALID_EFFORTS_SET } from './constants.mjs';
 import { isLoopbackUrl } from './gateway.mjs';
 
-export async function resolveRuntimeConfig({ configPath, magpieConfigDir, hostConversationId, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = {}) {
+export async function resolveRuntimeConfig({ configPath, magpieConfigDir, hostConversationId, tierForProbe, allowUtilityOnly = false, probeTimeoutMs = 2000, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
   const rawCfg = readJsonSafe(resolvedConfigPath);
@@ -90,10 +90,10 @@ async function pairedModel(runtime, args, session, probeTimeoutMs) {
   if (excluded.some(token => model.toLowerCase().includes(token))) {
     throw new Error('The paired Magpie model is excluded. Change the pairing in GemPT.');
   }
-  return { model, tier, failoverMode: 'paired', fallbackModels: [] };
+  return { model, execModel: model, tier, failoverMode: 'paired', fallbackModels: [] };
 }
 
-function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride } = {}) {
+function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride } = /** @type {Record<string, any>} */ ({})) {
   const policy = cfg?.routing_policy || {};
   const failoverMode = String(policy.failover_mode || 'subscription_only').trim() || 'subscription_only';
   const raw = String(requestedTier || '').trim().toLowerCase();
@@ -110,6 +110,7 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
       tier: 'chore',
       failoverMode,
       model: String(util.model || DEFAULT_UTILITY.model),
+      execModel: String(util.model || DEFAULT_UTILITY.model),
       effort: effortOverride || String(util.reasoning_effort ?? 'low'),
       apiMode: String(util.api_mode || 'chat'),
       maxOutputTokens: util.max_output_tokens ?? null,
@@ -162,7 +163,7 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
   };
 }
 
-export async function resolveGptTarget(runtime, args, priorSession, { allowChore = false, probeTimeoutMs } = {}) {
+export async function resolveGptTarget(runtime, args, priorSession, { allowChore = false, probeTimeoutMs } = /** @type {Record<string, any>} */ ({})) {
   const { cfg } = runtime;
   const explicitEffort = args.reasoning_effort || '';
   if (explicitEffort && !VALID_EFFORTS_SET.has(explicitEffort)) {

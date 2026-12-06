@@ -70,7 +70,7 @@ export const BOARD_TOOLS = [
 const textResult = (data, extras) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], ...extras });
 const errorResponse = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { code, message, data } });
 
-export async function handleBoardMcpTool(name, args = {}, env = process.env, overrides = {}) {
+export async function handleBoardMcpTool(name, args = /** @type {Record<string, any>} */ ({}), env = process.env, overrides = /** @type {Record<string, any>} */ ({})) {
   const swarmId = String(overrides.swarmId || env.GEMPT_SWARM_ID || '').trim();
   if (!swarmId) throw new Error('GEMPT_SWARM_ID is required for board MCP.');
   const agentName = String(overrides.agentName || env.GEMPT_AGENT_NAME || 'worker').trim().toLowerCase();
@@ -79,7 +79,7 @@ export async function handleBoardMcpTool(name, args = {}, env = process.env, ove
 
   const runId = overrides.runId || env.GEMPT_RUN_ID || null;
   const workerTurn = runId ? { runId, name: agentName } : undefined;
-  const options = { ...overrides, sessionsDir, configPath, env, actor: agentName, workerTurn };
+  const options = { ...overrides, sessionsDir, configPath, env, actor: agentName, workerTurn, defaultFrom: overrides.defaultFrom };
   if (name === 'board_join') {
     const member = await getWorker(swarmId, agentName, options);
     if (!runId || member?.run_id !== runId || !['working', 'waiting_reply'].includes(member.state)) {
@@ -176,7 +176,7 @@ async function dispatch(request, env, overrides) {
   }
 }
 
-export async function serveBoardStdio(input = process.stdin, output = process.stdout, env = process.env, overrides = {}) {
+export async function serveBoardStdio(input = process.stdin, output = process.stdout, env = process.env, overrides = /** @type {Record<string, any>} */ ({})) {
   const pending = new Set();
   const write = (message) => {
     if (message) output.write(`${JSON.stringify(message)}\n`);

@@ -24,7 +24,7 @@ import {
 
 const nativeFetch = globalThis.fetch;
 
-export function requestOpenCode(url, options = {}) {
+export function requestOpenCode(url, options = /** @type {Record<string, any>} */ ({})) {
   if (globalThis.fetch !== nativeFetch || !/^https?:\/\//i.test(String(url))) return globalThis.fetch(url, options);
   return new Promise((resolve, reject) => {
     const target = new URL(url);
@@ -57,7 +57,7 @@ export function requestOpenCode(url, options = {}) {
         },
         cancel() { response.destroy(); },
       };
-      response.cancel = result.cancel;
+      Object.assign(response, { cancel: result.cancel });
       resolve(result);
     });
     request.on('error', reject);
@@ -71,7 +71,7 @@ function pickFreePort() {
     const srv = createServer();
     srv.once('error', rejectPort);
     srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
+      const port = /** @type {import('node:net').AddressInfo} */ (srv.address()).port;
       srv.close(() => resolvePort(port));
     });
   });
@@ -365,7 +365,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     let rejectStream;
     let settled = false;
     const idlePromise = new Promise((resIdle, rejIdle) => {
-      resolveIdle = () => { if (!settled) { settled = true; resIdle(); } };
+      resolveIdle = () => { if (!settled) { settled = true; resIdle(undefined); } };
       rejectStream = (err) => { if (!settled) { settled = true; rejIdle(err); } };
     });
     idlePromise.catch(() => {});
@@ -651,7 +651,7 @@ export const opencodeRunner = {
     usage: true,
   }),
 
-  detect(cfg = {}, env = process.env, opts = {}) {
+  detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
     const configured = String(cfg?.execution?.cli_paths?.opencode || '').trim();
     const resolvedPath = findExecutable({
       configuredPath: configured,
@@ -726,7 +726,7 @@ export const opencodeRunner = {
       (record.server_url || record.runner_meta?.server_url) && (record.runner_session_id || record.runner_meta?.session_id));
   },
 
-  async probeTurn(record, opts = {}) {
+  async probeTurn(record, opts = /** @type {Record<string, any>} */ ({})) {
     if (!this.canReconcile(record)) return null;
     const baseUrl = record.server_url || record.runner_meta.server_url;
     const sessionId = record.runner_session_id || record.runner_meta.session_id;
@@ -815,7 +815,7 @@ export const opencodeRunner = {
     throw Object.assign(lastErr || new Error('OpenCode steer failed.'), { status: 503 });
   },
 
-  async interrupt(record, { runDir, settleTurn } = {}) {
+  async interrupt(record, { runDir, settleTurn } = /** @type {Record<string, any>} */ ({})) {
     const unconfirmed = Boolean(record.remote_turn_unconfirmed);
     const serverUrl = record?.server_url || record?.runner_meta?.server_url;
     const ocSessionId = record?.runner_session_id || record?.runner_meta?.session_id;

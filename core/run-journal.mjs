@@ -29,7 +29,7 @@ export function classifyRatioModel(model, provider = '') {
   return name || source ? 'gpt' : 'other';
 }
 
-export function addReceipt(tokens, model, provider, raw, { defaultFamily } = {}) {
+export function addReceipt(tokens, model, provider, raw, { defaultFamily } = /** @type {Record<string, any>} */ ({})) {
   const classified = classifyRatioModel(model, model ? '' : provider);
   const family = classified === 'other' ? defaultFamily : classified;
   if (!['gpt', 'gemini'].includes(family) || !raw) return;

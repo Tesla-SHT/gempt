@@ -29,7 +29,7 @@ export function runDirectory(runId, sessionsDir) {
   return join(resolveSessionsDir(sessionsDir), 'runs', runId);
 }
 
-export function saveRun(file, record, { sessionsDir, index = true } = {}) {
+export function saveRun(file, record, { sessionsDir, index = true } = /** @type {Record<string, any>} */ ({})) {
   const result = saveRunJson(file, record);
   if (index) {
     try {
@@ -40,7 +40,7 @@ export function saveRun(file, record, { sessionsDir, index = true } = {}) {
   return result;
 }
 
-export function updateRunState(file, mutator, options = {}) {
+export function updateRunState(file, mutator, options = /** @type {Record<string, any>} */ ({})) {
   return withLockSync(join(dirname(file), 'state.lock'), () => {
     const latest = JSON.parse(readFileSync(file, 'utf8'));
     const next = mutator(latest);
@@ -75,7 +75,7 @@ export function loadState(path, runId, allowLegacyId) {
 
 const runDirectories = new Map();
 
-export function stateEntries(sessionsDir, { fresh = false } = {}) {
+export function stateEntries(sessionsDir, { fresh = false } = /** @type {Record<string, any>} */ ({})) {
   try {
     const indexed = listIndexedRunEntries({ sessionsDir, includeState: false });
     if (indexed && indexedRunEntriesCurrent(sessionsDir, indexed)) return indexed.map(({ id, stat, mtime }) => ({ id, stat, mtime }));
@@ -427,13 +427,13 @@ function formatWaitInvocation(args, env = process.env) {
   return `${quote(nodeBin)} ${quote(waitPath)} ${args}`;
 }
 
-export function buildWaitCommand(runIds, { waitAll = false, env = process.env } = {}) {
+export function buildWaitCommand(runIds, { waitAll = false, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const ids = normalizeRunIds(Array.isArray(runIds) ? runIds : String(runIds));
   const args = `--compact ${waitAll ? '--all ' : ''}${ids.join(',')}`;
   return formatWaitInvocation(args, env);
 }
 
-export function buildBoardWaitCommand(swarmId, { since = 0, mentionsOnly = true, env = process.env } = {}) {
+export function buildBoardWaitCommand(swarmId, { since = 0, mentionsOnly = true, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const cleanId = String(swarmId || '').trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(cleanId)) {
     throw new Error(`Invalid swarm_id '${swarmId}'.`);

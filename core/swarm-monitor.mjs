@@ -74,7 +74,7 @@ export function detectMonitorStall({ members, messages, channels }) {
 }
 
 // Pure transition function, with one clock input for deterministic fixtures.
-export function runMonitorTick(snapshot, previous = {}, now = Date.now()) {
+export function runMonitorTick(snapshot, previous = /** @type {Record<string, any>} */ ({}), now = Date.now()) {
   const monitors = snapshot.members.filter(({ role, state }) => role === 'monitor' && state !== 'killed').sort((a, b) => a.name.localeCompare(b.name));
   const monitor = monitors[0];
   if (!monitor) return { state: previous, alert: null };

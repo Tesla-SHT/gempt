@@ -52,7 +52,7 @@ function recordUpdate(update, journal, sessionId, state) {
   }
 }
 
-export function createAcpRunner(options = {}) {
+export function createAcpRunner(options = /** @type {Record<string, any>} */ ({})) {
   const settings = {
     id: options.id || 'acp',
     label: options.label || 'ACP',
@@ -76,7 +76,7 @@ export function createAcpRunner(options = {}) {
     installHint: settings.installHint,
     capabilities,
 
-    detect(cfg = {}, env = process.env, opts = {}) {
+    detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
       const configured = String(cfg?.execution?.cli_paths?.[this.id] || '').trim();
       const detection = { envVars: this.envVars, binaryNames: this.binaryNames, env, ...opts };
       const resolvedPath = findExecutable({ ...detection, configuredPath: configured });
@@ -224,7 +224,7 @@ export function createAcpRunner(options = {}) {
       }
     },
 
-    async interrupt(record, { runDir } = {}) {
+    async interrupt(record, { runDir } = /** @type {Record<string, any>} */ ({})) {
       if (runDir) markRunInterruptRequested(runDir);
       const live = liveRuns.get(record?.run_id);
       if (live) {

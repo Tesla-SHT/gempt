@@ -17,7 +17,7 @@ export function openDatabaseSync(filePath) {
   if (filePath !== ':memory:') {
     mkdirSync(dirname(filePath), { recursive: true });
   }
-  const runtime = typeof Bun !== 'undefined' ? 'bun' : 'node';
+  const runtime = 'Bun' in globalThis ? 'bun' : 'node';
   const Database = runtime === 'bun' ? require('bun:sqlite').Database : require('node:sqlite').DatabaseSync;
   const raw = runtime === 'bun' ? new Database(filePath, { create: true }) : new Database(filePath);
 

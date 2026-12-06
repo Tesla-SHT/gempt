@@ -202,7 +202,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     }
   };
 
-  const onEvent = ({ method, params = {}, id, ...extra }) => {
+  const onEvent = ({ method, params = /** @type {Record<string, any>} */ ({}), id, ...extra }) => {
     if (method === 'turn/diff/updated' && id === undefined) return;
     // Shared codex app-server broadcasts thread/started to all clients. Never overwrite
     // progress.thread_id from broadcasts — bind strictly from thread/start|resume RPC response.

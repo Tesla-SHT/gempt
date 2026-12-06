@@ -130,7 +130,7 @@ export function terminateAppServer(child) {
   }
 }
 
-export async function waitForProcessExit(pid, { timeoutMs = 3000, pollMs = 50, forceKillAfterMs = 0, verifyBeforeKill } = {}) {
+export async function waitForProcessExit(pid, { timeoutMs = 3000, pollMs = 50, forceKillAfterMs = 0, verifyBeforeKill } = /** @type {Record<string, any>} */ ({})) {
   if (!pidAlive(pid)) return true;
   if (pid === process.pid) return false;
   const start = Date.now();

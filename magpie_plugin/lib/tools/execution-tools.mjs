@@ -41,7 +41,7 @@ export function createExecutionTools({
   magpieConfigDir,
   antigravityPluginDir,
   codexCliPath,
-  options = {},
+  options = /** @type {Record<string, any>} */ ({}),
   execRunFile,
   newExecSession,
   projection,
@@ -59,7 +59,7 @@ export function createExecutionTools({
   policyConversationId, dispatchPolicy,
   env = process.env,
   probeTimeoutMs = 2000,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir);
   const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
 
@@ -73,7 +73,7 @@ export function createExecutionTools({
           magpie_url: { type: 'string', description: 'Optional local Magpie gateway URL override.' },
         },
       },
-      async execute(args = {}) {
+      async execute(args = /** @type {Record<string, any>} */ ({})) {
         const rawCfg = readJsonSafe(resolveConfigPath(configPath));
         const baseUrl = String(args?.magpie_url || rawCfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
         const apiKey = rawCfg
@@ -121,7 +121,7 @@ export function createExecutionTools({
           session_limit: { type: 'number', description: 'Max recent items to return (1-20, default 6).' },
         },
       },
-      async execute(args = {}) {
+      async execute(args = /** @type {Record<string, any>} */ ({})) {
         if (args.run_id !== undefined) {
           const record = readNativeRun(resolvedSessionsDir, args.run_id);
           normalizeWorkspaceCwd(record.cwd, { configPath, magpieConfigDir: resolvedMagpieDir, env });
@@ -168,7 +168,7 @@ export function createExecutionTools({
         },
         required: ['goal'],
       },
-      async execute(args = {}, callCtx = {}) {
+      async execute(args = /** @type {Record<string, any>} */ ({}), callCtx = /** @type {Record<string, any>} */ ({})) {
         const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
         if (!goal) throw new Error('goal is required and must be a non-empty string.');
 
@@ -394,7 +394,7 @@ export function createExecutionTools({
         },
         required: ['goal', 'cwd'],
       },
-      async execute(args = {}, callCtx = {}) {
+      async execute(args = /** @type {Record<string, any>} */ ({}), callCtx = /** @type {Record<string, any>} */ ({})) {
         if (!isExecEnabled(options, env)) {
           throw new Error(
             'Writable gempt_run is disabled by default because Magpie plugin tools can be called by any client holding a gateway key. '

@@ -32,7 +32,7 @@ export class CircuitBreaker {
     cooldownSec,
     now = Date.now,
     stateFile = null,
-  } = {}) {
+  } = /** @type {Record<string, any>} */ ({})) {
     failureThreshold = threshold ?? failureThreshold;
     cooldownMs = cooldownSec == null ? cooldownMs : Number(cooldownSec) * 1000;
     if (!Number.isSafeInteger(failureThreshold) || failureThreshold < 1) throw new Error('failureThreshold must be a positive integer.');

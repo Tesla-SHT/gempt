@@ -230,7 +230,7 @@ export function diffShareWorktree(worktreePath, sourceCwd, env = process.env) {
   return { diff: diff.stdout, stat: stat.stdout, untracked_files: untrackedFiles };
 }
 
-export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, includeUntracked = false, env = process.env } = {}) {
+export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, includeUntracked = false, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
   const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env);
   if (untrackedFiles.length && !includeUntracked) {
@@ -314,7 +314,7 @@ export function syncPrunedWorktreeSessions(sourceRepo, worktreeRoot, sessionsDir
   return updated;
 }
 
-export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env, { sessionsDir } = {}) {
+export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env, { sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const root = worktreesRoot(env);
   if (!lstatSync(worktreeRoot, { throwIfNoEntry: false })?.isDirectory()) return false;
   const target = resolvePath(worktreeRoot);
@@ -334,7 +334,7 @@ export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env,
 }
 
 export function pruneShareWorktrees(sourceRepo, { activePaths = new Set(), maxAgeMs = 7 * 24 * 3600 * 1000, env = process.env,
-  sessionsDir = resolveSessionsDir(env.GEMPT_SESSIONS_DIR) } = {}) {
+  sessionsDir = resolveSessionsDir(env.GEMPT_SESSIONS_DIR) } = /** @type {Record<string, any>} */ ({})) {
   const root = worktreesRoot(env);
   const repoRoot = gitPath(resolvePath(sourceRepo), '--show-toplevel', env);
   if (!repoRoot) return { removed: [], kept: [] };
@@ -423,7 +423,7 @@ function cloneHistoryPreserved(source, target, env) {
   return true;
 }
 
-export function removeBranchWorkspace(sourceCwd, workspace, env = process.env, { sessionsDir } = {}) {
+export function removeBranchWorkspace(sourceCwd, workspace, env = process.env, { sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   const root = join(worktreesRoot(env), 'branches');
   const target = resolvePath(workspace);
   const source = gitPath(sourceCwd, '--show-toplevel', env);

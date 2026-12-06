@@ -76,7 +76,7 @@ function replaceFile(dir, name, content) {
   } finally { rmSync(tmp, { force: true }); }
 }
 
-export function publishNarratorView(sessionsDir, id, { view, html }) {
+export function publishNarratorView(sessionsDir, id, { view, html } = /** @type {Record<string, any>} */ ({})) {
   const json = typeof view === 'string' ? view : JSON.stringify(view);
   if (typeof json !== 'string' || Buffer.byteLength(json) > NARRATOR_MAX_BYTES
       || (html != null && (typeof html !== 'string' || Buffer.byteLength(html) > NARRATOR_MAX_BYTES))) {

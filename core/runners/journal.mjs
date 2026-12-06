@@ -24,7 +24,7 @@ export function isRunInterruptRequested(runDir) {
   return existsSync(interruptMarkerPath(runDir));
 }
 
-export function createBoardMcpConfigFile({ runDir, ...options }) {
+export function createBoardMcpConfigFile({ runDir, ...options } = /** @type {Record<string, any>} */ ({})) {
   const spec = getBoardMcpSpec(options);
   if (!spec) return '';
   mkdirSync(runDir, { recursive: true });
@@ -37,7 +37,7 @@ export function createBoardMcpConfigFile({ runDir, ...options }) {
   return mcpPath;
 }
 
-export function getBoardMcpSpec({ swarmId, swarmAgent, sessionsDir, configPath, env = process.env }) {
+export function getBoardMcpSpec({ swarmId, swarmAgent, sessionsDir, configPath, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   if (!swarmId || !swarmAgent) return null;
   const nodeBin = resolveNodeExecutable({ env });
   return {
@@ -108,7 +108,7 @@ export function createRunJournal({
     saveRun(runFile, { ...record, session_id: sessionId, progress });
   };
 
-  const emit = (method, params = {}, fields = {}) => {
+  const emit = (method, params = /** @type {Record<string, any>} */ ({}), fields = /** @type {Record<string, any>} */ ({})) => {
     const line = JSON.stringify({
       method,
       params: {
@@ -143,7 +143,7 @@ export function createRunJournal({
     }
   };
 
-  const setRuntimeMeta = (meta = {}) => {
+  const setRuntimeMeta = (meta = /** @type {Record<string, any>} */ ({})) => {
     for (const [key, field] of Object.entries({
       transport: 'transport', appliedEffort: 'applied_effort', appliedReadOnly: 'applied_read_only',
       forkMode: 'fork_mode', runtimeCapabilities: 'runtime_capabilities',

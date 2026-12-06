@@ -29,7 +29,7 @@ export function getRunner(id) {
   return RUNNER_MAP.get(key) || null;
 }
 
-export function runtimeCapabilities(record = {}) {
+export function runtimeCapabilities(record = /** @type {Record<string, any>} */ ({})) {
   const runner = getRunner(record?.cli || 'codex');
   if (!runner) return {};
   return { ...runner.capabilities, ...record.runtime_capabilities };
@@ -52,7 +52,7 @@ export function listRunners() {
   }));
 }
 
-export function detectAvailableRunners(cfg = {}, env = process.env, opts = {}) {
+export function detectAvailableRunners(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
   return ALL_RUNNERS.map((runner) => detectRunner(runner, cfg, env, opts));
 }
 
@@ -89,7 +89,7 @@ export function buildZeroCliError(detected = []) {
   };
 }
 
-export function resolveRunnerId({ requested = '', model = '', access, sandbox, cfg = {}, env = process.env, opts = {} } = {}) {
+export function resolveRunnerId({ requested = '', model = '', access, sandbox, cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = {} } = /** @type {Record<string, any>} */ ({})) {
   const rawRequested = String(requested || '').trim().toLowerCase();
   const configuredDefault = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase() || 'auto';
   const target = rawRequested || configuredDefault || 'auto';

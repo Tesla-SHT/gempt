@@ -66,7 +66,7 @@ async function control(args, options) {
   return textResult({ split: routing.profile, label: routing.label, concurrency: routing.concurrency, active, recent });
 }
 
-export async function handleTool(name, args, env = process.env, overrides = {}, callCtx) {
+export async function handleTool(name, args, env = process.env, overrides = /** @type {Record<string, any>} */ ({}), callCtx) {
   const options = {
     configPath: resolveConfigPath(env.GEMPT_CONFIG), sessionsDir: resolveSessionsDir(env.GEMPT_SESSIONS_DIR),
     root: env.GEMPT_WORKSPACE_ROOT?.trim() ? resolvePath(env.GEMPT_WORKSPACE_ROOT.trim()) : null, env,

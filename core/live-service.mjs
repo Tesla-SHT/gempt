@@ -23,7 +23,7 @@ const firstObject = (...values) => values.map(object).find((value) => Object.key
 const RUN_STATE_CACHE_LIMIT = 1024;
 const runStateCache = new Map();
 
-export function readRunCached(runId, sessionsDir, { stat, indexed: indexedEntry = null, readonly = false, allowLegacyId = false } = {}) {
+export function readRunCached(runId, sessionsDir, { stat, indexed: indexedEntry = null, readonly = false, allowLegacyId = false } = /** @type {Record<string, any>} */ ({})) {
   const path = join(runDirectory(runId, sessionsDir), 'state.json');
   let indexed = indexedEntry;
   if (!indexed) {
@@ -186,7 +186,7 @@ async function listRuns(args, options) {
   const runs = [];
   const totals = rootRunTotals(items);
   for (const record of items.slice(offset, offset + limit)) {
-    const item = runSummary(await refreshRun(record, options), true);
+    const item = /** @type {Record<string, any>} */ (runSummary(await refreshRun(record, options), true));
     if (totals.has(item.run_id)) item.root_totals = totals.get(item.run_id);
     budget -= jsonSize(item) + 2;
     if (budget < 0) break;
@@ -223,7 +223,7 @@ class Journal {
     this.transcripts = new Map();
   }
 
-  row(type, id, init = { type, id }, index = null) {
+  row(type, id, init = /** @type {Record<string, any>} */ ({ type, id }), index = null) {
     const key = JSON.stringify([type, id, index]);
     if (!this.rows.has(key)) this.rows.set(key, init);
     return this.rows.get(key);

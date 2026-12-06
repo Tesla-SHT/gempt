@@ -6,7 +6,7 @@ import { isTransientTransportError, withTransportRetry } from './retry.mjs';
 import { StdioDuplex } from './stdio-duplex.mjs';
 
 function textBlocks(content) {
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') return { text: content, thinking: '' };
   if (!Array.isArray(content)) return { text: '', thinking: '' };
   const text = content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
   const thinking = content.filter((block) => ['thinking', 'reasoning'].includes(block?.type)).map((block) => block.thinking || block.text || '').join('\n');
@@ -19,7 +19,7 @@ function tokenMatches(expected, actual) {
   return left.length === right.length && left.length > 0 && timingSafeEqual(left, right);
 }
 
-export function supportsRpcMode(cliPath, ctx = {}, forceVariable) {
+export function supportsRpcMode(cliPath, ctx = /** @type {Record<string, any>} */ ({}), forceVariable) {
   if (forceVariable && String(ctx.env?.[forceVariable] || '').trim() === '1') return false;
   try {
     const help = probeCliHelp(cliPath, [], { cwd: ctx.cwd, env: ctx.env || process.env });
@@ -82,7 +82,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
   });
   terminalPromise.catch(() => {});
 
-  const send = (type, fields = {}) => {
+  const send = (type, fields = /** @type {Record<string, any>} */ ({})) => {
     const id = ++commandSeq;
     return duplex.request({ id, type, ...fields }, {
       onResponse: (event, request) => {
@@ -321,7 +321,7 @@ export async function steerRpcRun(record, message, cliId = record?.cli || 'pi') 
   return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: cliId };
 }
 
-export async function interruptRpcRun(record, { runDir } = {}, cliId = record?.cli || 'pi') {
+export async function interruptRpcRun(record, { runDir } = /** @type {Record<string, any>} */ ({}), cliId = record?.cli || 'pi') {
   if (runDir) markRunInterruptRequested(runDir);
   const baseUrl = record?.runner_meta?.control_url;
   const token = record?.runner_meta?.control_token;

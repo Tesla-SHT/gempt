@@ -29,7 +29,7 @@ function freshToolContext(context, now) {
     && age >= 0 && age < TOOL_CWD_TTL_MS;
 }
 
-export function readHostContext(config, cwd, { preferToolCwd = false } = {}) {
+export function readHostContext(config, cwd, { preferToolCwd = false } = /** @type {Record<string, any>} */ ({})) {
   try {
     const data = JSON.parse(readFileSync(contextPath(config), 'utf8'));
     if (!isObject(data)) return {};
@@ -52,7 +52,7 @@ export function readHostContext(config, cwd, { preferToolCwd = false } = {}) {
   }
 }
 
-export async function bindToolCwd(conversationId, cwd, { geminiFamily, configPath } = {}) {
+export async function bindToolCwd(conversationId, cwd, { geminiFamily, configPath } = /** @type {Record<string, any>} */ ({})) {
   const key = workspaceKey(cwd);
   if (!key || typeof conversationId !== 'string' || !conversationId.trim()) return;
   const path = contextPath(configPath);
@@ -79,7 +79,7 @@ export async function bindToolCwd(conversationId, cwd, { geminiFamily, configPat
   }
 }
 
-export async function updateHostContext(conversationId, workspacePaths, { parentId, geminiFamily, configPath } = {}) {
+export async function updateHostContext(conversationId, workspacePaths, { parentId, geminiFamily, configPath } = /** @type {Record<string, any>} */ ({})) {
   if (typeof conversationId !== 'string' || !conversationId.trim()) return;
   const path = contextPath(configPath);
   try {

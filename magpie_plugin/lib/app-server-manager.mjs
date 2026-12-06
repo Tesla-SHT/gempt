@@ -14,7 +14,7 @@ import { configDiagnostic } from './codex-diagnostics.mjs';
 import { interruptRun as interruptCoreRun } from '../../core/runs.mjs';
 
 export { resolveCodexInvocation };
-export function findCodexCli(configuredPath = '', env = process.env, options = {}) {
+export function findCodexCli(configuredPath = '', env = process.env, options = /** @type {Record<string, any>} */ ({})) {
   return detectCodexBinary(configuredPath, env, options).cli;
 }
 
@@ -23,7 +23,7 @@ function freePort(port) {
     const listener = createServer();
     listener.once('error', reject);
     listener.listen(port, '127.0.0.1', () => {
-      const picked = listener.address().port;
+      const picked = /** @type {import('node:net').AddressInfo} */ (listener.address()).port;
       listener.close(() => resolve(picked));
     });
   });
@@ -69,7 +69,7 @@ export function createAppServerManager({
   terminateProcess = terminateAppServer,
   waitForExit = waitForProcessExit,
   isPidAlive = pidAlive,
-} = {}) {
+} = /** @type {Record<string, any>} */ ({})) {
   const config = resolveConfigPath(configPath);
   const stateFile = appServerStatePath(config, env);
   const lockFile = `${stateFile}.lock`;
@@ -491,7 +491,7 @@ export function createAppServerManager({
     return { ok: true, status: 200 };
   }
 
-  function ensureRunning(options = {}) {
+  function ensureRunning(options = /** @type {Record<string, any>} */ ({})) {
     if (!checking) checking = checkRunning(options).catch((err) => {
       error = err.message;
       if (connection) publishHealth(false, error);
@@ -501,7 +501,7 @@ export function createAppServerManager({
     return checking;
   }
 
-  async function checkRunning({ probe = false, admittingRun } = {}) {
+  async function checkRunning({ probe = false, admittingRun } = /** @type {Record<string, any>} */ ({})) {
     await evicting;
     if (stopped) return getStatus();
     if (ownsLock && connection && alive(connection.pid)) {
@@ -573,7 +573,7 @@ export function createAppServerManager({
     return getStatus();
   }
 
-  async function restartService({ force = false } = {}) {
+  async function restartService({ force = false } = /** @type {Record<string, any>} */ ({})) {
     if (stopped) return { ok: false, status: 503, error: 'Codex app-server manager is stopped.' };
     await checking;
     await evicting;
@@ -695,7 +695,7 @@ export function createAppServerManager({
     return interruptCoreRun(runId, { sessionsDir, connect, getState: () => connection || readJsonSafe(stateFile) });
   }
 
-  async function cleanup({ preserveActive = false } = {}) {
+  async function cleanup({ preserveActive = false } = /** @type {Record<string, any>} */ ({})) {
     clearHealthTimer();
     if (!ownsLock) return;
     if (preserveActive && connection?.status === 'running' && alive(connection.pid)) {

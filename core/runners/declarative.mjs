@@ -298,7 +298,7 @@ export function createDeclarativeRunner(spec) {
     installHint: spec.installHint,
     capabilities,
 
-    detect(cfg = {}, env = process.env, opts = {}) {
+    detect(cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = /** @type {Record<string, any>} */ ({})) {
       const configured = String(cfg?.execution?.cli_paths?.[spec.id] || '').trim();
       const detection = {
         envVars: spec.envVars,
@@ -546,7 +546,7 @@ export function createDeclarativeRunner(spec) {
       };
     },
 
-    async interrupt(record, { runDir } = {}) {
+    async interrupt(record, { runDir } = /** @type {Record<string, any>} */ ({})) {
       if (runDir) markRunInterruptRequested(runDir);
       terminateProcessTree(record.runner_pid || record.pid);
       return { ok: true, run_id: record.run_id, session_id: record.session_id, cli: spec.id };
