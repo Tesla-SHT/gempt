@@ -557,10 +557,10 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
 function recentExecRuns(sessions, hostId, cwd) {
   const latest = new Map();
   const cutoff = Date.now() - WARM_SESSION_TTL_MS;
-  for (const { id, stat, mtime } of stateEntries(sessions)) {
-    if (mtime < cutoff) break;
+  for (const { id, stat } of stateEntries(sessions)) {
     let run;
     try { run = readRun(id, sessions, { stat, readonly: true }); } catch { continue; }
+    if (stat?.mtimeMs < cutoff) continue;
     if (!isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) continue;
     const prior = latest.get(run.session_id);
     if (!prior || Date.parse(run.created_at) > Date.parse(prior.created_at)) latest.set(run.session_id, run);
