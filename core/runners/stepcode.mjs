@@ -1,7 +1,7 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { buildRunnerBaseEnv, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
@@ -31,6 +31,44 @@ function writeStepConfig(stepHome, spec) {
     '',
   ];
   writeFileSync(join(configDir, 'config.toml'), lines.join('\n'), { mode: 0o600 });
+}
+
+export function buildStepChildEnv({
+  env = process.env,
+  stepHome,
+  gatewayUrl = '',
+  token = 'gempt-local',
+  swarmId = '',
+  swarmAgent = '',
+  sessionsDir = '',
+  configPath = '',
+  realHome = userInfo().homedir,
+} = {}) {
+  const extra = { HOME: stepHome, STEP_BASE_URL: `${String(gatewayUrl).replace(/\/+$/, '')}/v1`, STEP_API_KEY: token };
+  for (const [key, candidate] of [
+    ['GH_CONFIG_DIR', join(realHome, '.config', 'gh')],
+    ['GIT_CONFIG_GLOBAL', join(realHome, '.gitconfig')],
+    ['XDG_CONFIG_HOME', join(realHome, '.config')],
+  ]) {
+    if (!String(env[key] || '').trim() && existsSync(candidate)) extra[key] = candidate;
+  }
+  const realSsh = join(realHome, '.ssh');
+  const stepSsh = join(stepHome, '.ssh');
+  if (existsSync(realSsh) && !lstatSync(stepSsh, { throwIfNoEntry: false })) {
+    try { symlinkSync(realSsh, stepSsh, 'dir'); } catch (error) {
+      if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+    }
+  }
+  return buildRunnerBaseEnv({
+    env,
+    gatewayUrl,
+    apiKey: token,
+    swarmId,
+    swarmAgent,
+    sessionsDir,
+    configPath,
+    extra,
+  });
 }
 
 async function runJsonTurn(options) {
@@ -228,15 +266,15 @@ export const stepcodeRunner = {
     const stepHome = join(journal.directory, 'step-home');
     mkdirSync(stepHome, { recursive: true, mode: 0o700 });
     if (boardSpec) writeStepConfig(stepHome, boardSpec);
-    const childEnv = buildRunnerBaseEnv({
+    const childEnv = buildStepChildEnv({
       env,
+      stepHome,
       gatewayUrl: cleanGateway,
-      apiKey: token,
+      token,
       swarmId: ctx.swarmId,
       swarmAgent: ctx.swarmAgent,
       sessionsDir: ctx.sessionsDir,
       configPath: ctx.configPath,
-      extra: { HOME: stepHome, STEP_BASE_URL: `${cleanGateway}/v1`, STEP_API_KEY: token },
     });
     const model = ctx.model ? (String(ctx.model).startsWith('step/') ? String(ctx.model) : `step/${ctx.model}`) : '';
     const level = String(ctx.effort || '').toLowerCase();

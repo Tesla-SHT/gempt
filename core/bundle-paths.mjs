@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 export const RUNTIME_ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)));
 
-const ISOLATED_WORKER_HOME = /(?:^|[/\\])step-home(?:[/\\]|$)|[/\\]\.cache[/\\]gempt-/i;
+const ISOLATED_WORKER_HOME = /(?:^|[/\\])step-home[/\\]?$/i;
 
 export function resolveHomeDir(env = process.env) {
   const configured = String(env.HOME || env.USERPROFILE || '').trim();

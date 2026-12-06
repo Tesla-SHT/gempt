@@ -47,23 +47,25 @@ test('core and magpie_plugin never import the source plugin tree', () => {
   assert.deepEqual(violations, []);
 });
 
-test('agyInstallPaths resists isolated worker HOME overrides', () => {
-  const sandboxes = [
-    join(REAL_HOME, '.cache', 'gempt-test', 'step-home'),
+test('agyInstallPaths resists only genuine Step runner HOME overrides', () => {
+  const stepHome = join(REAL_HOME, '.cache', 'gempt-test', 'step-home');
+  assert.deepEqual(agyInstallPaths(undefined, undefined, { HOME: stepHome }), {
+    target: resolvePath(join(REAL_HOME, '.gemini', 'config', 'plugins', 'gempt')),
+    binDir: resolvePath(join(REAL_HOME, 'bin')),
+  });
+  const explicit = join(REAL_HOME, '.cache', 'gempt-explicit-target');
+  assert.equal(agyInstallPaths(explicit, undefined, { HOME: stepHome }).target, resolvePath(explicit));
+  assert.equal(agyInstallPaths(undefined, undefined, { HOME: stepHome, GEMPT_AGY_PLUGIN_DIR: explicit }).target, resolvePath(explicit));
+  for (const HOME of [
     join(REAL_HOME, '.cache', 'gempt-worker'),
-  ];
-  for (const HOME of sandboxes) {
+    join(REAL_HOME, '.cache', 'custom-home'),
+    '/home/cvgluser/.cache/gempt-test-tmp/foo',
+  ]) {
     assert.deepEqual(agyInstallPaths(undefined, undefined, { HOME }), {
-      target: resolvePath(join(REAL_HOME, '.gemini', 'config', 'plugins', 'gempt')),
-      binDir: resolvePath(join(REAL_HOME, 'bin')),
+      target: resolvePath(join(HOME, '.gemini', 'config', 'plugins', 'gempt')),
+      binDir: resolvePath(join(HOME, 'bin')),
     });
   }
-  const explicit = join(REAL_HOME, '.cache', 'gempt-explicit-target');
-  assert.equal(agyInstallPaths(explicit, undefined, { HOME: sandboxes[0] }).target, resolvePath(explicit));
-  assert.equal(agyInstallPaths(undefined, undefined, { HOME: sandboxes[0], GEMPT_AGY_PLUGIN_DIR: explicit }).target, resolvePath(explicit));
-  const customHome = join(REAL_HOME, '.cache', 'custom-home');
-  assert.equal(agyInstallPaths(undefined, undefined, { HOME: customHome }).target,
-    resolvePath(join(customHome, '.gemini', 'config', 'plugins', 'gempt')));
 });
 
 test('installed bundle parity verifies required files and rejects SHA-256 drift', (t) => {

@@ -1111,7 +1111,7 @@ test('Node CLI discovers, updates tiers, prints launchers and installs to an iso
   await appFixture(t, f);
   const gateway = JSON.parse(readFileSync(f.configPath, 'utf8')).magpie.base_url;
   rmSync(f.configPath);
-  const env = { ...f.env, HOME: f.root, USERPROFILE: f.root, MAGPIE_ADDR: gateway,
+  const env = { ...f.env, HOME: f.root, USERPROFILE: f.root, GEMPT_BIN_DIR: join(f.root, 'bin'), MAGPIE_ADDR: gateway,
     ANTIGRAVITY_CSRF_TOKEN: '' };
   const cli = async (...args) => JSON.parse((await execFileAsync(process.execPath, [cliPath, ...args], {
     env, cwd: f.root, timeout: 15_000, windowsHide: true,

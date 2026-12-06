@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { isTransientTransportError, withTransportRetry } from '../core/runners/retry.mjs';
-import { stepcodeRunner } from '../core/runners/stepcode.mjs';
+import { stepcodeRunner, buildStepChildEnv } from '../core/runners/stepcode.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(process.cwd(), 'tests', '.transport-retry-'));
@@ -85,6 +85,29 @@ test('abort signal cancels retry backoff without another attempt', async () => {
   setTimeout(() => controller.abort(), 10);
   await assert.rejects(running, { name: 'AbortError' });
   assert.equal(calls, 1);
+});
+
+test('Step child env preserves real CLI auth while isolating HOME', (t) => {
+  const dir = fixture(t);
+  const realHome = join(dir, 'real-home');
+  const stepHome = join(dir, 'step-home');
+  mkdirSync(join(realHome, '.config', 'gh'), { recursive: true });
+  mkdirSync(join(realHome, '.ssh'), { recursive: true });
+  writeFileSync(join(realHome, '.gitconfig'), '[user]\n\tname = Fixture\n');
+  mkdirSync(stepHome, { recursive: true });
+  const childEnv = buildStepChildEnv({
+    env: { HOME: '/isolated/original', GH_CONFIG_DIR: '', GIT_CONFIG_GLOBAL: '', XDG_CONFIG_HOME: '' },
+    stepHome,
+    gatewayUrl: 'http://127.0.0.1:1',
+    token: 'fixture-token',
+    realHome,
+  });
+  assert.equal(childEnv.HOME, stepHome);
+  assert.equal(childEnv.GH_CONFIG_DIR, join(realHome, '.config', 'gh'));
+  assert.equal(childEnv.GIT_CONFIG_GLOBAL, join(realHome, '.gitconfig'));
+  assert.equal(childEnv.XDG_CONFIG_HOME, join(realHome, '.config'));
+  assert.equal(readlinkSync(join(stepHome, '.ssh')), join(realHome, '.ssh'));
+  assert.ok(lstatSync(join(stepHome, '.ssh')).isSymbolicLink());
 });
 
 test('Pi/Step RPC transparently recovers from a mid-reply EOF on retry 2', async (t) => {
