@@ -19,6 +19,7 @@ import { checkOwnedPaths, ensureShareWorktree, recordInWorkspace, recordSourceCw
 import { saveRun, turnEvidence, visitJournal } from './run-journal.mjs';
 import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
+import { recordRunOutcome } from './run-pipeline.mjs';
 import { terminateProcessTree } from './runners/detect.mjs';
 import { getWorker, retireChildWorkers, resolveImplicitSwarmId, setSwarmTitle, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 
@@ -308,6 +309,15 @@ export function saveCompletedRun(file, record, sessionsDir) {
   }
   const result = record.result;
   const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
+  if (['finished', 'failed', 'interrupted'].includes(record.state)) {
+    const qualityFailure = ['verify_failed', 'owned_paths_violation'].includes(record.error_reason);
+    recordRunOutcome(cli, {
+      runId: record.run_id,
+      turnId: turnOf(record),
+      error: record.state === 'failed' && !qualityFailure ? record.error || new Error('Runner turn failed.') : null,
+      interrupted: record.state === 'interrupted',
+    });
+  }
   upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
     worker_name: record.swarm_agent, cli, model: result?.model || record.model,
     native_session_id: nativeSessionId({ ...record, ...result }),
@@ -1149,6 +1159,7 @@ function canReuseSession(session, run, target, workSplit, allowUpgrade, sessions
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
   probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, swarmParent, policyConversationId,
+  launchDetachedImpl = launchDetached,
 } = {}) {
   if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
   if (!args.swarm_id && env.GEMPT_RUN_ID && env.GEMPT_SWARM_ID) throw new Error('Use gempt board swarm add to dispatch a helper from a worker.');
@@ -1421,7 +1432,7 @@ export async function dispatchRun(args, {
   try {
     atomicJson(packetPath, { file, record, args: request, host, agent });
     atomicJson(join(directory, 'worker-packet.json'), { file, record, args: request, host, agent });
-    const child = await launchDetached(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
+    const child = await launchDetachedImpl(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
       cwd: process.cwd(), env: launchEnv, windowsHide: true, detached: true, stdio: 'ignore',
     });
     if (!child.pid) await once(child, 'spawn');

@@ -1,5 +1,5 @@
 import { WORKLOAD } from './assets.mjs';
-import { CLI_CHOICES } from './config.mjs';
+import { CLI_CHOICES, VALID_EFFORTS } from './config.mjs';
 import { LAUNCHER_TOOLS, LAUNCHER_URI } from './mcp-app.mjs';
 
 function tool(name, description, properties, required) {
@@ -18,6 +18,15 @@ const geminiFamily = { ...WORKLOAD.schema.properties.gemini_family,
 const hostConversation = { type: 'string', description: 'Antigravity chat ID.' };
 const access = { type: 'string', enum: ['change', 'inspect'], default: 'change',
   description: 'change: edit/test. inspect: read-only.' };
+const qualityGateProperties = {
+  verify_cmd: { type: 'string' },
+  max_verify_retries: { type: 'integer', minimum: 0, maximum: 10 },
+  owned_paths: { type: 'array', items: { type: 'string' } },
+};
+const effortProperties = {
+  reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS] },
+  effort: { type: 'string', enum: [...VALID_EFFORTS] },
+};
 
 export const TOOLS = [
   tool('gpt_run',
@@ -35,8 +44,9 @@ export const TOOLS = [
       title: { type: 'string' },
       tier: { type: 'string', description: 'Codex tier.' },
       timeout_sec: timeoutSchema,
-      wait_sec: { type: 'number', minimum: 0, maximum: 10, description: 'Inline terminal receipt wait. Overrides GEMPT_GPT_RUN_SYNC_SEC (default 0). background=true skips wait.' },
+      wait_sec: { type: 'number', minimum: 0, maximum: 10, description: 'Inline receipt wait, 0-10s. background skips wait.' },
       background: { type: 'boolean' },
+      ...qualityGateProperties,
     }, ['goal']),
   tool('gpt_ask',
     "Consult GPT synchronously. Use tier='chore' for summaries. Autopilot permits short, attachment-free asks.",
@@ -66,8 +76,8 @@ export const TOOLS = [
     'Manage Swarm workers and handoffs in Balanced and Delegate. Autopilot leads use board_swarm and board_join.',
     {
       action: { type: 'string', enum: ['title', 'plan', 'add', 'status', 'model', 'models', 'kill', 'channel'], default: 'status' },
-      all: { type: 'boolean', description: 'models: all configured tiers/runners.' },
-      swarm_id: { type: 'string', description: 'Defaults to host conversation or workspace swarm.' },
+      all: { type: 'boolean' },
+      swarm_id: { type: 'string' },
       host_conversation_id: hostConversation,
       cwd: { type: 'string' },
       gemini_family: geminiFamily,
@@ -75,19 +85,19 @@ export const TOOLS = [
       name: { type: 'string', description: 'Worker name/base: [a-z0-9_-], max 24 chars.' },
       op: { type: 'string', enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'] },
       channel: { type: 'string' },
-      channels: { type: 'array', items: { type: 'string' }, description: 'Initial channel subscriptions.' },
-      targets: { type: 'array', items: { type: 'string' }, description: 'Members to (un)subscribe.' },
+      channels: { type: 'array', items: { type: 'string' } },
+      targets: { type: 'array', items: { type: 'string' } },
       topic: { type: 'string' },
-      role: { type: 'string', enum: ['worker', 'narrator', 'monitor'] },
-      fork: { type: 'string', description: 'Inherit recent context from this member.' },
-      brief: { type: 'string', description: 'add: public board assignment.' },
-      cli: { type: 'string', enum: [...CLI_CHOICES], description: 'Defaults to execution.default_cli.' },
-      model: { type: 'string', description: 'Pin/switch to model ID.' },
-      tier: { type: 'string', description: 'Codex tier.' },
+      role: { type: 'string', enum: ['worker', 'narrator', 'monitor', 'scout', 'integrator', 'verifier'] },
+      fork: { type: 'string' },
+      brief: { type: 'string' },
+      cli: { type: 'string', enum: [...CLI_CHOICES] },
+      model: { type: 'string' },
+      tier: { type: 'string' },
       access,
       workspace: { type: 'string', enum: ['inherit', 'share', 'branch'], default: 'inherit',
         description: 'share: git worktree. branch: independent clone.' },
-      n: { type: 'integer', minimum: 1, maximum: 32, description: 'add: identical workers named <name>-1..n.' },
+      n: { type: 'integer', minimum: 1, maximum: 32 },
       tasks: { description: 'add: task string array for <name>-1..k. plan: object mapping worker names to summaries.' },
       goal: {
         type: 'object',
@@ -112,6 +122,9 @@ export const TOOLS = [
       },
       reason: { type: 'string' },
       timeout_sec: timeoutSchema,
+      ...qualityGateProperties,
+      depends_on: { type: 'array', items: { type: 'string' } },
+      ...effortProperties,
     }),
   tool('gpt_board',
     'Shared swarm board. Posts auto-deliver via steer/warm-wake/reply. wait returns zero-poll `gempt-wait --board`. Read exact seqs or read/wait strictly after since.',
@@ -121,8 +134,8 @@ export const TOOLS = [
       host_conversation_id: hostConversation,
       cwd: { type: 'string', description: 'Workspace for swarm lookup.' },
       channel: { type: 'string', description: 'Post/read/wait channel. Read "*" for all.' },
-      status: { type: 'boolean', description: 'Read member status table.' },
-      request_id: { type: 'string', description: 'Reuse when retrying a post.' },
+      status: { type: 'boolean' },
+      request_id: { type: 'string' },
       from: { type: 'string', description: 'coordinator (default), human or worker.' },
       kind: { type: 'string', enum: ['message', 'brief', 'question', 'summary', 'system', 'error'],
         description: 'Default: message.' },

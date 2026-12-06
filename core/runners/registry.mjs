@@ -144,6 +144,14 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
     break;
   }
   if (!first) return buildZeroCliError();
+  if (!selected && skippedOpen) {
+    return {
+      ok: false,
+      cli: null,
+      circuit_breaker_open: true,
+      error: 'No eligible execution CLI is available while circuit breakers are open. Retry after the breaker cooldown.',
+    };
+  }
   selected ??= first;
   const reason = selected !== first
     ? skippedOpen ? 'circuit_breaker_fallback' : 'read_only_fallback'
