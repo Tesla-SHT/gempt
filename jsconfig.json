@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "skipLibCheck": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "maxNodeModuleJsDepth": 0
+  },
+  "include": [
+    "core/tool-schemas.mjs",
+    "core/run-pipeline.mjs",
+    "core/runs.mjs",
+    "core/state.mjs",
+    "core/sqlite.mjs"
+  ],
+  "exclude": ["node_modules"]
+}

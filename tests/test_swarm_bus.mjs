@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, get as httpGet } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -147,8 +147,37 @@ async function getPageKey(base) {
 }
 
 function makeTmp(t, prefix = 'gempt-swarm-') {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = join(homedir(), '.cache', 'gempt-test-tmp');
+  mkdirSync(tempRoot, { recursive: true });
+  const dir = mkdtempSync(join(tempRoot, prefix));
+  const savedEnv = new Map();
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GEMPT_') || key === 'HOME' || key === 'MAGPIE_CONFIG_DIR') {
+      savedEnv.set(key, process.env[key]);
+    }
+  }
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GEMPT_') || key === 'MAGPIE_CONFIG_DIR') delete process.env[key];
+  }
+  const home = join(dir, 'home');
+  const configPath = join(dir, 'config.json');
+  const sessionsDir = join(dir, 'sessions');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+  writeFileSync(configPath, JSON.stringify({ routing_policy: { work_split: 'balanced' } }));
+  Object.assign(process.env, {
+    HOME: home,
+    GEMPT_CONFIG: configPath,
+    GEMPT_SESSIONS_DIR: sessionsDir,
+    MAGPIE_CONFIG_DIR: join(dir, 'magpie'),
+  });
   t.after(() => {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('GEMPT_') || key === 'MAGPIE_CONFIG_DIR') delete process.env[key];
+    }
+    for (const [key, value] of savedEnv) process.env[key] = value;
+    if (savedEnv.has('HOME')) process.env.HOME = savedEnv.get('HOME');
+    else delete process.env.HOME;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
   return dir;
