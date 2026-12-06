@@ -101,6 +101,11 @@ function resolveMagpieCli() {
   return '';
 }
 
+export function buildMagpieReloadEnv(env = process.env) {
+  const home = resolveHomeDir(env);
+  return { ...buildMagpieCliEnv(), HOME: home, USERPROFILE: home };
+}
+
 export function shouldSkipMagpieSelfReload(env = process.env) {
   if (String(env?.GEMPT_ALLOW_SELF_RELOAD || '').trim() === '1') return false;
   return Boolean(String(env?.GEMPT_RUN_ID || '').trim() || String(env?.GEMPT_WORKER_CONTEXT || '').trim());
@@ -126,7 +131,7 @@ export function syncLocal({ env = process.env, target } = {}) {
     console.log(`[sync:local] 3/3 Skipped Magpie reload (running inside GemPT worker ${env.GEMPT_RUN_ID || ''}; reloading Magpie plugin from inside a worker kills the host. Run \`magpie plugin off/on\` outside GemPT or set GEMPT_ALLOW_SELF_RELOAD=1).`);
   } else if (localSpec && magpieCli) {
     console.log(`[sync:local] 3/3 Reloading Magpie plugin (${localSpec})...`);
-    const cliEnv = buildMagpieCliEnv();
+    const cliEnv = buildMagpieReloadEnv(env);
     run(magpieCli, ['plugin', 'off', localSpec], { env: cliEnv });
     run(magpieCli, ['plugin', 'on', localSpec], { env: cliEnv });
   } else if (localSpec) {

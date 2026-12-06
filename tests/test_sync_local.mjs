@@ -1,6 +1,13 @@
+import { userInfo } from 'node:os';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shouldSkipMagpieSelfReload } from '../scripts/sync-local.mjs';
+import { buildMagpieReloadEnv, shouldSkipMagpieSelfReload } from '../scripts/sync-local.mjs';
+
+test('buildMagpieReloadEnv uses the real home for isolated worker sandboxes', () => {
+  const env = buildMagpieReloadEnv({ HOME: '/home/test/.cache/gempt-worker/step-home' });
+  assert.equal(env.HOME, userInfo().homedir);
+  assert.equal(env.USERPROFILE, userInfo().homedir);
+});
 
 test('shouldSkipMagpieSelfReload guards against reloading Magpie inside a GemPT worker', () => {
   assert.equal(shouldSkipMagpieSelfReload({}), false);
