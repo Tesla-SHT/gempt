@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { buildRunnerBaseEnv, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
 import { createRunJournal, getBoardMcpSpec, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
 import { interruptRpcRun, runRpcTurn, steerRpcRun, supportsRpcMode } from './pi-rpc.mjs';
+import { withTransportRetry } from './retry.mjs';
 
 const EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -32,7 +33,38 @@ function writeStepConfig(stepHome, spec) {
   writeFileSync(join(configDir, 'config.toml'), lines.join('\n'), { mode: 0o600 });
 }
 
-async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMcp }) {
+async function runJsonTurn(options) {
+  let active = options;
+  try {
+    return await withTransportRetry(async (attempt) => {
+      if (attempt > 0) {
+        const previous = active.journal;
+        active = {
+          ...active,
+          journal: createRunJournal({
+            runFile: active.ctx.runFile,
+            sessionId: active.ctx.sessionId,
+            cli: active.runner.id,
+            model: active.ctx.model,
+            sandbox: active.ctx.sandbox || 'workspace-write',
+            timeoutSec: active.ctx.timeoutSec ?? null,
+            threadId: previous.getThreadId(),
+            turnId: previous.getTurnId(),
+            onIdentity: active.ctx.onIdentity,
+          }),
+        };
+      }
+      return runJsonAttempt(active);
+    }, { signal: active.ctx.signal });
+  } catch (error) {
+    if (!(error instanceof TurnInterrupted) && !isRunInterruptRequested(active.journal.directory)) {
+      active.journal.finish('failed', error.message);
+    }
+    throw error;
+  }
+}
+
+async function runJsonAttempt({ runner, ctx, journal, childEnv, args, fork, boardMcp }) {
   const invocation = resolveExecutableInvocation(ctx.cliPath, { env: ctx.env || process.env });
   const child = spawn(invocation.command, invocation.buildArgs(args), {
     cwd: ctx.cwd,
@@ -46,6 +78,8 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMc
   let timedOut = false;
   let stderr = '';
   let error = '';
+  let sawAssistant = false;
+  let agentEnded = false;
   let seq = 0;
   const timer = scheduleTimeout(() => { timedOut = true; terminateProcessTree(child); }, ctx.timeoutSec ?? null);
   child.stderr?.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
@@ -63,7 +97,7 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMc
     if (['message_start', 'message_end', 'message_update', 'turn_end'].includes(event.type) && message.role === 'assistant') {
       const text = messageText(message);
       const id = String(message.id || event.messageId || `step-message-${++seq}`);
-      if (text) journal.completeMessage(id, text);
+      if (text) { sawAssistant = true; journal.completeMessage(id, text); }
       if (Array.isArray(message.content)) {
         for (const block of message.content) if (['thinking', 'reasoning'].includes(block?.type)) journal.recordReasoning(`${id}-thinking`, block.thinking || block.text || '');
       }
@@ -73,11 +107,14 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMc
         journal.recordUsage(usage, id);
       }
     }
-    if (event.type === 'agent_end' && Array.isArray(event.messages)) {
-      event.messages.filter((entry) => entry?.role === 'assistant').forEach((entry, index) => {
-        const text = messageText(entry);
-        if (text) journal.completeMessage(String(entry.id || `step-agent-${index}`), text);
-      });
+    if (event.type === 'agent_end') {
+      agentEnded = true;
+      if (Array.isArray(event.messages)) {
+        event.messages.filter((entry) => entry?.role === 'assistant').forEach((entry, index) => {
+          const text = messageText(entry);
+          if (text) journal.completeMessage(String(entry.id || `step-agent-${index}`), text);
+        });
+      }
     }
   });
   child.stdin.on('error', () => {});
@@ -93,12 +130,13 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, fork, boardMc
   }
   if (timedOut) {
     const cause = new Error(`Step turn timed out after ${ctx.timeoutSec}s.`);
-    journal.finish('failed', cause.message);
     throw cause;
+  }
+  if (sawAssistant && !agentEnded && !timedOut) {
+    throw Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' });
   }
   if (exit.code !== 0 || error) {
     const cause = new Error(error || stderr.trim() || `Step exited with code ${exit.code ?? exit.signal}`);
-    journal.finish('failed', cause.message);
     throw cause;
   }
   const text = journal.getText();

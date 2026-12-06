@@ -1,7 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { probeCliHelp, terminateProcessTree } from './detect.mjs';
-import { TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+import { createRunJournal, TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+import { isTransientTransportError, withTransportRetry } from './retry.mjs';
 import { StdioDuplex } from './stdio-duplex.mjs';
 
 function textBlocks(content) {
@@ -28,7 +29,38 @@ export function supportsRpcMode(cliPath, ctx = {}, forceVariable) {
   }
 }
 
-export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = null }) {
+export async function runRpcTurn(options) {
+  let active = options;
+  try {
+    return await withTransportRetry(async (attempt) => {
+      if (attempt > 0) {
+        const previous = active.journal;
+        active = {
+          ...active,
+          journal: createRunJournal({
+            runFile: active.ctx.runFile,
+            sessionId: active.ctx.sessionId,
+            cli: active.runner.id,
+            model: active.ctx.model,
+            sandbox: active.ctx.sandbox || 'workspace-write',
+            timeoutSec: active.ctx.timeoutSec ?? null,
+            threadId: previous.getThreadId(),
+            turnId: previous.getTurnId(),
+            onIdentity: active.ctx.onIdentity,
+          }),
+        };
+      }
+      return runRpcAttempt(active);
+    }, { signal: options.ctx.signal });
+  } catch (error) {
+    if (!(error instanceof TurnInterrupted) && !isRunInterruptRequested(active.journal.directory)) {
+      active.journal.finish('failed', error.message);
+    }
+    throw error;
+  }
+}
+
+async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null }) {
   const token = randomBytes(24).toString('hex');
   let commandSeq = 0;
   let promptSent = false;
@@ -152,9 +184,19 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
     onMalformedLine: (line) => journal.appendDelta('pi-rpc-raw', `${line}\n`),
     onStderr: (chunk) => { stderr += chunk; },
     onError: (error) => finishTerminal(error),
-    formatExitError: ({ code, signal }) => new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`),
+    formatExitError: ({ code, signal }) => {
+      if (code != null && code !== 0 && !stderr.trim()) {
+        return Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' });
+      }
+      return new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`);
+    },
     onClose: ({ code, signal }) => {
-      if (!terminal) finishTerminal(new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`));
+      if (!terminal) {
+        const error = code != null && code !== 0 && !stderr.trim()
+          ? Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' })
+          : new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`);
+        finishTerminal(error);
+      }
     },
   });
   const child = duplex.child;
@@ -244,6 +286,7 @@ export async function runRpcTurn({ runner, ctx, journal, args, childEnv, fork = 
       journal.finish('interrupted', 'Pi turn interrupted.');
       throw new TurnInterrupted('Pi turn interrupted.');
     }
+    if (isTransientTransportError(error)) throw error;
     journal.finish('failed', error.message);
     throw error;
   } finally {

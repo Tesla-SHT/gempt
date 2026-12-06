@@ -71,7 +71,12 @@ export class StdioDuplex {
     });
 
     this.readline = createInterface({ input: this.stdout, crlfDelay: Infinity });
-    this.readline.once('close', () => this._resolveReadlineClosed());
+    this.readline.once('close', () => {
+      if (!this.closed && !this.exited) {
+        this._rejectPending(Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' }));
+      }
+      this._resolveReadlineClosed();
+    });
     this.readline.on('line', (line) => this._handleLine(line, { onMessage, onMalformedLine }));
 
     this.child.once('error', (error) => {
