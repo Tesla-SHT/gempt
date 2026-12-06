@@ -506,7 +506,10 @@ console.log(JSON.stringify({
     routing_policy: { default_tier: 'sonnet', failover_mode: 'paired', pairings: { neon: 'claude/claude-sonnet-4' } },
   }));
 
-  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1' };
+  const poolDir = join(dir, 'oc-pool');
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1', GEMPT_OPENCODE_POOL_DIR: poolDir };
+  const { closeOpenCodePool } = await import('../core/runners/opencode.mjs');
+  t.after(() => closeOpenCodePool({ all: true, env }));
 
   // Turn 1: inspect (read-only -> --permission-mode plan)
   const r1 = await dispatchRun({
@@ -762,7 +765,10 @@ if (sub === 'serve') {
     routing_policy: { default_tier: 'sonnet', failover_mode: 'paired', pairings: { neon: 'deepseek/deepseek-r1' } },
   }));
 
-  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1' };
+  const poolDir = join(dir, 'oc-pool');
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1', GEMPT_OPENCODE_POOL_DIR: poolDir };
+  const { closeOpenCodePool } = await import('../core/runners/opencode.mjs');
+  t.after(() => closeOpenCodePool({ all: true, env }));
 
   // 1. Serve mode + mid-turn steer
   const r1 = await dispatchRun({
@@ -908,7 +914,10 @@ if (sub === 'serve') {
       assert.equal(full.sandbox, 'danger-full-access');
       const cliCall = readCalls().findLast(({ mode }) => mode === 'run');
       assert.ok(!cliCall.args.includes('--agent'));
-      assert.deepEqual(cliCall.ocConfig.permission, { webfetch: 'allow', websearch: 'allow' });
+      assert.equal(cliCall.ocConfig.permission.webfetch, 'allow');
+      assert.equal(cliCall.ocConfig.permission.websearch, 'allow');
+      assert.equal(cliCall.ocConfig.permission.bash, 'allow');
+      assert.equal(cliCall.ocConfig.permission.question, 'deny');
     } finally {
       writeFileSync(configPath, originalConfig);
     }
@@ -1329,7 +1338,10 @@ if (id === 'gemini') {
     execution: { default_cli: 'auto', cli_paths: cliPaths },
     routing_policy: { default_tier: 'sonnet', failover_mode: 'paired' },
   }));
-  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1' };
+  const poolDir = join(dir, 'oc-pool');
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1', GEMPT_OPENCODE_POOL_DIR: poolDir };
+  const { closeOpenCodePool } = await import('../core/runners/opencode.mjs');
+  t.after(() => closeOpenCodePool({ all: true, env }));
   delete env.GEMINI_CLI_HOME;
 
   for (const id of targets) {
@@ -1506,7 +1518,10 @@ console.log(JSON.stringify({
     execution: { default_cli: 'claude', cli_paths: { claude: mockClaudeSwarm } },
     routing_policy: { default_tier: 'sonnet', failover_mode: 'paired' },
   }));
-  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1' };
+  const poolDir = join(dir, 'oc-pool');
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_IPC_DISPATCH: '1', GEMPT_OPENCODE_POOL_DIR: poolDir };
+  const { closeOpenCodePool } = await import('../core/runners/opencode.mjs');
+  t.after(() => closeOpenCodePool({ all: true, env }));
 
   const swarmId = 'sw-claude-e2e';
   const added = await handleSwarmAction({

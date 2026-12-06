@@ -6,6 +6,10 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   buildRunnerBaseEnv,
@@ -87,25 +91,285 @@ function isLocalPidAlive(pid) {
   }
 }
 
-const inspectPermissions = {
-  edit: 'deny', bash: 'deny', write: 'deny', patch: 'deny', webfetch: 'deny',
-  read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
-};
-function permissionsForTurn(sandbox, networkAccess) {
-  const inspect = sandbox === 'read-only' ? inspectPermissions : {};
-  return networkAccess ? { ...inspect, webfetch: 'allow', websearch: 'allow' } : inspect;
+const inspectPermissions = Object.freeze({
+  '*': 'deny', edit: 'deny', bash: 'deny', write: 'deny', patch: 'deny', webfetch: 'deny', websearch: 'deny',
+  external_directory: 'deny', task: 'deny', read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
+  todowrite: 'allow', skill: { '*': 'deny' }, question: 'deny',
+});
+const workspacePermissions = Object.freeze({
+  '*': 'deny', read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
+  edit: 'allow', write: 'allow', patch: 'allow', bash: 'allow', task: 'allow',
+  external_directory: 'deny', webfetch: 'deny', websearch: 'deny', todowrite: 'allow', skill: { '*': 'deny' },
+  question: 'deny', doom_loop: 'ask', lsp: 'deny',
+});
+const fullPermissions = Object.freeze({
+  ...workspacePermissions, '*': 'allow', external_directory: 'allow', webfetch: 'allow', websearch: 'allow',
+  lsp: 'allow',
+});
+
+export function permissionsForTurn(sandbox, networkAccess) {
+  const base = sandbox === 'read-only' ? inspectPermissions : sandbox === 'danger-full-access' ? fullPermissions : workspacePermissions;
+  if (!networkAccess) return base;
+  return Object.fromEntries(Object.entries(base).map(([name, action]) => [name, ['webfetch', 'websearch'].includes(name) ? 'allow' : action]));
 }
 
-// An existing external serve process cannot inherit this turn's OPENCODE_CONFIG_CONTENT.
-function inspectMessageOptions(networkAccess) {
+export function permissionRules(permissions) {
+  const rules = [];
+  for (const [permission, value] of Object.entries(permissions)) {
+    if (typeof value === 'string') {
+      rules.push({ permission, pattern: '*', action: value });
+    } else if (value && typeof value === 'object') {
+      for (const [pattern, action] of Object.entries(value)) {
+        if (typeof action === 'string') rules.push({ permission, pattern, action });
+      }
+    }
+  }
+  return rules;
+}
+
+export function decideOpenCodePermission(request, sandbox = 'workspace-write', networkAccess = false) {
+  const permissions = permissionsForTurn(sandbox, networkAccess);
+  const candidates = [String(request?.permission || ''), String(request?.tool?.callID || '')];
+  for (const permission of candidates) {
+    const raw = permissions[permission];
+    const action = typeof raw === 'string' ? raw : (raw && typeof raw === 'object' ? raw['*'] : undefined);
+    if (typeof action === 'string') {
+      if (action === 'allow') return { reply: 'once', reason: permission + ' allowed by turn policy' };
+      if (action === 'deny') return { reply: 'reject', reason: permission + ' denied by turn policy' };
+    }
+  }
+  return { reply: 'reject', reason: String(request?.permission || request?.tool?.callID || 'unknown tool') + ' requires unsupported interactive approval in headless mode' };
+}
+
+function permissionDescription(request) {
+  const patterns = Array.isArray(request?.patterns) ? request.patterns.filter(Boolean).join(', ') : '';
+  const command = request?.metadata?.command || request?.metadata?.input?.command || request?.tool?.callID;
+  return [request?.permission || 'unknown', patterns, command].filter(Boolean).join(' ');
+}
+
+function openCodePoolDir(env) {
+  const override = String(env?.GEMPT_OPENCODE_POOL_DIR || '').trim();
+  return override || join(env?.XDG_CACHE_HOME || join(env?.HOME || env?.USERPROFILE || homedir(), '.cache'), 'gempt', 'opencode-servers');
+}
+
+function poolPath(fingerprint, env) {
+  return join(openCodePoolDir(env), createHash('sha256').update(fingerprint).digest('hex') + '.json');
+}
+
+function poolEnabled(env) {
+  return String(env?.GEMPT_OPENCODE_POOL || '1').trim() !== '0' && !String(env?.OPENCODE_SERVER_URL || '').trim();
+}
+
+function readPoolRecord(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+}
+
+function writePoolRecord(path, record) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = path + '.' + process.pid + '.' + randomBytes(4).toString('hex');
+  try {
+    writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
+    renameSync(temporary, path);
+  } finally {
+    try { unlinkSync(temporary); } catch {}
+  }
+}
+
+function removePoolRecord(path) {
+  try { unlinkSync(path); } catch {}
+}
+
+function stopPoolServer(entry, path, child) {
+  if (path && entry?.pid && entry.pid !== child?.pid) {
+    try { process.kill(-entry.pid, 'SIGTERM'); } catch {}
+    try { process.kill(entry.pid, 'SIGTERM'); } catch {}
+  }
+  if (child) terminateProcessTree(child);
+  if (path && readPoolRecord(path)?.pid === entry?.pid) removePoolRecord(path);
+}
+
+async function healthyOpenCode(baseUrl, headers, signal) {
+  try {
+    const response = await fetch(baseUrl + '/global/health', { headers, signal });
+    if (!response.ok) { await response.body?.cancel(); return false; }
+    const body = await response.json();
+    return body?.healthy === true;
+  } catch { return false; }
+}
+
+const livePoolChildren = new Map();
+
+function poolEnvSignature(env = {}) {
+  const relevant = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (
+      key === 'HOME'
+      || key === 'USERPROFILE'
+      || key.startsWith('XDG_')
+      || key.startsWith('OPENCODE_')
+      || key.startsWith('MOCK_')
+      || /^(?:HTTP|HTTPS|NO)_PROXY$/i.test(key)
+    ) {
+      relevant[key] = String(value);
+    }
+  }
+  return Object.keys(relevant).sort().map((key) => [key, relevant[key]]);
+}
+
+async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) {
+  void reapOpenCodePool(childEnv).catch(() => {});
+  const fingerprint = createHash('sha256').update(JSON.stringify({
+    binary: resolve(cliPath),
+    cwd: resolve(cwd),
+    config: JSON.parse(configContent),
+    env: poolEnvSignature(childEnv),
+  })).digest('hex');
+  const path = poolPath(fingerprint, childEnv);
+  const reuse = async () => {
+    const entry = readPoolRecord(path);
+    if (!entry || entry.fingerprint !== fingerprint || !entry.base_url || !entry.pid) return null;
+    if (!isLocalPidAlive(entry.pid)) { removePoolRecord(path); return null; }
+    const headers = entry.password ? { authorization: 'Basic ' + Buffer.from('opencode:' + entry.password).toString('base64') } : {};
+    if (!await healthyOpenCode(entry.base_url, headers, AbortSignal.timeout(1000))) {
+      stopPoolServer(entry, path);
+      return null;
+    }
+    const acquired = { ...entry, fingerprint, headers, child: livePoolChildren.get(entry.pid) || null };
+    acquired.last_used_at = Date.now();
+    writePoolRecord(path, { ...entry, last_used_at: acquired.last_used_at });
+    return acquired;
+  };
+  const reused = await reuse();
+  if (reused) {
+    return {
+      ...reused,
+      reused: true,
+      invalidate() {
+        const current = readPoolRecord(path);
+        if (current?.pid === reused.pid) removePoolRecord(path);
+      },
+      release() {
+        const current = readPoolRecord(path);
+        if (current?.pid === reused.pid) writePoolRecord(path, { ...current, last_used_at: Date.now() });
+      },
+    };
+  }
+
+  const port = await pickFreePort();
+  const baseUrl = 'http://127.0.0.1:' + port;
+  const password = String(childEnv.OPENCODE_SERVER_PASSWORD || '').trim();
+  const invocation = resolveExecutableInvocation(cliPath, { env: childEnv });
+  const child = spawn(invocation.command, invocation.buildArgs(['serve', '--hostname', '127.0.0.1', '--port', String(port)]), {
+    cwd, env: childEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore'], ...invocation.options,
+  });
+  const entry = {
+    fingerprint,
+    pid: child.pid,
+    owner_pid: process.pid,
+    base_url: baseUrl,
+    password,
+    last_used_at: Date.now(),
+    version: 1,
+  };
+  livePoolChildren.set(child.pid, child);
+  child.once('exit', () => {
+    livePoolChildren.delete(child.pid);
+    const current = readPoolRecord(path);
+    if (current?.pid === child.pid) removePoolRecord(path);
+  });
+  writePoolRecord(path, entry);
+  const headers = password ? { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') } : {};
+  const startupMs = Number(childEnv.GEMPT_OPENCODE_STARTUP_MS) || 12000;
+  const ready = await waitForOpenCodeServer(baseUrl, child, startupMs, headers);
+  if (!ready) {
+    livePoolChildren.delete(child.pid);
+    stopPoolServer(entry, path, child);
+    return null;
+  }
+  child.unref();
+  const acquired = { ...entry, fingerprint, headers, child };
+  return {
+    ...acquired,
+    reused: false,
+    invalidate() {
+      const current = readPoolRecord(path);
+      if (current?.pid === acquired.pid) removePoolRecord(path);
+    },
+    release() {
+      const current = readPoolRecord(path);
+      if (current?.pid === acquired.pid) writePoolRecord(path, { ...current, last_used_at: Date.now() });
+    },
+  };
+}
+
+async function reapOpenCodePool(env = process.env) {
+  if (!poolEnabled(env)) return;
+  const directory = openCodePoolDir(env);
+  let names;
+  try { names = readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const path = join(directory, name);
+    const entry = readPoolRecord(path);
+    if (!entry?.pid) { removePoolRecord(path); continue; }
+    const idleMs = Date.now() - Number(entry.last_used_at || 0);
+    if (!isLocalPidAlive(entry.pid)) { removePoolRecord(path); continue; }
+    if (idleMs > Math.max(1000, Number(env.GEMPT_OPENCODE_POOL_IDLE_MS) || 300000)) {
+      stopPoolServer(entry, path);
+      await new Promise((resolveStop) => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolveStop(undefined); } };
+        const timer = setTimeout(finish, 1000);
+        childAlive(entry.pid, () => { clearTimeout(timer); finish(); });
+      });
+    }
+  }
+}
+
+function childAlive(pid, callback) {
+  const timer = setInterval(() => { if (!isLocalPidAlive(pid)) { clearInterval(timer); callback(); } }, 50);
+  timer.unref();
+}
+
+const reaperTimers = new Set();
+function schedulePoolReaper(env) {
+  if (reaperTimers.size) return;
+  const timer = setInterval(() => { void reapOpenCodePool(env).catch(() => {}); }, Math.max(1000, Number(env.GEMPT_OPENCODE_POOL_REAPER_MS) || 30000));
+  timer.unref();
+  reaperTimers.add(timer);
+  if (reaperTimers.size === 1) process.once('exit', () => { for (const entry of reaperTimers) clearInterval(entry); });
+}
+
+export async function closeOpenCodePool({ all = false, env = process.env } = {}) {
+  const directory = openCodePoolDir(env);
+  let names;
+  try { names = await (await import('node:fs/promises')).readdir(directory); } catch { return; }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const path = join(directory, name);
+    const entry = readPoolRecord(path);
+    if (!entry?.pid || (!all && entry.owner_pid !== process.pid)) continue;
+    stopPoolServer(entry, path);
+  }
+}
+
+export async function openCodePoolDiagnostics(env = process.env) {
+  const directory = openCodePoolDir(env);
+  let entries = [];
+  try { entries = readdirSync(directory).filter((name) => name.endsWith('.json')).map((name) => readPoolRecord(join(directory, name))).filter(Boolean); } catch {}
+  return entries;
+}
+
+export function inspectMessageOptions(networkAccess) {
   const permissions = permissionsForTurn('read-only', networkAccess);
   return { agent: 'plan', tools: Object.fromEntries(Object.entries(permissions).map(([name, action]) => [name, action === 'allow'])) };
 }
 
-function buildOpenCodeConfigContent({ gatewayUrl, apiKey, model, swarmId, swarmAgent, sessionsDir, configPath, env, sandbox, networkAccess }) {
+export function buildOpenCodeConfigContent({ gatewayUrl, apiKey, model, swarmId, swarmAgent, sessionsDir, configPath, env, sandbox, networkAccess }) {
   const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
   const config = {};
-  if (sandbox === 'read-only' || networkAccess) config.permission = permissionsForTurn(sandbox, networkAccess);
+  config.permission = permissionsForTurn(sandbox, networkAccess);
   if (cleanGateway) {
     const modelId = model || 'codex/gpt-6.2-sol';
     config.provider = {
@@ -139,7 +403,7 @@ function extractPartsText(parts) {
     .trim();
 }
 
-async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000) {
+async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000, headers = {}) {
   const deadline = Date.now() + startupMs;
   let exited = false;
   const onExit = () => { exited = true; };
@@ -150,7 +414,7 @@ async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000) {
       for (const path of ['/global/health', '/health', '/session']) {
         if (exited) return false;
         try {
-          const res = await fetch(`${baseUrl}${path}`, { signal: AbortSignal.timeout(600) });
+          const res = await fetch(`${baseUrl}${path}`, { headers, signal: AbortSignal.timeout(600) });
           await res.body?.cancel();
           if (res.ok) return !exited;
         } catch { /* retry */ }
@@ -164,13 +428,13 @@ async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000) {
   }
 }
 
-async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle, onError }) {
+async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle, onError, headers = {}, onPermission, sandbox, networkAccess = false }) {
   const endpoints = ['/event', '/global/event'];
   let res = null;
   for (const ep of endpoints) {
     try {
       const candidate = await requestOpenCode(`${baseUrl}${ep}`, {
-        headers: { Accept: 'text/event-stream' },
+        headers: { ...headers, Accept: 'text/event-stream' },
         signal,
       });
       if (candidate.ok && candidate.body) {
@@ -225,6 +489,22 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
       if (props.info.tokens) journal.recordUsage(props.info.tokens, props.info.id);
     } else if (type === 'session.idle' || (type === 'session.status' && props?.status?.type === 'idle')) {
       onIdle?.();
+    } else if (type === 'permission.asked' || type === 'permission.v2.asked') {
+      const request = props?.request && typeof props.request === 'object' ? props.request : props;
+      if (request?.id) {
+        const decision = decideOpenCodePermission(request, sandbox, networkAccess);
+        journal.appendDelta('permission-' + request.id, 'Permission ' + decision.reply + ': ' + permissionDescription(request) + ' (' + decision.reason + ')\n');
+        void Promise.resolve(onPermission?.(request, decision)).catch((error) => onError?.(error));
+      }
+    } else if (type === 'permission.replied' || type === 'permission.v2.replied') {
+      if (props?.requestID || props?.permissionID) journal.appendDelta('permission-replied', 'Permission ' + (props.requestID || props.permissionID) + ': ' + (props.reply || props.decision || 'replied') + '\n');
+    } else if (type === 'question.asked' || type === 'question.v2.asked') {
+      const request = props?.request && typeof props.request === 'object' ? props.request : props;
+      if (request?.id) {
+        const questions = Array.isArray(request.questions) ? request.questions.map((q) => q.question).filter(Boolean).join('; ') : 'assistant question';
+        journal.appendDelta('question-' + request.id, 'Question rejected (headless): ' + questions + '\n');
+        void Promise.resolve(onPermission?.(request, { reply: 'reject', reason: 'interactive questions are disabled in headless mode', question: true })).catch((error) => onError?.(error));
+      }
     } else if (type === 'session.error') {
       const detail = String(props?.error?.data?.message || props?.error?.message || props?.error?.name || 'OpenCode session error.');
       onError?.(props?.error?.name === 'MessageAbortedError' ? new TurnInterrupted(detail) : new Error(detail));
@@ -245,44 +525,72 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
   }
 }
 
-async function runViaServe({ cliPath, ctx, journal, childEnv }) {
+async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
   const externalUrl = String(ctx.env?.OPENCODE_SERVER_URL || '').trim().replace(/\/+$/, '');
   let baseUrl = externalUrl;
   let serverChild = null;
+  let pooledServer = null;
+  const password = String(childEnv.OPENCODE_SERVER_PASSWORD || '').trim();
+  const headers = password ? { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') } : {};
 
   if (!baseUrl) {
-    const port = await pickFreePort();
-    baseUrl = `http://127.0.0.1:${port}`;
-    const invocation = resolveExecutableInvocation(cliPath, { env: ctx.env });
-    const args = ['serve', '--hostname', '127.0.0.1', '--port', String(port)];
-    serverChild = spawn(invocation.command, invocation.buildArgs(args), {
-      cwd: ctx.cwd,
-      env: childEnv,
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'ignore', 'pipe'],
-      ...invocation.options,
-    });
-    journal.setRunnerPid(serverChild.pid);
-    const ready = await waitForOpenCodeServer(baseUrl, serverChild, Number(ctx.env?.GEMPT_OPENCODE_STARTUP_MS) || 5000);
-    if (!ready) {
-      terminateProcessTree(serverChild);
-      return { fallback: true };
+    if (poolEnabled(childEnv)) {
+      pooledServer = await acquireOpenCodeServer({ cliPath, cwd: ctx.cwd, childEnv, configContent });
+      if (pooledServer) {
+        baseUrl = pooledServer.base_url;
+        Object.assign(headers, pooledServer.headers);
+      }
+    }
+    if (!baseUrl) {
+      const port = await pickFreePort();
+      baseUrl = `http://127.0.0.1:${port}`;
+      const invocation = resolveExecutableInvocation(cliPath, { env: childEnv });
+      const args = ['serve', '--hostname', '127.0.0.1', '--port', String(port)];
+      serverChild = spawn(invocation.command, invocation.buildArgs(args), {
+        cwd: ctx.cwd,
+        env: childEnv,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'ignore', 'pipe'],
+        ...invocation.options,
+      });
+      serverChild.stderr?.resume();
+      journal.setRunnerPid(serverChild.pid);
+      const ready = await waitForOpenCodeServer(baseUrl, serverChild, Number(childEnv.GEMPT_OPENCODE_STARTUP_MS) || 12000, headers);
+      if (!ready) {
+        terminateProcessTree(serverChild);
+        return { fallback: true };
+      }
     }
   }
+
 
   const abortController = new AbortController();
   const timeoutTimer = scheduleTimeout(() => {
     abortController.abort(new Error(`OpenCode turn timed out after ${ctx.timeoutSec}s.`));
   }, ctx.timeoutSec);
-  const onServerExit = (code, signal) => abortController.abort(
-    new Error(`OpenCode serve exited unexpectedly (${(signal || code) ?? 'unknown'}).`),
-  );
-  if (serverChild) {
-    serverChild.once('exit', onServerExit);
-    if (serverChild.exitCode !== null || serverChild.signalCode !== null) {
-      onServerExit(serverChild.exitCode, serverChild.signalCode);
+  const onServerExit = (code, signal) => {
+    pooledServer?.invalidate?.();
+    abortController.abort(
+      new Error(`OpenCode serve exited unexpectedly (${(signal || code) ?? 'unknown'}).`),
+    );
+  };
+  const watchedChild = serverChild || pooledServer?.child || null;
+  let pooledPidWatch = null;
+  if (watchedChild) {
+    watchedChild.once('exit', onServerExit);
+    if (watchedChild.exitCode !== null || watchedChild.signalCode !== null) {
+      onServerExit(watchedChild.exitCode, watchedChild.signalCode);
     }
+  } else if (pooledServer?.pid) {
+    pooledPidWatch = setInterval(() => {
+      if (!isLocalPidAlive(pooledServer.pid)) {
+        clearInterval(pooledPidWatch);
+        pooledPidWatch = null;
+        onServerExit(null, 'exited');
+      }
+    }, 250);
+    pooledPidWatch.unref();
   }
 
   let messageInFlight = false;
@@ -290,7 +598,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     const inspect = ctx.sandbox === 'read-only';
     const agent = inspect ? { agent: 'plan' } : {};
     const meta = journal.setRuntimeMeta({
-      transport: 'serve', appliedEffort: ctx.effort || null,
+      transport: 'serve', serverPoolReused: Boolean(pooledServer?.reused), serverPoolPid: pooledServer?.pid || null, appliedEffort: ctx.effort || null,
       appliedReadOnly: inspect ? 'permission_deny' : null, forkMode: journal.record.fork_mode ?? null,
       runtimeCapabilities: { ...opencodeRunner.capabilities },
     });
@@ -298,8 +606,8 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     let prompt = ctx.prompt;
     if (ctx.nativeFork?.id) {
       const parent = ctx.nativeFork.id;
-      const childId = await fetch(`${baseUrl}/session/${encodeURIComponent(parent)}/fork`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      const childId = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(parent)}/fork`, {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
       }).then(async (res) => {
         if (res.ok) return (await res.json()).id;
@@ -316,7 +624,8 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       await ctx.onForkMode?.(meta.forkMode);
     } else if (ocSessionId) {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const check = await fetch(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}`, {
+        const check = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}`, {
+          headers,
           signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(2000)]),
         }).catch(() => null);
         await check?.body?.cancel();
@@ -334,13 +643,12 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       }
     }
     if (!ocSessionId) {
-      const createRes = await fetch(`${baseUrl}/session`, {
+      const createRes = await requestOpenCode(`${baseUrl}/session`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({
           title: ctx.sessionId || 'gempt-opencode', ...agent,
-          ...(inspect || ctx.networkAccess ? { permission: Object.entries(permissionsForTurn(ctx.sandbox, ctx.networkAccess))
-            .map(([permission, action]) => ({ permission, pattern: '*', action })) } : {}),
+          permission: permissionRules(permissionsForTurn(ctx.sandbox, ctx.networkAccess)),
         }),
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
       });
@@ -358,8 +666,15 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     // OpenCode sorts native IDs by a six-byte timestamp/sequence prefix.
     const prefix = BigInt.asUintN(48, BigInt(Date.now()) << 12n).toString(16).padStart(12, '0');
     const messageId = 'msg_' + prefix + randomBytes(7).toString('hex');
-    journal.setIdentity(ocSessionId, undefined, { server_url: baseUrl, session_id: ocSessionId,
-      message_id: messageId, message_started_at: Date.now(), ...(ctx.networkAccess && { network_access: true }) });
+    journal.setIdentity(ocSessionId, undefined, {
+      server_url: baseUrl,
+      session_id: ocSessionId,
+      message_id: messageId,
+      message_started_at: Date.now(),
+      ...(pooledServer ? { pooled_server: true, server_pool_pid: pooledServer.pid } : {}),
+      ...(headers.authorization ? { auth_header: headers.authorization } : {}),
+      ...(ctx.networkAccess && { network_access: true }),
+    });
 
     let resolveIdle;
     let rejectStream;
@@ -381,8 +696,37 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       sessionId: ocSessionId,
       journal,
       signal: abortController.signal,
+      headers,
+      sandbox: ctx.sandbox,
+      networkAccess: Boolean(ctx.networkAccess),
       onIdle: resolveIdle,
       onError: rejectStream,
+      onPermission: async (request, decision) => {
+        const requestId = encodeURIComponent(request.id);
+        const endpoints = decision.question
+          ? [
+            ['/question/' + requestId + '/reject', {}],
+            ['/permission/' + requestId, { reply: 'reject', message: decision.reason }],
+          ]
+          : [
+            ['/permission/' + requestId, { reply: decision.reply, ...(decision.reply === 'reject' ? { message: decision.reason } : {}) }],
+            ['/session/' + encodeURIComponent(request.sessionID || ocSessionId) + '/permissions/' + requestId, { response: decision.reply }],
+          ];
+        let lastError;
+        for (const [endpoint, payload] of endpoints) {
+          try {
+            const response = await requestOpenCode(baseUrl + endpoint, {
+              method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+              body: JSON.stringify(payload), signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
+            });
+            await response.body?.cancel();
+            if (response.ok) return;
+            lastError = new Error('OpenCode permission reply failed (' + response.status + ').');
+            if (response.status < 500 && response.status !== 404) break;
+          } catch (error) { lastError = error; }
+        }
+        throw lastError || new Error('OpenCode permission reply failed.');
+      },
     }).then(
       () => new Error('OpenCode SSE stream closed before session idle.'),
       (cause) => new Error('OpenCode SSE stream disconnected before session idle.', { cause }),
@@ -399,7 +743,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
       messageInFlight = true;
       const msgRes = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(messagePayload),
         signal: abortController.signal,
       });
@@ -482,9 +826,11 @@ async function runViaServe({ cliPath, ctx, journal, childEnv }) {
     throw err;
   } finally {
     timeoutTimer?.();
-    serverChild?.off('exit', onServerExit);
+    if (pooledPidWatch) clearInterval(pooledPidWatch);
+    watchedChild?.off('exit', onServerExit);
     abortController.abort();
     if (serverChild) terminateProcessTree(serverChild);
+    pooledServer?.release();
   }
 }
 
@@ -524,6 +870,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
 
   let timedOut = false;
   let stderr = '';
+  let structuredError = '';
   let msgSeq = 0;
   let started = false;
   let childSessionId;
@@ -545,6 +892,12 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
       if (typeof sid === 'string' && sid.trim() && sid.trim() !== fork?.id) {
         childSessionId = sid.trim();
         journal.setIdentity(childSessionId);
+      }
+      if (ev.type === 'error') {
+        const error = ev.error && typeof ev.error === 'object' ? ev.error : {};
+        const detail = String(error.data?.message || error.message || ev.message || error.name || ev.data?.message || 'OpenCode structured error.');
+        structuredError = [error.name, detail].filter(Boolean).filter((value, index, list) => list.indexOf(value) === index).join(': ');
+        journal.appendDelta('oc-run-error', structuredError + '\n');
       }
       if (ev.type && !['error', 'system', 'init', 'session'].includes(ev.type)) started = true;
       if (ev.delta || ev.text) started = true;
@@ -606,7 +959,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
     await ctx.onForkMode?.(meta.forkMode);
   }
   if (exitResult.code !== 0) {
-    const detail = stderr.trim() || `OpenCode exited with code ${exitResult.code ?? exitResult.signal}`;
+    const detail = structuredError || stderr.trim() || `OpenCode exited with code ${exitResult.code ?? exitResult.signal}`;
     journal.finish('failed', detail);
     throw new Error(detail);
   }
@@ -715,7 +1068,8 @@ export const opencodeRunner = {
 
     const preferRunOnly = String(ctx.env?.GEMPT_OPENCODE_FORCE_RUN || '').trim() === '1';
     if (!preferRunOnly) {
-      const served = await runViaServe({ cliPath: ctx.cliPath, ctx, journal, childEnv });
+      schedulePoolReaper(childEnv);
+      const served = await runViaServe({ cliPath: ctx.cliPath, ctx, journal, childEnv, configContent });
       if (!served.fallback) return served.result;
     }
     return runViaCliFallback({ cliPath: ctx.cliPath, ctx, journal, childEnv });
@@ -732,7 +1086,8 @@ export const opencodeRunner = {
     const sessionId = record.runner_session_id || record.runner_meta.session_id;
     const turnId = record.turn_id || record.progress?.turn_id;
     const signal = AbortSignal.timeout(3000);
-    const get = (path) => (opts.fetch || fetch)(baseUrl.replace(/\/+$/, '') + path, { signal });
+    const authHeaders = record.runner_meta?.auth_header ? { authorization: record.runner_meta.auth_header } : {};
+    const get = (path) => (opts.fetch || fetch)(baseUrl.replace(/\/+$/, '') + path, { headers: authHeaders, signal });
     try {
       const statusResponse = await get('/session/status');
       if (!statusResponse.ok) {
@@ -794,7 +1149,10 @@ export const opencodeRunner = {
       try {
         const res = await fetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            ...(record.runner_meta?.auth_header ? { authorization: record.runner_meta.auth_header } : {}),
+          },
           body: JSON.stringify({
             ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions(record.runner_meta?.network_access) : {}),
             ...(record.applied_effort ? { variant: record.applied_effort } : {}),
@@ -819,7 +1177,9 @@ export const opencodeRunner = {
     const unconfirmed = Boolean(record.remote_turn_unconfirmed);
     const serverUrl = record?.server_url || record?.runner_meta?.server_url;
     const ocSessionId = record?.runner_session_id || record?.runner_meta?.session_id;
-    const external = Boolean(serverUrl && !record.runner_pid);
+    const pooled = Boolean(record?.runner_meta?.pooled_server);
+    const external = Boolean(serverUrl && !record.runner_pid && !pooled);
+    const authHeaders = record?.runner_meta?.auth_header ? { authorization: record.runner_meta.auth_header } : {};
     if (!unconfirmed && !external && runDir) markRunInterruptRequested(runDir);
     const receipt = { ok: true, run_id: record.run_id, session_id: record.session_id, cli: this.id };
     const settleTerminal = async (evidence) => {
@@ -846,6 +1206,7 @@ export const opencodeRunner = {
       try {
         const res = await fetch(`${serverUrl}/session/${encodeURIComponent(ocSessionId)}/abort`, {
           method: 'POST',
+          headers: authHeaders,
           signal: AbortSignal.timeout(3000),
         });
         await res.body?.cancel();
@@ -859,7 +1220,7 @@ export const opencodeRunner = {
       const terminal = await settleTerminal(await this.probeTurn(record));
       return { ...receipt, cleared_unconfirmed: terminal && Boolean(settleTurn) };
     }
-    if (record.runner_pid || !serverUrl) terminateProcessTree(record.runner_pid || record.pid);
+    if (!pooled && (record.runner_pid || !serverUrl)) terminateProcessTree(record.runner_pid || record.pid);
     return receipt;
   },
 };

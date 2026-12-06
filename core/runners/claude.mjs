@@ -122,6 +122,9 @@ export const claudeRunner = {
     if (model) args.push('--model', model);
     const level = String(ctx.effort || '').toLowerCase();
     const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
+    const partialMessages = supports(/--include-partial-messages\b/);
+    if (partialMessages) args.push('--include-partial-messages');
+    const strictMcp = String(env.GEMPT_CLAUDE_INHERIT_MCP || '0').trim() !== '1' && supports(/--strict-mcp-config\b/);
     const canSetEffort = supports(/--effort\b/);
     const appliedEffort = canSetEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(level) ? level : null;
     if (appliedEffort) args.push('--effort', appliedEffort);
@@ -134,6 +137,8 @@ export const claudeRunner = {
       forkMode: journal.record.fork_mode ?? null,
       runtimeCapabilities: {
         ...this.capabilities, persistent: duplex, steer: duplex, effort: canSetEffort, fork: canFork,
+        ...(partialMessages ? { partialMessages: true } : {}),
+        ...(strictMcp ? { strictMcp: true } : {}),
       },
     });
     if (ctx.nativeFork && !fork) {
@@ -157,7 +162,10 @@ export const claudeRunner = {
       configPath,
       env,
     });
-    if (mcpConfigPath) {
+    if (strictMcp) {
+      args.push('--strict-mcp-config', '--mcp-config', mcpConfigPath || '{"mcpServers":{}}');
+      if (mcpConfigPath) args.push('--allowedTools', 'mcp__gempt_board__*');
+    } else if (mcpConfigPath) {
       args.push('--mcp-config', mcpConfigPath, '--allowedTools', 'mcp__gempt_board__*');
     }
 
@@ -224,6 +232,9 @@ export const claudeRunner = {
     let transport;
     let timer;
     const toolNames = new Map();
+    let activeStreamMessageId = null;
+    let activeStreamHadText = false;
+    let fallbackMessageSequence = 0;
 
     const handleEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
@@ -238,12 +249,33 @@ export const claudeRunner = {
         if (id !== fork?.id) journal.setIdentity(id);
       }
       if (ev.type === 'assistant' || ev.type === 'stream_event' || ev.type === 'user') assistantStarted = true;
+      if (ev.type === 'stream_event' && ev.event?.type === 'message_start') {
+        const startedId = ev.event.message?.id || ev.message?.id;
+        activeStreamMessageId = startedId ? String(startedId) : `claude-stream-${++fallbackMessageSequence}`;
+        activeStreamHadText = false;
+        return;
+      }
+      if (ev.type === 'stream_event' && ev.event?.type === 'content_block_start') {
+        const block = ev.event.content_block;
+        if (block?.type === 'tool_use') {
+          const toolId = String(block.id || `tool-${++msgCounter}`);
+          toolNames.set(toolId, String(block.name || ''));
+        }
+        return;
+      }
       if (ev.type === 'stream_event' && ev.event?.type === 'content_block_delta') {
         const delta = ev.event.delta;
+        const explicitId = ev.event.message?.id || ev.message?.id;
+        if (explicitId) activeStreamMessageId = String(explicitId);
+        if (!activeStreamMessageId) activeStreamMessageId = `claude-stream-${++fallbackMessageSequence}`;
         if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
-          journal.appendDelta('claude-stream', delta.text);
+          activeStreamHadText = true;
+          journal.appendDelta(activeStreamMessageId, delta.text);
         } else if (delta?.type === 'thinking_delta') {
-          journal.recordReasoning(`reason-${++msgCounter}`, delta.thinking);
+          journal.recordReasoning(`reason-${activeStreamMessageId}`, delta.thinking || '');
+        } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
+          // Keep heartbeat fresh during long tool input streaming without polluting assistant text.
+          journal.save(false);
         }
         return;
       }
@@ -271,8 +303,13 @@ export const claudeRunner = {
         }
         const joined = textParts.join('\n').trim();
         if (joined) {
-          journal.completeMessage(ev.message.id || `claude-msg-${++msgCounter}`, joined);
+          const messageId = activeStreamHadText && activeStreamMessageId
+            ? activeStreamMessageId
+            : String(ev.message.id || `claude-msg-${++msgCounter}`);
+          journal.completeMessage(messageId, joined);
         }
+        activeStreamMessageId = null;
+        activeStreamHadText = false;
         if (ev.message.usage) journal.recordUsage(ev.message.usage, ev.message.id);
         return;
       }

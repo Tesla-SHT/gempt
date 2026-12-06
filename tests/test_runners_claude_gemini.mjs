@@ -45,7 +45,7 @@ test('Claude duplex sends and steers exact NDJSON, then closes its control serve
     const rl = createInterface({ input: process.stdin });
     if (process.argv.includes('--help')) { console.log('--input-format --effort --resume --fork-session'); process.exit(0); }
     console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'duplex-session' }));
-    console.log(JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'started' }] } }));
+    console.log(JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'started' }] }, session_id: 'duplex-session' }));
     let count = 0;
     for await (const line of rl) {
       appendFileSync(${JSON.stringify(capture)}, line + '\\n');
