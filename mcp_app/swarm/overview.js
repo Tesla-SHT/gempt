@@ -24,7 +24,7 @@ export function isOverviewWorkerActive(worker = {}) {
   return ["working", "waiting_reply"].includes(workerVisualState(worker));
 }
 
-function workerTimeMs(value) {
+export function workerTimeMs(value) {
   if (typeof value === "number") return value < 1e12 ? value * 1000 : value;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : 0;

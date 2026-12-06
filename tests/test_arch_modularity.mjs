@@ -11,6 +11,8 @@ const budgets = [
   ['magpie_plugin/ui/app.js', 1_000],
   ['mcp_app/swarm-ui.js', 950],
   ['magpie_plugin/lib/tools.mjs', 650],
+  ['magpie_plugin/ui/modules/console-controller.js', 1_000],
+  ['mcp_app/swarm/swarm-controller.js', 950],
 ];
 
 function lineCount(path) {
