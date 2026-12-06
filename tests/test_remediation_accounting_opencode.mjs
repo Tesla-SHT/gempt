@@ -19,9 +19,9 @@ function temporaryDirectory(t) {
   return directory;
 }
 
-test('subordinate receipts count non-Gemini models as fresh GPT tokens without changing classification', () => {
-  assert.equal(classifyRatioModel('stepthesis/step-5'), 'other');
-  assert.equal(classifyRatioModel('claude/claude-sonnet-4'), 'other');
+test('subordinate receipts count non-Gemini models as fresh GPT tokens', () => {
+  assert.equal(classifyRatioModel('stepthesis/step-5'), 'gpt');
+  assert.equal(classifyRatioModel('claude/claude-sonnet-4'), 'gpt');
   assert.equal(classifyRatioModel('gemini/gemini-2.5-pro'), 'gemini');
   assert.equal(classifyRatioModel('', 'antigravity'), 'gemini');
   for (const model of ['stepthesis/step-5', 'westlake-a/deepseek-flash', 'claude/claude-sonnet-4', 'bigmodel/glm-5']) {
@@ -32,7 +32,7 @@ test('subordinate receipts count non-Gemini models as fresh GPT tokens without c
   const tokens = { gpt: 0, gemini: 0 };
   addReceipt(tokens, 'gemini/gemini-2.5-pro', '', usage, { defaultFamily: 'gpt' });
   addReceipt(tokens, 'unknown/model', '', usage);
-  assert.deepEqual(tokens, { gpt: 0, gemini: 85 });
+  assert.deepEqual(tokens, { gpt: 85, gemini: 85 });
 });
 
 test('run receipt summaries retain uncached subordinate usage', () => {

@@ -26,7 +26,7 @@ export function classifyRatioModel(model, provider = '') {
   const source = String(provider || '').trim().toLowerCase();
   if (name.includes('gpt') || name.startsWith('codex/') || name.startsWith('openai/') || ['codex', 'openai'].includes(source)) return 'gpt';
   if (name.includes('gemini') || ['gemini', 'google', 'vertex', 'antigravity'].includes(source)) return 'gemini';
-  return 'other';
+  return name || source ? 'gpt' : 'other';
 }
 
 export function addReceipt(tokens, model, provider, raw, { defaultFamily } = {}) {
