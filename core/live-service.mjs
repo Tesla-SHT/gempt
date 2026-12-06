@@ -1,13 +1,13 @@
 import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
 import { visitJournal } from './run-journal.mjs';
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listConsultSessions, workspaceName } from '../magpie_plugin/lib/activity.mjs';
 import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
-import { ACTIVE_STATES, interruptRun, readRun, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
+import { ACTIVE_STATES, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
@@ -19,6 +19,31 @@ const text = (value, limit) => typeof value === 'string' ? Array.from(value.slic
 const number = (value) => typeof value === 'number' && Math.abs(value) <= 1e18 ? value : null;
 const jsonSize = (value) => Buffer.byteLength(JSON.stringify(value));
 const firstObject = (...values) => values.map(object).find((value) => Object.keys(value).length) || {};
+const RUN_STATE_CACHE_LIMIT = 1024;
+const runStateCache = new Map();
+
+export function readRunCached(runId, sessionsDir, { stat, readonly = false, allowLegacyId = false } = {}) {
+  const path = join(runDirectory(runId, sessionsDir), 'state.json');
+  stat ??= statSync(path, { throwIfNoEntry: false });
+  const version = stat && `${stat.mtimeMs}:${stat.size}`;
+  const cached = runStateCache.get(path);
+  if (version && cached?.version === version) {
+    runStateCache.delete(path);
+    runStateCache.set(path, cached);
+    const record = readonly ? { ...cached.record } : structuredClone(cached.record);
+    const state = record.state;
+    const unconfirmed = record.remote_turn_unconfirmed;
+    reconcileRunState(record, () => stat.mtimeMs, true);
+    if (record.state === state && record.remote_turn_unconfirmed === unconfirmed) return record;
+  }
+  const record = readRun(runId, sessionsDir, { stat, readonly, allowLegacyId });
+  if (version) {
+    runStateCache.delete(path);
+    if (runStateCache.size >= RUN_STATE_CACHE_LIMIT) runStateCache.delete(runStateCache.keys().next().value);
+    runStateCache.set(path, { version, record: structuredClone(record) });
+  }
+  return record;
+}
 
 function timestamp(value) {
   if (typeof value !== 'string') return number(value);
@@ -106,7 +131,7 @@ function recordBoundAcrossWorkspaces(record, conversationId) {
 }
 
 function workspaceRun(id, options) {
-  const record = readRun(id, options.sessionsDir);
+  const record = readRunCached(id, options.sessionsDir);
   const roots = workspaceScope(options);
   if (!recordInWorkspace(record, roots) && !recordBoundAcrossWorkspaces(record, options.conversationId)) {
     throw Object.assign(new Error('Run outside host workspace'), { status: 403 });
@@ -129,7 +154,7 @@ export function scopedRunRecords(args, options) {
   const items = [];
   for (const { id, stat } of stateEntries(sessionsDir)) {
     try {
-      const record = readRun(id, sessionsDir, { stat, readonly: true });
+      const record = readRunCached(id, sessionsDir, { stat, readonly: true });
       if (!inScope(record)) continue;
       const matches = Boolean(bound && record.host_conversation_id === bound);
       if (matches) sessionCount++;
@@ -481,7 +506,7 @@ export async function runLiveOperation(operation, args, options) {
     const data = await listRuns(args, options);
     let record;
     if (args.run_id) {
-      try { record = readRun(args.run_id, options.sessionsDir); } catch (error) {
+      try { record = readRunCached(args.run_id, options.sessionsDir); } catch (error) {
         if (error.status !== 404) throw error;
       }
       const sidecarConversation = data.scope === 'session' && data.bound_conversation_id === options.conversationId

@@ -6,8 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { readHostContext } from './host-context.mjs';
 import { cacheHitRatio } from './token-usage.mjs';
-import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMemberActivity, runSummary } from './live-service.mjs';
-import { interruptRun, readRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
+import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMemberActivity, readRunCached, runSummary } from './live-service.mjs';
+import { interruptRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
@@ -118,16 +118,76 @@ export function countRosterStates(roster) {
   };
   for (const worker of roster || []) {
     counts.total += 1;
-    const state = worker?.state;
-    if (state === 'working') counts.working += 1;
-    else if (state === 'waiting') counts.waiting += 1;
+    const state = worker?.status ?? worker?.state;
+    if (state === 'working' || state === 'queued') counts.working += 1;
+    else if (state === 'waiting' || state === 'finished') counts.waiting += 1;
     else if (state === 'waiting_reply') counts.waiting_reply += 1;
-    else if (state === 'stopped') counts.stopped += 1;
     else if (state === 'killed') counts.killed += 1;
+    else if (['stopped', 'failed', 'cancelled'].includes(state)) counts.stopped += 1;
   }
   counts.visible = counts.total - counts.killed;
   counts.active = counts.working + counts.waiting_reply;
   return counts;
+}
+
+export function deriveCanonicalWorkerStatus(member = {}, runRecord = null, hasDonePost = false) {
+  const runState = runRecord?.state ?? member?.run_state ?? member?.telemetry?.state ?? null;
+  const memberState = member?.state ?? null;
+  const killed = Boolean(member?.killed || memberState === 'killed');
+  const failed = ['failed', 'timed_out', 'outcome_unknown'].includes(runState)
+    || (!runState && Boolean(member?.error) && ['stopped', 'waiting'].includes(memberState));
+  let status;
+  if (killed) status = 'killed';
+  else if (failed) status = 'failed';
+  else if (runState === 'cancelled') status = 'cancelled';
+  else if (runState === 'interrupted') status = 'stopped';
+  else if (hasDonePost || runState === 'finished'
+      || (member?.implicit && memberState === 'waiting' && !member?.error && member?.finished_at)) status = 'finished';
+  else if (runState === 'waiting_gemini' || memberState === 'waiting_reply') status = 'waiting_reply';
+  else if (runState === 'queued' || runState === 'running' || memberState === 'working') status = 'working';
+  else if (memberState === 'waiting') status = 'waiting';
+  else if (runState === 'stopped' || memberState === 'stopped') status = 'stopped';
+  else status = 'unknown';
+  return {
+    status,
+    is_active: status === 'working' || status === 'waiting_reply',
+    is_done: status === 'finished',
+    is_failed: status === 'failed',
+    is_historical: ['killed', 'finished', 'failed', 'cancelled', 'stopped'].includes(status),
+  };
+}
+
+function donePostsByAgent(posts) {
+  const byAgent = new Map();
+  for (const post of posts || []) {
+    if (!/\[done\]/i.test(post?.text || '')) continue;
+    const name = post.from_agent ?? post.agent;
+    if (!name) continue;
+    if (!byAgent.has(name)) byAgent.set(name, []);
+    byAgent.get(name).push(post);
+  }
+  return byAgent;
+}
+
+function hasDonePostFor(member, runRecord, postsByAgent) {
+  const runId = runRecord?.run_id || member?.run_id;
+  const startedAt = Date.parse(runRecord?.started_at || runRecord?.created_at
+    || member?.started_at || member?.created_at || '');
+  return (postsByAgent.get(member?.name) || []).some((post) => {
+    const postedAt = Date.parse(post.created_at || post.time || '');
+    if (!runId) return true;
+    if (post.meta?.run_id) return post.meta.run_id === runId;
+    return Number.isFinite(startedAt) && Number.isFinite(postedAt) && postedAt >= startedAt;
+  });
+}
+
+function donePostRows(db, swarmId) {
+  return db.all("SELECT from_agent, text, meta_json, created_at FROM messages WHERE swarm_id = ? AND control_json IS NULL AND lower(text) LIKE '%[done]%' ORDER BY seq", swarmId)
+    .map((row) => {
+      let meta = null;
+      try { meta = JSON.parse(row.meta_json || 'null'); } catch { /* Ignore malformed optional metadata. */ }
+      return { from_agent: row.from_agent, text: row.text, meta, created_at: row.created_at };
+    });
 }
 
 function resolveScreenshotUri(file, { cwd, allowedRoots }) {
@@ -299,19 +359,23 @@ async function getOverview(args, options) {
   const db = await openSwarmDb(sessionsDir);
   try {
     const overview = await assertExistingScopedSwarm(swarmId, sessionsDir, roots, { db, analytics: true });
-    const counts = countRosterStates(overview.roster);
     const totals = overview.roster.some((worker) => worker.role === 'lead' || worker.parent_run_id)
       ? rootRunTotalsFor(sessionsDir, (run) => run.swarm_id === swarmId && recordInWorkspace(run, roots)) : new Map();
+    const donePosts = donePostsByAgent(donePostRows(db, swarmId));
     const roster = overview.roster.map((worker) => {
-      if (!worker.run_id) return { ...worker, ...runFields(null, null, worker) };
-      let record;
-      try { record = readRun(worker.run_id, sessionsDir, { readonly: true }); }
-      catch (err) { if (err.status === 400 || err.status === 404) return { ...worker, ...runFields(null, null, worker) }; throw err; }
-      if (!recordInWorkspace(record, roots) || (record.swarm_id && record.swarm_id !== swarmId)
-          || (record.swarm_agent && record.swarm_agent !== worker.name)) return { ...worker, ...runFields(null, null, worker) };
-      const run = runSummary(record, true);
-      return { ...worker, ...runFields(run, record, worker), ...(totals.has(run.run_id) && { root_totals: totals.get(run.run_id) }) };
+      let record = null;
+      if (worker.run_id) {
+        try { record = readRunCached(worker.run_id, sessionsDir, { readonly: true }); }
+        catch (err) { if (err.status !== 400 && err.status !== 404) throw err; }
+        if (record && (!recordInWorkspace(record, roots) || (record.swarm_id && record.swarm_id !== swarmId)
+            || (record.swarm_agent && record.swarm_agent !== worker.name))) record = null;
+      }
+      const run = record ? runSummary(record, true) : null;
+      const enriched = { ...worker, ...runFields(run, record, worker),
+        ...(run && totals.has(run.run_id) && { root_totals: totals.get(run.run_id) }) };
+      return { ...enriched, ...deriveCanonicalWorkerStatus(enriched, record, hasDonePostFor(enriched, record, donePosts)) };
     });
+    const counts = countRosterStates(roster);
     const screenshots = collectScreenshots(db, overview.swarm, overview.roster, roots);
     return {
       ok: true,
@@ -585,7 +649,7 @@ function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
   const matching = [];
   for (const { id, stat } of stateEntries(sessionsDir)) {
     let record;
-    try { record = readRun(id, sessionsDir, { stat, readonly: true }); } catch { continue; }
+    try { record = readRunCached(id, sessionsDir, { stat, readonly: true }); } catch { continue; }
     const host = record.host_conversation_id || swarmsById.get(record.swarm_id)?.host_conversation_id;
     if (ids.has(host) && recordInWorkspace(record, roots)) matching.push({ ...record, host_conversation_id: host });
   }
@@ -719,10 +783,14 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
       ...(refs.length && { references: Object.fromEntries(refs.map(([, seq]) => [seq, resolveSeq(key, seq)])) }),
       ...(msg.reply_to_seq && { reply_to_seq: resolveSeq(key, msg.reply_to_seq) || null }) };
   });
+  const donePosts = donePostsByAgent(messages);
   const members = sources.flatMap(({ key, members }) => members.map((worker) => ({ ...runFields(null, null, worker), ...worker,
     last_read_seq: readThrough(key, worker.last_read_seq), wait_since: readThrough(key, worker.wait_since),
     last_post_seq: resolveSeq(key, worker.last_post_seq), lastPostSeq: resolveSeq(key, worker.last_post_seq),
-    quota_paused_seq: resolveSeq(key, worker.quota_paused_seq) }))).concat(runMembers);
+    quota_paused_seq: resolveSeq(key, worker.quota_paused_seq) }))).concat(runMembers).map((worker) => {
+      const record = recordById.get(worker.run_id);
+      return { ...worker, ...deriveCanonicalWorkerStatus(worker, record, hasDonePostFor(worker, record, donePosts)) };
+    });
 
   // A read cursor can point at an omitted or higher source sequence.
   function readThrough(key, cursor) {
@@ -907,6 +975,7 @@ function rosterKeyFor(snapshot) {
 
 function membersFor(snapshot, env) {
   if (snapshot.native) return snapshot.members;
+  const donePosts = donePostsByAgent(snapshot.messages);
   const totals = snapshot.members.some((worker) => worker.role === 'lead' || worker.parent_run_id)
     ? rootRunTotalsFor(snapshot.sessionsDir, (run) => run.swarm_id === snapshot.swarm.id && recordInWorkspace(run, snapshot.roots)) : new Map();
   return snapshot.members.map((worker) => {
@@ -917,7 +986,7 @@ function membersFor(snapshot, env) {
     }
     if (worker.run_id) {
       try {
-        const candidate = readRun(worker.run_id, snapshot.sessionsDir, { readonly: true });
+        const candidate = readRunCached(worker.run_id, snapshot.sessionsDir, { readonly: true });
         if (recordInWorkspace(candidate, snapshot.roots) && candidate.swarm_id === snapshot.swarm.id && candidate.swarm_agent === worker.name) {
           record = candidate;
           run = runSummary(record, true);
@@ -931,12 +1000,13 @@ function membersFor(snapshot, env) {
         : run?.state === 'finished' ? 'waiting'
           : ['failed', 'timed_out', 'outcome_unknown', 'cancelled'].includes(run?.state) ? 'stopped'
             : ['queued', 'running'].includes(run?.state) ? 'working' : worker.state;
-    return { ...worker, ...fields, state, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
+    const enriched = { ...worker, ...fields, state, ...(totals.has(worker.run_id) && { root_totals: totals.get(worker.run_id) }),
       isSelf: worker.name === snapshot.self, conversation_id: worker.role === 'coordinator' ? snapshot.swarm.host_conversation_id : null,
-      status: state, killed: state === 'killed', roleWorker: roleWorker(worker),
+      killed: state === 'killed', roleWorker: roleWorker(worker),
       narrator: worker.role === 'narrator', channels: effectiveChannels(worker.role, worker.channels, worker.name),
       ...activity, task: worker.task_summary || '', lastPostSeq: worker.last_post_seq,
       lastPostTime: worker.last_post_time, model: run?.model || worker.model };
+    return { ...enriched, ...deriveCanonicalWorkerStatus(enriched, record, hasDonePostFor(enriched, record, donePosts)) };
   });
 }
 
