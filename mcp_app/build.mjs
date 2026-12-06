@@ -90,6 +90,12 @@ try {
   if (Object.keys(http.metafile.inputs).some((path) => /(?:@modelcontextprotocol|@cfworker|[/\\]zod)[/\\]/.test(path))) {
     throw new Error("MCP dependencies leaked into the HTTP UI.");
   }
+  const bundledInputs = Object.keys(http.metafile.inputs).map((path) => path.replaceAll('\\', '/'));
+  for (const required of ['magpie_plugin/ui/modules/console-controller.js', 'swarm/swarm-controller.js']) {
+    if (!bundledInputs.some((path) => path.endsWith(required))) {
+      throw new Error(`HTTP UI bundle is missing extracted module: ${required}`);
+    }
+  }
   const pkgs = await writeThirdPartyLicenses(nodeModules, http.metafile);
   const splitHtml = renderTemplate(template)
     .replace(/[ \t]*<meta\b(?=[^>]*\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy(?=[\s/>])))[^>]*>\r?\n?/gi, "")

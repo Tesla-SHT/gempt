@@ -4,7 +4,7 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const skipDirs = new Set(['.git', 'node_modules', 'coverage']);
+const skipDirs = new Set(['.git', 'node_modules', 'coverage', 'dist']);
 const sourceFiles = [];
 
 function collectSources(dir) {
@@ -135,8 +135,11 @@ function resolveImport(sourceFile, specifier) {
 const lineCount = (text) => text === '' ? 0 : text.split(/\r?\n/).length - (text.endsWith('\n') ? 1 : 0);
 const refactoredModules = [
   ['magpie_plugin/ui/app.js', 2772],
+  ['magpie_plugin/ui/modules/console-controller.js', 2622],
   ['mcp_app/swarm-ui.js', 2322],
+  ['mcp_app/swarm/swarm-controller.js', 2013],
   ['magpie_plugin/lib/tools.mjs', 1562],
+  ['core/runs.mjs', 1532],
 ];
 
 function headSource(file) {

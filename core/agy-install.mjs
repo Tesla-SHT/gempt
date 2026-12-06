@@ -118,6 +118,10 @@ export async function validatePluginBundle(staged, nodeBin, env = process.env, {
   for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_LICENSES.txt', 'assets/logo.svg',
     'hooks.json', 'mcp_config.json', 'rules/AGENTS.md',
     'skills/gempt/SKILL.md', 'runtime/bin/gempt.mjs', 'runtime/core/assets/workload.json',
+    'runtime/magpie_plugin/lib/tools/constants.mjs', 'runtime/magpie_plugin/lib/tools/context.mjs',
+    'runtime/magpie_plugin/lib/tools/execution-tools.mjs', 'runtime/magpie_plugin/lib/tools/gateway.mjs',
+    'runtime/magpie_plugin/lib/tools/registration.mjs', 'runtime/magpie_plugin/lib/tools/session.mjs',
+    'runtime/magpie_plugin/lib/tools/targeting.mjs',
     `runtime/core/${LAUNCHER_PATH}`,
     'sidecars/gempt_live/sidecar.json', 'sidecars/gempt_live/main.mjs', 'sidecars/gempt_live/policy-conversation.mjs',
     ...['index.html', 'styles.css', 'app.js'].map((file) => `runtime/core/assets/http-ui/${file}`)]) {

@@ -15,6 +15,9 @@
     "core/tool-schemas.mjs",
     "core/run-pipeline.mjs",
     "core/runs.mjs",
+    "core/runs-io.mjs",
+    "core/runs-gates.mjs",
+    "core/run-store.mjs",
     "core/state.mjs",
     "core/sqlite.mjs"
   ],

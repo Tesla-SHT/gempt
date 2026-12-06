@@ -23,7 +23,8 @@
     "build:mcp-app": "node mcp_app/build.mjs",
     "build:agy-plugin": "node scripts/build-agy-plugin.mjs",
     "sync:local": "node scripts/sync-local.mjs",
-    "test": "node --test tests/test_codex_compat.mjs tests/test_core_node.mjs tests/test_magpie_plugin.mjs tests/test_swarm_bus.mjs tests/test_runners.mjs tests/test_swarm_ui.mjs tests/test_swarm_hybrid.mjs tests/test_scope_profiles.mjs tests/test_rsi_ratio.mjs tests/test_r8_receipts.mjs tests/test_runners_rpc.mjs tests/test_runners_claude_gemini.mjs tests/test_runners_wiring.mjs tests/test_remediation_runtime.mjs tests/test_remediation_swarm_cli.mjs tests/test_remediation_policy_hook.mjs tests/test_remediation_accounting_opencode.mjs tests/test_sync_local.mjs tests/test_arch_contracts_pipeline.mjs tests/test_arch_ratio_windowed.mjs tests/test_arch_bundle_guardrails.mjs tests/test_arch_snapshot_perf.mjs tests/test_evolution_verify_owned.mjs tests/test_evolution_dag_routing.mjs tests/test_evolution_duplex_acp_breaker.mjs tests/test_evolution_fresh_reaper.mjs tests/test_evolution_overview_ux.mjs tests/test_evolution_ratio_batchwait.mjs"
+    "lint": "node scripts/lint-check.mjs",
+    "test": "node --test tests/test_codex_compat.mjs tests/test_core_node.mjs tests/test_magpie_plugin.mjs tests/test_swarm_bus.mjs tests/test_runners.mjs tests/test_swarm_ui.mjs tests/test_swarm_hybrid.mjs tests/test_scope_profiles.mjs tests/test_rsi_ratio.mjs tests/test_r8_receipts.mjs tests/test_runners_rpc.mjs tests/test_runners_claude_gemini.mjs tests/test_runners_wiring.mjs tests/test_remediation_runtime.mjs tests/test_remediation_swarm_cli.mjs tests/test_remediation_policy_hook.mjs tests/test_remediation_accounting_opencode.mjs tests/test_sync_local.mjs tests/test_arch_contracts_pipeline.mjs tests/test_arch_ratio_windowed.mjs tests/test_arch_bundle_guardrails.mjs tests/test_arch_snapshot_perf.mjs tests/test_arch_modularity.mjs tests/test_arch_transport_retry.mjs tests/test_arch_e2e_http_ui.mjs tests/test_perf_sqlite_runs.mjs tests/test_evolution_verify_owned.mjs tests/test_evolution_dag_routing.mjs tests/test_evolution_duplex_acp_breaker.mjs tests/test_evolution_fresh_reaper.mjs tests/test_evolution_overview_ux.mjs tests/test_evolution_ratio_batchwait.mjs"
   },
   "files": [
     "bin/gempt.mjs",
@@ -31,9 +32,12 @@
     "core/assets/**/*",
     "magpie_plugin/index.mjs",
     "magpie_plugin/lib/*.mjs",
+    "magpie_plugin/lib/tools/*.mjs",
     "magpie_plugin/page/*.{html,js,svg}",
     "magpie_plugin/ui/*.{html,js,css}",
+    "magpie_plugin/ui/modules/*.js",
     "mcp_app/*.{mjs,js,html,css}",
+    "mcp_app/swarm/*.js",
     "plugin/plugin.json",
     "plugin/README.md",
     "plugin/mcp_config.json",
