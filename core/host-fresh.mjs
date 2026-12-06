@@ -187,7 +187,8 @@ function addWindowedTranscript(tokens, path, host, sinceMs, nowMs) {
   const parsed = readTranscriptSummary(path, stat);
   if (!parsed) return;
   for (const [timestamp, gpt, gemini] of parsed.summary.rows) {
-    if (!inWindow(timestamp, sinceMs, nowMs)) continue;
+    const rowTime = timestamp ?? Math.min(stat.mtimeMs, nowMs ?? stat.mtimeMs);
+    if (!inWindow(rowTime, sinceMs, nowMs)) continue;
     tokens.gpt += gpt;
     tokens.gemini += gemini;
   }
