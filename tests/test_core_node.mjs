@@ -1276,7 +1276,8 @@ test('packaged native sidecar serves shared assets and authenticates scoped APIs
     assert.equal(preload.status, 200);
     const preloadSource = await preload.text();
     assert.match(preloadSource, /['"]\.\/_sidecar\/get-conversation-metadata/);
-    assert.match(preloadSource, /const resolveProjectId = \(\) => projectIdPromise \?\?=/);
+    assert.doesNotMatch(preloadSource, /if \(!isRemoteHost && conversationId\) resolveProjectId\(\);/);
+    assert.match(preloadSource, /(?:function resolveProjectId\(|const resolveProjectId = \(\) => projectIdPromise \?\?=)/);
     const css = await fetch(base + '/styles.css');
     assert.match(css.headers.get('content-type'), /^text\/css/);
     assert.match(await css.text(), /var\(--background/);

@@ -43,11 +43,12 @@ const preloadUrl = new URL('./preload.js', sdkUrl);
 const scopedPreload = readFileSync(existsSync(preloadUrl) ? preloadUrl : new URL('../preload.js', sdkUrl), 'utf8')
   .replace(/(['"`])\/_sidecar\//g, '$1./_sidecar/');
 const eagerProjectLookup = 'const projectIdPromise = (async () => {';
+const eagerLookupCall = /(^|\n)([ \t]*)if \(!isRemoteHost && conversationId\) resolveProjectId\(\);/;
 const preload = scopedPreload.includes(eagerProjectLookup)
   ? scopedPreload.replace(eagerProjectLookup,
     'let projectIdPromise;\n  const resolveProjectId = () => projectIdPromise ??= (async () => {')
     .replaceAll('await projectIdPromise;', 'await resolveProjectId();')
-  : scopedPreload;
+  : scopedPreload.replace(eagerLookupCall, '');
 app.page('/gempt-preload.js', () => new Response(preload, {
   contentType: 'text/javascript; charset=utf-8', headers: noStore,
 }));

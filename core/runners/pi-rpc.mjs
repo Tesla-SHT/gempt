@@ -72,6 +72,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
   let startupTimer;
   let turnTimer;
   let duplex;
+  let pendingSteer = [];
   const seenMessages = new Set();
   let messageSeq = 0;
   let resolveTerminal;
@@ -221,7 +222,8 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
         if (req.url === '/steer') {
           if (typeof body.message !== 'string' || !body.message.trim()) return reply(400, { error: 'message is required' });
-          await send('steer', { message: body.message });
+          if (promptSent) await send('steer', { message: body.message });
+          else pendingSteer.push(body.message);
         } else {
           await send('abort');
         }
@@ -250,6 +252,9 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     }
     promptSent = true;
     send('prompt', { message: String(fork?.prompt ?? ctx.prompt ?? '') }).catch((error) => finishTerminal(error));
+    for (const message of pendingSteer.splice(0)) {
+      send('steer', { message }).catch((error) => finishTerminal(error));
+    }
     turnTimer = duplex.armTimeout('turn', () => {
       timedOut = true;
       send('abort').catch(() => {});
