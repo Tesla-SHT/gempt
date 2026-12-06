@@ -4,7 +4,7 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const skipDirs = new Set(['.git', 'node_modules', 'coverage', 'dist']);
+const skipDirs = new Set(['.git', 'node_modules', 'coverage', 'dist', 'http-ui']);
 const sourceFiles = [];
 
 function collectSources(dir) {

@@ -26,7 +26,7 @@ const b = 'same-prefix-'.repeat(9) + 'b';
 
 function fixture(t, data = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gempt-profiles-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 25 }));
   const cwd = join(root, 'workspace');
   const settings = join(root, 'settings');
   mkdirSync(cwd);
