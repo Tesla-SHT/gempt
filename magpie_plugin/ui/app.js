@@ -298,12 +298,14 @@ export function mountConsole(root, transport, {
     latestRatio = rolling;
     card.hidden = !rolling;
     if (!rolling) return;
-    const ratio = rolling.session ?? rolling;
+    const primary = rolling.primary ?? rolling.session;
+    const ratio = primary ?? rolling;
+    const sessionPrimary = Boolean(primary && (primary.scope === 'host_conversation' || !rolling.primary));
     const globalTitle = tr('全局 · {0}', tr(RATIO_RANGE_TITLES[rolling.range]));
-    const rangeTitle = rolling.session ? tr('当前会话未缓存 Token 占比') : globalTitle;
+    const rangeTitle = sessionPrimary ? tr('当前会话未缓存 Token 占比') : globalTitle;
     const secondary = $('token-ratio-rolling');
     if (secondary) {
-      secondary.hidden = !rolling.session;
+      secondary.hidden = !sessionPrimary;
       secondary.textContent = `${globalTitle} · GPT ${rolling.actual_gpt_share == null ? '—' : rolling.actual_gpt_share.toFixed(1) + '%'}`;
     }
     const title = $('token-ratio-title');
@@ -351,7 +353,7 @@ export function mountConsole(root, transport, {
     if (metaEl) {
       metaEl.textContent = Number.isFinite(ratio.target_gpt_share)
         ? tr('目标 {0}%', ratio.target_gpt_share) : '';
-      metaEl.title = rolling.session ? rangeTitle : tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
+      metaEl.title = sessionPrimary ? rangeTitle : tr('未缓存输入 + 输出。GPT 加权工作量 {0}%，含缓存总量 {1}%。',
         ratio.actual_gpt_work_share?.toFixed(1) ?? '—', ratio.actual_gpt_total_share?.toFixed(1) ?? '—');
     }
   }

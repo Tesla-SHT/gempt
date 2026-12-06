@@ -2,6 +2,7 @@
  * Gemini vs. GPT token-ratio telemetry for the MCP server and Magpie control panel.
  */
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { createBackgroundWorker, serveBackgroundWorker } from './background-worker.mjs';
@@ -33,9 +34,14 @@ const files = new Map();
 const ledgers = new Map();
 
 function readCachedFile(path, stat, parse, variant = '') {
-  const signature = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${variant}`;
+  const signature = [stat.dev, stat.ino, stat.mtimeMs, stat.size, stat.ctimeMs, stat.mtimeNs ?? '', stat.ctimeNs ?? '',
+    variant, TOKEN_RATIO_CACHE_FINGERPRINT].join(':');
   const saved = files.get(path);
-  if (saved?.signature === signature) return saved.value;
+  if (saved?.signature === signature) {
+    files.delete(path);
+    files.set(path, saved);
+    return saved.value;
+  }
   const value = parse();
   if (value !== null) {
     files.delete(path);
@@ -171,9 +177,8 @@ function readTranscriptFile(filePath) {
 
 function scanTranscriptFile(filePath, stat, cutoffMs, nowMs) {
   // Small transcripts can be overwritten within one filesystem clock tick.
-  // Reading them directly is cheap and avoids reusing an ambiguous signature.
   const file = stat.size < 4096n ? readTranscriptFile(filePath)
-    : readCachedFile(filePath, stat, () => readTranscriptFile(filePath));
+    : readCachedFile(filePath, stat, () => readTranscriptFile(filePath), 'transcript');
   if (!file) return null;
   const gemini = emptyBucket();
   const gpt = emptyBucket();
@@ -203,18 +208,21 @@ function recentRunConversations(sessionsDir, cutoffMs, nowMs) {
     const path = join(runsDir, entry.name, 'state.json');
     let stat;
     try {
-      stat = statSync(path);
-      if (stat.mtimeMs < cutoffMs) continue;
+      stat = statSync(path, { bigint: true });
+      if (Number(stat.mtimeMs) < cutoffMs) continue;
     } catch {
       continue;
     }
-    const run = readJsonSafe(path);
-    if (typeof run?.host_conversation_id !== 'string' || !run.host_conversation_id) continue;
-    const timestamps = [run.created_at, run.started_at, run.finished_at, run.updated_at, run.progress?.updated_at]
-      .map(parseTimestampMs).filter((time) => time !== null);
-    if ((timestamps.length ? timestamps : [Math.trunc(stat.mtimeMs)]).some((time) => time >= cutoffMs && time <= nowMs)) {
-      conversations.add(run.host_conversation_id);
-    }
+    const mtimeMs = Number(stat.mtimeMs);
+    const parse = () => {
+      const run = readJsonSafe(path);
+      if (typeof run?.host_conversation_id !== 'string' || !run.host_conversation_id) return null;
+      const timestamps = [run.created_at, run.started_at, run.finished_at, run.updated_at, run.progress?.updated_at]
+        .map(parseTimestampMs).filter((time) => time !== null);
+      return { id: run.host_conversation_id, timestamps: timestamps.length ? timestamps : [Math.trunc(mtimeMs)] };
+    };
+    const summary = stat.size < 4096n ? parse() : readCachedFile(path, stat, parse, 'run-conversation');
+    if (summary && summary.timestamps.some((time) => time >= cutoffMs && time <= nowMs)) conversations.add(summary.id);
   }
   return conversations;
 }
@@ -288,6 +296,10 @@ function parseUsageRow(line, since) {
   return [ts, family, fresh, obj.out ?? obj.output_tokens, cached];
 }
 
+const TOKEN_RATIO_CACHE_FINGERPRINT = createHash('sha256')
+  .update([parseTimestampMs, classifyToolCall, isGemptToolCall, readTranscriptFile, parseUsageRow].map(fn => fn.toString()).join('\n'))
+  .digest('hex').slice(0, 20);
+
 function precedingBytes(fd, offset, maxBytes = 4096) {
   const bytes = Buffer.alloc(Math.min(offset, maxBytes));
   const count = readSync(fd, bytes, 0, bytes.length, offset - bytes.length);
@@ -304,16 +316,21 @@ function readUsageRows(usageFile, cutoffMs, nowMs, byteLimit) {
     const dayMs = 24 * HOUR_MS;
     const since = Math.floor(Math.min(cutoffMs, nowMs - 7 * dayMs) / dayMs) * dayMs;
     let ledger = ledgers.get(usageFile);
-    if (!ledger || ledger.dev !== dev || ledger.ino !== ino || ledger.offset > size || ledger.start !== start
-        || ledger.since > cutoffMs || (ledger.offset === size && (ledger.mtimeNs !== mtimeNs || ledger.ctimeNs !== ctimeNs))
-        || !ledger.anchor.equals(precedingBytes(fd, ledger.offset))) {
-      ledger = { dev, ino, start, offset: start, since, rows: [], carry: Buffer.alloc(0),
+    if (!ledger || ledger.fingerprint !== TOKEN_RATIO_CACHE_FINGERPRINT || ledger.dev !== dev || ledger.ino !== ino ||
+        ledger.offset > size || ledger.start !== start || ledger.since > cutoffMs ||
+        (ledger.offset === size && (ledger.mtimeNs !== mtimeNs || ledger.ctimeNs !== ctimeNs)) ||
+        !ledger.anchor.equals(precedingBytes(fd, ledger.offset))) {
+      ledger = { dev, ino, start, offset: start, since, rows: [], carry: Buffer.alloc(0), fingerprint: TOKEN_RATIO_CACHE_FINGERPRINT,
         skip: start > 0 && precedingBytes(fd, start, 1)[0] !== 10 };
     } else if (ledger.since < since) {
       ledger.rows = ledger.rows.filter(([ts]) => ts >= since);
       ledger.since = since;
     }
-    if (ledger.offset === size && ledger.mtimeNs === mtimeNs && ledger.ctimeNs === ctimeNs) return ledger;
+    if (ledger.offset === size && ledger.mtimeNs === mtimeNs && ledger.ctimeNs === ctimeNs) {
+      ledgers.delete(usageFile);
+      ledgers.set(usageFile, ledger);
+      return ledger;
+    }
     const chunk = Buffer.alloc(Math.min(USAGE_READ_CHUNK_BYTES, size - ledger.offset));
     while (ledger.offset < size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - ledger.offset), ledger.offset);
@@ -336,7 +353,8 @@ function readUsageRows(usageFile, cutoffMs, nowMs, byteLimit) {
     }
     ledger.pending = !ledger.skip && ledger.carry.length ? parseUsageRow(ledger.carry, ledger.since) : null;
     Object.assign(ledger, { mtimeNs, ctimeNs, anchor: precedingBytes(fd, ledger.offset) });
-    if (!ledgers.has(usageFile) && ledgers.size >= 4) ledgers.delete(ledgers.keys().next().value);
+    ledgers.delete(usageFile);
+    if (ledgers.size >= 4) ledgers.delete(ledgers.keys().next().value);
     ledgers.set(usageFile, ledger);
     return ledger;
   } catch {
@@ -393,11 +411,14 @@ export function readTokenRatio({
   const resolvedBrain = resolveAgyBrainDir({ brainDir, configPath, magpieConfigDir, env });
   const resolvedMagpie = resolveMagpieDir({ magpieConfigDir, configPath, env });
   const resolvedSessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
-  const cacheKey = JSON.stringify([selectedRange, midnight ?? hours, resolvedBrain, resolvedMagpie, resolvedSessions, maxUsageTailBytes]);
+  const cacheKey = JSON.stringify([TOKEN_RATIO_CACHE_FINGERPRINT, selectedRange, midnight ?? hours,
+    resolvedBrain, resolvedMagpie, resolvedSessions, maxUsageTailBytes]);
 
   if (cacheTtlMs > 0 && !Number.isFinite(nowMs)) {
     const hit = _memCache.get(cacheKey);
     if (hit && now >= hit.ts && (now - hit.ts) <= cacheTtlMs) {
+      _memCache.delete(cacheKey);
+      _memCache.set(cacheKey, hit);
       return hit.snapshot;
     }
   }
@@ -419,6 +440,8 @@ export function readTokenRatio({
   const snapshot = {
     range: selectedRange,
     window_hours: (now - cutoffMs) / HOUR_MS,
+    window_start_ms: cutoffMs,
+    computed_at_ms: now,
     ...freshShares(gpt.fresh, gemini.fresh),
     scope,
     truncated: usageTruncated,
@@ -440,9 +463,8 @@ export function readTokenRatio({
   };
 
   if (cacheTtlMs > 0 && !Number.isFinite(nowMs)) {
-    if (!_memCache.has(cacheKey) && _memCache.size >= MAX_MEM_CACHE_ENTRIES) {
-      _memCache.delete(_memCache.keys().next().value);
-    }
+    _memCache.delete(cacheKey);
+    if (_memCache.size >= MAX_MEM_CACHE_ENTRIES) _memCache.delete(_memCache.keys().next().value);
     _memCache.set(cacheKey, { ts: now, snapshot });
   }
   return snapshot;
@@ -450,11 +472,7 @@ export function readTokenRatio({
 
 export function resolveBudget(profile, options = {}) {
   const snapshot = readTokenRatio(options);
-  return {
-    session: options.conversationId ? readHostFreshRatio(options.conversationId, {
-      profile: options.sessionProfile ?? profile, sessionsDir: options.sessionsDir || options.env?.GEMPT_SESSIONS_DIR,
-      configPath: options.configPath, brainDir: options.brainDir ?? options.env?.GEMPT_AGY_BRAIN_DIR,
-    }) : null,
+  const globalView = {
     ...freshTarget(profile, snapshot),
     metric: snapshot.metric,
     range: snapshot.range,
@@ -476,7 +494,20 @@ export function resolveBudget(profile, options = {}) {
     combined_total: snapshot.combined_total,
     skipped_non_gempt_sessions: snapshot.sources.skipped_non_gempt_sessions,
     window_hours: snapshot.window_hours,
+    window_start_ms: snapshot.window_start_ms,
+    computed_at_ms: snapshot.computed_at_ms,
   };
+  const conversationScoped = options.scope === 'conversation' || (!options.scope && Boolean(options.conversationId));
+  const session = conversationScoped && options.conversationId ? readHostFreshRatio(options.conversationId, {
+    profile: options.sessionProfile ?? profile, sessionsDir: options.sessionsDir || options.env?.GEMPT_SESSIONS_DIR,
+    configPath: options.configPath, brainDir: options.brainDir ?? options.env?.GEMPT_AGY_BRAIN_DIR,
+    transcriptPath: options.transcriptPath, sinceMs: snapshot.window_start_ms, range: snapshot.range, nowMs: snapshot.computed_at_ms,
+  }) : null;
+  const primary = conversationScoped && session
+    ? { ...session, range: snapshot.range, window_hours: snapshot.window_hours,
+      window_start_ms: snapshot.window_start_ms, computed_at_ms: snapshot.computed_at_ms }
+    : globalView;
+  return { ...globalView, session, primary };
 }
 
 

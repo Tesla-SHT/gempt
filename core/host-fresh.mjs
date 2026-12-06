@@ -1,13 +1,13 @@
-import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { hash as digest } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
-import { addReceipt, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
+import { addReceipt, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
 import { atomicJson, isValidSessionId } from './state.mjs';
 
-export { classifyRatioModel } from './run-journal.mjs';
+export { classifyRatioModel, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION } from './run-journal.mjs';
 
 export function freshShares(gpt, gemini) {
   const combined = gpt + gemini;
@@ -47,7 +47,68 @@ function addLines(tokens, data) {
 const boundaryBytes = 256;
 
 function hash(bytes) {
-  return digest('sha256', bytes);
+  return digest('sha256', bytes).toString('hex');
+}
+
+const RANGE_HOURS = { '1h': 1, '6h': 6, '24h': 24, '7d': 168 };
+const HOUR_MS = 3_600_000;
+
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return Math.abs(ms) <= 8.64e15 ? ms : null;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function hostFreshSinceMs({ sinceMs, range, nowMs } = {}) {
+  if (Number.isFinite(sinceMs)) return sinceMs;
+  if (!RANGE_HOURS[range] && range !== 'today') return null;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (range === 'today') return new Date(now).setHours(0, 0, 0, 0);
+  return now - RANGE_HOURS[range] * HOUR_MS;
+}
+
+function inWindow(timestamp, sinceMs, nowMs) {
+  return Number.isFinite(timestamp) && timestamp >= sinceMs && (!Number.isFinite(nowMs) || timestamp <= nowMs);
+}
+
+function fileSignature(stat) {
+  return [stat.dev, stat.ino, stat.mtimeMs, stat.size, stat.ctimeMs].join(':');
+}
+
+const transcriptSummaries = new Map();
+const sessionReceiptSummaries = new Map();
+
+function cachedSummary(cache, key, signature, parse, limit = 64) {
+  const saved = cache.get(key);
+  if (saved?.signature === signature) {
+    cache.delete(key);
+    cache.set(key, saved);
+    return saved.value;
+  }
+  const value = parse();
+  if (value !== null) {
+    cache.delete(key);
+    if (cache.size >= limit) cache.delete(cache.keys().next().value);
+    cache.set(key, { signature, value });
+  }
+  return value;
+}
+
+const HOST_CACHE_LOGIC_FINGERPRINT = digest('sha256', [CACHE_LOGIC_FINGERPRINT, parseTimestampMs.toString(),
+  hostFreshSinceMs.toString(), parseTranscriptSummary.toString(), consultSummary.toString()].join('\n'))
+  .toString('hex').slice(0, 20);
+
+function cacheRecord(data) {
+  return { schema: CACHE_SCHEMA_VERSION, fingerprint: HOST_CACHE_LOGIC_FINGERPRINT, data };
+}
+
+function readCache(path) {
+  const value = readJsonSafe(path);
+  return value?.schema === CACHE_SCHEMA_VERSION && value.fingerprint === HOST_CACHE_LOGIC_FINGERPRINT ? value.data : null;
 }
 
 function readRange(fd, start, length) {
@@ -76,10 +137,65 @@ function cachedBoundary(fd, previous, path, stat) {
   return { head, tail };
 }
 
-function addTranscript(tokens, path, host, previous) {
-  if (!path || typeof path !== 'string') return;
+function validTranscriptPath(path, host) {
+  if (!path || typeof path !== 'string') return false;
   const parent = dirname(dirname(path));
-  if (basename(parent) === '.system_generated' && basename(dirname(parent)) !== host) return;
+  return !(basename(parent) === '.system_generated' && basename(dirname(parent)) !== host);
+}
+
+function parseTranscriptSummary(text) {
+  const total = { gpt: 0, gemini: 0 };
+  const rows = [];
+  for (const line of text.split('\n')) {
+    if (!line.includes('PLANNER_RESPONSE')) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row?.type !== 'PLANNER_RESPONSE') continue;
+    const receipt = { gpt: 0, gemini: 0 };
+    addReceipt(receipt, row.model, 'antigravity', {
+      input_tokens: row.input_tokens, output_tokens: row.output_tokens, cache_read_tokens: row.cache_read_tokens,
+    });
+    total.gpt += receipt.gpt;
+    total.gemini += receipt.gemini;
+    rows.push([parseTimestampMs(row.created_at ?? row.timestamp ?? row.ts ?? row.t), receipt.gpt, receipt.gemini]);
+  }
+  return { total, rows };
+}
+
+function transcriptCursor(path, stat, text, total) {
+  const bytes = Buffer.from(text);
+  return { path, dev: stat.dev, ino: stat.ino, size: stat.size, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs,
+    offset: stat.size, head_hash: hash(bytes.subarray(0, boundaryBytes)), tail_hash: hash(bytes.subarray(-boundaryBytes)), ...total };
+}
+
+function readTranscriptSummary(path, stat) {
+  return cachedSummary(transcriptSummaries, path, fileSignature(stat), () => {
+    try {
+      const text = readFileSync(path, 'utf8');
+      const summary = parseTranscriptSummary(text);
+      return { summary, cursor: transcriptCursor(path, stat, text, summary.total) };
+    } catch {
+      return null;
+    }
+  });
+}
+
+function addWindowedTranscript(tokens, path, host, sinceMs, nowMs) {
+  if (!validTranscriptPath(path, host)) return;
+  let stat;
+  try { stat = statSync(path); } catch { return; }
+  const parsed = readTranscriptSummary(path, stat);
+  if (!parsed) return;
+  for (const [timestamp, gpt, gemini] of parsed.summary.rows) {
+    if (!inWindow(timestamp, sinceMs, nowMs)) continue;
+    tokens.gpt += gpt;
+    tokens.gemini += gemini;
+  }
+  return parsed.cursor;
+}
+
+function addTranscript(tokens, path, host, previous) {
+  if (!validTranscriptPath(path, host)) return;
   let fd;
   try {
     fd = openSync(path, 'r');
@@ -113,7 +229,7 @@ function addTranscript(tokens, path, host, previous) {
   } catch { return; } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-function addConsult(tokens, session, host) {
+function consultSummary(session, host, fallbackTimestamp) {
   const turns = { ...session.turn_details };
   for (const [index, entry] of (Array.isArray(session.turns) ? session.turns : []).entries()) {
     if (entry && !entry.role && entry.usage) turns[index + 1] = { ...entry, ...turns[index + 1] };
@@ -121,10 +237,27 @@ function addConsult(tokens, session, host) {
   const receipts = Object.values(turns).filter(Boolean);
   const sessionHost = receipts.every(turn => !Object.hasOwn(turn, 'host_conversation_id') || turn.host_conversation_id === session.host_conversation_id)
     ? session.host_conversation_id : null;
+  const total = { gpt: 0, gemini: 0 };
+  const rows = [];
+  const sessionTimestamp = parseTimestampMs(session.updated_at) ?? parseTimestampMs(session.created_at) ?? fallbackTimestamp;
   for (const turn of receipts) {
     if ((Object.hasOwn(turn, 'host_conversation_id') ? turn.host_conversation_id : sessionHost) !== host) continue;
-    addReceipt(tokens, turn.served_model || turn.model || turn.sent_model || session.model, '', turn.usage, { defaultFamily: 'gpt' });
+    const receipt = { gpt: 0, gemini: 0 };
+    addReceipt(receipt, turn.served_model || turn.model || turn.sent_model || session.model, '', turn.usage, { defaultFamily: 'gpt' });
+    total.gpt += receipt.gpt;
+    total.gemini += receipt.gemini;
+    const timestamp = parseTimestampMs(turn.finished_at) ?? parseTimestampMs(turn.updated_at) ??
+      parseTimestampMs(turn.created_at) ?? parseTimestampMs(turn.timestamp) ?? parseTimestampMs(turn.ts) ??
+      parseTimestampMs(turn.t) ?? sessionTimestamp;
+    rows.push([timestamp, receipt.gpt, receipt.gemini]);
   }
+  return { total, rows };
+}
+
+function addConsult(tokens, session, host) {
+  const { total } = consultSummary(session, host);
+  tokens.gpt += total.gpt;
+  tokens.gemini += total.gemini;
 }
 
 function sameFile(prior, stat) {
@@ -142,7 +275,7 @@ const snapshotRows = new WeakMap();
 const receiptVersion = receipt => [receipt.dev, receipt.ino, receipt.size, receipt.mtimeMs, receipt.ctimeMs].join(':');
 
 function saveCache(path, data) {
-  try { atomicJson(path, data); } catch { /* A read-only session can still use the in-memory cache. */ }
+  try { atomicJson(path, cacheRecord(data)); } catch { /* A read-only session can still use the in-memory cache. */ }
 }
 
 function snapshotRow(id, source, receipt) {
@@ -232,7 +365,7 @@ export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
     if (strict) throw strictError;
     return { receipts: [], latest: [], counts: { managed: 0, legacy: 0, pending: 0 }, diagnostics, strictError };
   }
-  const files = previous?.files ?? readJsonSafe(cachePath) ?? {};
+  const files = previous?.files ?? readCache(cachePath) ?? {};
   const prior = previous ?? { files, terminal: Object.values(files).filter(isTerminalRun).length };
   const journalMissing = previous?.journalMissing && previous.listing === listing;
   let result, checkedJournal = false, validation = previous?.validation;
@@ -244,7 +377,7 @@ export function readRunReceiptSnapshot(sessions, { strict = false } = {}) {
       diagnostics.journalBytes += journal.bytesRead;
       const { root, entries } = listing;
       if (!validation) {
-        const saved = readJsonSafe(validationPath);
+        const saved = readCache(validationPath);
         if (saved?.root === root) validation = { root, rejected: new Map(Object.entries(saved.rejected ?? {})) };
       }
       const candidate = receiptSnapshot(runs, entries, journal, prior, diagnostics, root, validation);
@@ -276,21 +409,27 @@ export function withRunReceipts(sessions, visit, options) {
 }
 
 export function hostFreshTokens(conversationId, { sessionsDir, brainDir = process.env.GEMPT_AGY_BRAIN_DIR
-  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot } = {}) {
+  ?? join(homedir(), '.gemini', 'antigravity', 'brain'), transcriptPath, runSnapshot, getRunSnapshot,
+  sinceMs, range, nowMs } = {}) {
   const tokens = { gpt: 0, gemini: 0 };
   if (isValidSessionId(conversationId)) {
     const sessions = resolveSessionsDir(sessionsDir);
+    const cutoffMs = hostFreshSinceMs({ sinceMs, range, nowMs });
+    const windowed = cutoffMs !== null;
     const key = hash(conversationId);
     const cachePath = join(sessions, '.fresh-cursors', key);
     const prior = lastHost?.cachePath === cachePath ? lastHost : {
-      transcript: readJsonSafe(cachePath + '.transcript.json'), files: readJsonSafe(cachePath + '.receipts-v2.json'),
+      transcript: readCache(cachePath + '.transcript.json'), files: readCache(cachePath + '.receipts-v2.json'),
     };
     const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
-    const transcript = addTranscript(tokens, path, conversationId, prior.transcript);
+    const transcript = windowed
+      ? addWindowedTranscript(tokens, path, conversationId, cutoffMs, nowMs)
+      : addTranscript(tokens, path, conversationId, prior.transcript);
     if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
     const snapshot = runSnapshot ?? getRunSnapshot?.() ?? readRunReceiptSnapshot(sessions);
     for (const receipt of snapshot.receipts) {
       if (receipt.host_conversation_id !== conversationId) continue;
+      if (windowed && !inWindow(receipt.timestamp_ms ?? receipt.mtimeMs, cutoffMs, nowMs)) continue;
       tokens.gpt += receipt.gpt;
       tokens.gemini += receipt.gemini;
     }
@@ -304,6 +443,29 @@ export function hostFreshTokens(conversationId, { sessionsDir, brainDir = proces
       let stat;
       try { stat = statSync(path); } catch { continue; }
       let item = prior.files?.[id];
+      if (windowed) {
+        const summary = cachedSummary(sessionReceiptSummaries, path, fileSignature(stat), () => {
+          const row = readJsonSafe(path);
+          if (!row) return null;
+          return (row.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult'
+            ? consultSummary(row, conversationId, stat.mtimeMs) : { total: { gpt: 0, gemini: 0 }, rows: [] };
+        });
+        if (!summary) continue;
+        if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini) ||
+            item.gpt !== summary.total.gpt || item.gemini !== summary.total.gemini) {
+          const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+          item = { dev, ino, size, mtimeMs, ctimeMs, ...summary.total };
+          changed = true;
+        }
+        files[id] = item;
+        fileCount++;
+        for (const [timestamp, gpt, gemini] of summary.rows) {
+          if (!inWindow(timestamp, cutoffMs, nowMs)) continue;
+          tokens.gpt += gpt;
+          tokens.gemini += gemini;
+        }
+        continue;
+      }
       if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
         const row = readJsonSafe(path);
         if (!row) continue;
@@ -331,8 +493,9 @@ function epochRatio(tokens, profile, epoch) {
 
 export function readHostFreshRatio(conversationId, options = {}) {
   const state = options.configPath && isValidSessionId(conversationId) && readJsonSafe(hookStatePath(options.configPath, conversationId));
-  const tokens = hostFreshTokens(conversationId, { ...options, transcriptPath: options.transcriptPath || state?.transcript_path });
-  return epochRatio(tokens, normalizeWorkSplit(options.profile), state?.fresh_epoch);
+  const sinceMs = hostFreshSinceMs(options);
+  const tokens = hostFreshTokens(conversationId, { ...options, sinceMs, transcriptPath: options.transcriptPath || state?.transcript_path });
+  return epochRatio(tokens, normalizeWorkSplit(options.profile), sinceMs === null ? state?.fresh_epoch : undefined);
 }
 
 export function turnFreshControl(host, state, options, refreshWarmup = false) {

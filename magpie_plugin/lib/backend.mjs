@@ -255,9 +255,11 @@ export async function readPageMagpieStatus(options = {}) {
 export async function readRatio({ range = '24h', configPath, sessionsDir, magpieConfigDir, env, conversationId, scope } = {}) {
   const { path, config } = gateway(configPath);
   const policy = pagePolicy(config, conversationId, scope);
+  const conversationScoped = policy.fields.scope === 'conversation' && Boolean(conversationId);
   const ratio = await resolveBudgetAsync(getWorkSplit(policy.config), {
-    range, configPath: path, sessionsDir, magpieConfigDir, conversationId,
-    sessionProfile: conversationId && getWorkSplit(resolveEffectiveConfig(config, conversationId)),
+    range, scope: policy.fields.scope, configPath: path, sessionsDir, magpieConfigDir,
+    conversationId: conversationScoped ? conversationId : undefined,
+    sessionProfile: conversationScoped ? getWorkSplit(resolveEffectiveConfig(config, conversationId)) : undefined,
     env: {
       GEMPT_AGY_BRAIN_DIR: env?.GEMPT_AGY_BRAIN_DIR ?? process.env.GEMPT_AGY_BRAIN_DIR,
       GEMPT_CONFIG: env?.GEMPT_CONFIG ?? process.env.GEMPT_CONFIG,

@@ -1,4 +1,5 @@
 import { appendFileSync, closeSync, fstatSync, fsyncSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { codexRequestContextTokens, normalizeUsage } from './token-usage.mjs';
 
@@ -36,14 +37,37 @@ export function addReceipt(tokens, model, provider, raw, { defaultFamily } = {})
   tokens[family] += Math.max(0, (usage.input_tokens ?? 0) - (usage.cached_input_tokens ?? 0)) + (usage.output_tokens ?? 0);
 }
 
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return Math.abs(ms) <= 8.64e15 ? ms : null;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function receiptTimestampMs(run, stat) {
+  return parseTimestampMs(run.finished_at) ?? parseTimestampMs(run.updated_at) ??
+    parseTimestampMs(run.progress?.updated_at) ?? parseTimestampMs(run.started_at) ??
+    parseTimestampMs(run.created_at) ?? stat.mtimeMs;
+}
+
 export function summarizeRunReceipt(run, stat) {
   const { dev, ino, size, mtimeMs, ctimeMs } = stat;
   const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
-  const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid, gpt: 0, gemini: 0 };
+  const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid,
+    timestamp_ms: receiptTimestampMs(run, stat), gpt: 0, gemini: 0 };
   const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
   addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage, { defaultFamily: 'gpt' });
   return receipt;
 }
+
+export const CACHE_SCHEMA_VERSION = 3;
+export const CACHE_LOGIC_FINGERPRINT = createHash('sha256')
+  .update([classifyRatioModel, addReceipt, summarizeRunReceipt, parseTimestampMs, receiptTimestampMs].map(fn => fn.toString()).join('\n'))
+  .digest('hex').slice(0, 20);
+const checkpointRecord = checkpoint => ({ schema: CACHE_SCHEMA_VERSION, fingerprint: CACHE_LOGIC_FINGERPRINT, checkpoint });
 
 function syncDirectory(path) {
   if (process.platform === 'win32') return;
@@ -90,7 +114,11 @@ export function readRunReceiptJournal(runs) {
     for (const line of bytes.toString('utf8', 0, end).split('\n')) {
       if (!line) continue;
       const value = JSON.parse(line);
-      if (Array.isArray(value?.checkpoint) && start === 0 && events.length === 0 && value.checkpoint.every(validEvent)) {
+      if (value?.checkpoint !== undefined && start === 0 && events.length === 0) {
+        if (value.schema !== CACHE_SCHEMA_VERSION || value.fingerprint !== CACHE_LOGIC_FINGERPRINT ||
+            !Array.isArray(value.checkpoint) || !value.checkpoint.every(validEvent)) {
+          throw new SyntaxError('Stale run receipt checkpoint');
+        }
         entries = new Map(value.checkpoint);
         continue;
       }
@@ -137,7 +165,7 @@ export function saveRun(file, record) {
     let journal;
     try { journal = readRunReceiptJournal(runs); } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      writeJson(path, { checkpoint: [] }, true);
+      writeJson(path, checkpointRecord([]), true);
       syncDirectory(index);
     }
     if (!journal?.entries.has(id) && statSync(file, { throwIfNoEntry: false })) return writeJson(file, record, false);
@@ -145,7 +173,7 @@ export function saveRun(file, record) {
         journal.version.size > BigInt(Math.max(262_144, journal.entries.size * 2048))) {
       const directories = journal && new Set(readdirSync(runs, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name));
       const checkpoint = journal ? [...journal.entries].filter(([name]) => directories.has(name)) : [];
-      writeJson(path, { checkpoint }, true);
+      writeJson(path, checkpointRecord(checkpoint), true);
       syncDirectory(index);
       if (!journal) syncDirectory(dirname(runs));
     }
