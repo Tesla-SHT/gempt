@@ -1,0 +1,546 @@
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { resolveSessionsDir, readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
+import { checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
+import { readHostContext } from './host-context.mjs';
+import { resolveNodeExecutable } from './node-executable.mjs';
+import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journal.mjs';
+import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
+import { listIndexedRunEntries, readIndexedRunEntry, upsertRunIndex } from './run-store.mjs';
+import { isValidSessionId, resolvePath, validateSessionId, withLockSync } from './state.mjs';
+import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
+import { recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
+
+export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
+export const UNCONFIRMED_HOLD_MS = 30 * 60 * 1000;
+const RECEIPT_BYTES = 6144;
+const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
+const runError = (message, status, cause) => Object.assign(new Error(message, { cause }), { status });
+const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id;
+const turnOf = (r) => r.turn_id || r.progress?.turn_id;
+const cliOf = (r) => String(r.cli || 'codex').trim().toLowerCase() || 'codex';
+const serverOf = (r) => r.server_url || r.runner_meta?.server_url;
+
+export function runDirectory(runId, sessionsDir) {
+  if (typeof runId !== 'string' || !/^[a-f0-9]{32}$/.test(runId)) {
+    throw runError('Invalid run_id: expected 32 lowercase hexadecimal characters.', 400);
+  }
+  return join(resolveSessionsDir(sessionsDir), 'runs', runId);
+}
+
+export function saveRun(file, record, { sessionsDir, index = true } = {}) {
+  const result = saveRunJson(file, record);
+  if (index) {
+    try {
+      upsertRunIndex(record, { sessionsDir: sessionsDir ?? dirname(dirname(dirname(file))),
+        stat: statSync(file, { throwIfNoEntry: false }) });
+    } catch { /* state.json remains authoritative when the optional index is unavailable. */ }
+  }
+  return result;
+}
+
+export function updateRunState(file, mutator, options = {}) {
+  return withLockSync(join(dirname(file), 'state.lock'), () => {
+    const latest = JSON.parse(readFileSync(file, 'utf8'));
+    const next = mutator(latest);
+    const record = next && typeof next === 'object' ? next : latest;
+    saveRun(file, record, options);
+    return record;
+  }, { attempts: 600, delayMs: 10 });
+}
+
+export function fileVersion(stat) {
+  return stat && `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+export function loadState(path, runId, allowLegacyId) {
+  const retry = new Int32Array(new SharedArrayBuffer(4));
+  let data;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      data = JSON.parse(readFileSync(path, 'utf8'));
+      break;
+    } catch (error) {
+      if (error.code === 'ENOENT') throw runError(`Run '${runId}' not found.`, 404, error);
+      if (attempt === 4 || !(error instanceof SyntaxError || ['EPERM', 'EACCES', 'EBUSY'].includes(error.code))) throw error;
+      Atomics.wait(retry, 0, 0, 20);
+    }
+  }
+  const storedId = data?.run_id || (allowLegacyId ? runId : undefined);
+  if (storedId !== runId || typeof data?.state !== 'string') throw new Error('Run state does not match the requested ID.');
+  if (allowLegacyId && !data.run_id) data.run_id = runId;
+  return data;
+}
+
+const runDirectories = new Map();
+
+export function stateEntries(sessionsDir, { fresh = false } = {}) {
+  try {
+    const indexed = listIndexedRunEntries({ sessionsDir, includeState: false });
+    if (indexed) return indexed.map(({ id, stat, mtime }) => ({ id, stat, mtime }));
+  } catch { /* Fall back to the legacy directory scan. */ }
+  const parent = join(resolveSessionsDir(sessionsDir), 'runs');
+  const parentStat = statSync(parent, { throwIfNoEntry: false });
+  if (!parentStat?.isDirectory()) {
+    runDirectories.delete(parent);
+    return [];
+  }
+  const version = `${fileVersion(parentStat)}:${parentStat.nlink}`;
+  const checkedAt = performance.now();
+  let index = runDirectories.get(parent);
+  if (fresh || index?.version !== version || checkedAt - index.checkedAt >= 1000) {
+    const ids = readdirSync(parent, { withFileTypes: true })
+      .filter((dir) => dir.isDirectory() && /^[a-f0-9]{32}$/.test(dir.name))
+      .map((dir) => dir.name);
+    index = { version, checkedAt, ids, signature: null, entries: [] };
+    if (!runDirectories.has(parent) && runDirectories.size >= 32) {
+      runDirectories.delete(runDirectories.keys().next().value);
+    }
+    runDirectories.set(parent, index);
+  }
+  const files = index.ids.map((id) => statSync(join(parent, id, 'state.json'), { throwIfNoEntry: false }));
+  const signature = files.map(fileVersion).join('|');
+  if (signature !== index.signature) {
+    index.signature = signature;
+    index.entries = index.ids.flatMap((id, i) => files[i]?.isFile()
+      ? [{ id, mtime: files[i].mtimeMs, stat: files[i] }] : [])
+      .sort((left, right) => right.mtime - left.mtime);
+  }
+  return index.entries;
+}
+
+export function indexedRunEntry(runId, sessionsDir) {
+  try { return readIndexedRunEntry(runId, { sessionsDir }); } catch { return null; }
+}
+
+export function isRecentUnconfirmedRun(record, nowMs = Date.now(), modifiedAtMs = null) {
+  if (!record?.remote_turn_unconfirmed || ACTIVE_STATES.has(record.state)) return false;
+  const deadlineMs = Number.isFinite(record.deadline) ? record.deadline * 1000 : NaN;
+  if (Number.isFinite(deadlineMs) && nowMs <= deadlineMs) return true;
+  const ts = [record.unconfirmed_at, record.finished_at, record.progress?.updated_at, record.started_at, record.created_at]
+    .map((v) => (typeof v === 'string' ? Date.parse(v) : (typeof v === 'number' ? v * (v < 1e12 ? 1000 : 1) : NaN)))
+    .find(Number.isFinite) ?? (Number.isFinite(modifiedAtMs) ? modifiedAtMs : deadlineMs);
+  if (!Number.isFinite(ts)) return true;
+  return nowMs - ts <= UNCONFIRMED_HOLD_MS;
+}
+
+export function isRunOccupying(record, nowMs = Date.now(), modifiedAtMs = null) {
+  return Boolean(record) && (ACTIVE_STATES.has(record.state) || isRecentUnconfirmedRun(record, nowMs, modifiedAtMs));
+}
+
+export function controlReason(record, runner, action) {
+  const canReachTurn = ['running', 'waiting_gemini'].includes(record.state)
+    || (action === 'interrupt' && record.remote_turn_unconfirmed);
+  if (!canReachTurn) return 'inactive';
+  if (typeof runner?.[action] !== 'function' || runner.capabilities?.[action] === false || record.runtime_capabilities?.[action] === false) {
+    return 'unsupported';
+  }
+  if (runner.canControl?.(record, action) === false) return 'missing_identity';
+  if (action === 'steer' && runner.id === 'opencode' && (!serverOf(record) || !nativeSessionId(record))) {
+    return 'missing_identity';
+  }
+  return null;
+}
+
+export function runnerCanControl(record, action) {
+  return controlReason(record, getRunner(cliOf(record)), action) === null;
+}
+
+export function runRuntimeSummary(record) {
+  const result = record.result || {};
+  const cli = record.cli || result.cli || 'codex';
+  const runtime = {
+    ...result, ...record, cli,
+    runtime_capabilities: record.runtime_capabilities ?? result.runtime_capabilities,
+  };
+  const runner = getRunner(cli);
+  const steerReason = controlReason(runtime, runner, 'steer');
+  const interruptReason = controlReason(runtime, runner, 'interrupt');
+  const stringField = (value, max) => typeof value === 'string' ? value.slice(0, max) || null : null;
+  return {
+    cli: stringField(cli, 32), can_control: !steerReason, can_steer: !steerReason,
+    can_interrupt: !interruptReason || Boolean(record.actor && ACTIVE_STATES.has(record.state)),
+    ...(record.root_run_id ? { root_run_id: record.root_run_id, parent_run_id: record.parent_run_id, actor: record.actor, depth: record.depth } : {}),
+    control_reason: record.state === 'queued' ? 'waiting_for_turn' : (steerReason && interruptReason),
+    native_session_id: stringField(nativeSessionId(runtime), 512),
+    codex_thread_id: stringField(runtime.codex_thread_id, 512),
+    transport: stringField(runtime.transport, 64),
+    requested_effort: stringField(runtime.requested_effort, 32),
+    requested_sandbox: stringField(runtime.requested_sandbox, 32),
+    applied_effort: stringField(runtime.applied_effort, 32),
+    applied_read_only: stringField(runtime.applied_read_only, 32),
+    runtime_capabilities: runtimeCapabilities(runtime),
+  };
+}
+
+export function runBoardTelemetry(record) {
+  const implicit = record?.implicit_swarm_worker === true;
+  const explicit = Boolean(!implicit && record?.swarm_id && record?.swarm_agent);
+  const rawMode = record?.board_tool_mode ?? record?.result?.board_tool_mode;
+  const board_tool_mode = !explicit ? 'none'
+    : (['dynamic', 'mcp', 'cli', 'none'].includes(rawMode) ? rawMode : 'none');
+  const board_capable = explicit && board_tool_mode !== 'none';
+  const workerPosts = record?.board_posts_worker ?? record?.result?.board_posts_worker;
+  const autoPosts = record?.board_posts_auto ?? record?.result?.board_posts_auto;
+  const toolErrors = record?.board_tool_errors ?? record?.result?.board_tool_errors;
+  return {
+    board_tool_mode,
+    board_capable,
+    ...(Number.isInteger(workerPosts) ? { board_posts_worker: workerPosts } : {}),
+    ...(Number.isInteger(autoPosts) ? { board_posts_auto: autoPosts } : {}),
+    ...(Number.isInteger(toolErrors) && toolErrors > 0 ? { board_tool_errors: toolErrors } : {}),
+  };
+}
+
+function fitString(text, bytes, tail = false) {
+  if (typeof text !== 'string') return undefined;
+  if (bytes <= 0) return '';
+  if (text.length <= bytes && Buffer.byteLength(JSON.stringify(text)) - 2 <= bytes) return text;
+  const chars = Array.from(tail ? text.slice(-bytes) : text.slice(0, bytes));
+  if (tail) chars.reverse();
+  let count = 0;
+  for (const char of chars) {
+    bytes -= Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (bytes < 0 || /^[\uD800-\uDBFF]$/u.test(char)) break;
+    count++;
+  }
+  const kept = chars.slice(0, count);
+  return (tail ? kept.reverse() : kept).join('');
+}
+
+function recoverPartialEvidence(record, sessionsDir) {
+  const existing = record.progress?.partial_evidence;
+  if (existing && Buffer.byteLength(JSON.stringify(existing)) <= 2048) return existing;
+  const commands = [], messages = [];
+  let fd;
+  try {
+    fd = openSync(join(runDirectory(record.run_id, sessionsDir), 'events.jsonl'), 'r');
+    visitJournal(fd, fstatSync(fd).size, 0, ({ method, params }) => {
+      if (method === 'item/completed' && params?.item?.type === 'commandExecution'
+          && ['completed', 'failed'].includes(params.item.status)) {
+        commands.push({ command: fitString(params.item.command, 160),
+          ...(Number.isInteger(params.item.exitCode) ? { exit_code: params.item.exitCode } : {}),
+          output_excerpt: fitString(params.item.aggregatedOutput || params.item.output, 300, true) });
+      }
+      if (method === 'item/completed' && params?.item?.type === 'agentMessage' && params.item.text?.trim()) {
+        messages.push(params.item.text);
+      }
+    });
+  } catch (error) {
+    if (!['ENOENT', 'EACCES'].includes(error.code)) throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  const evidence = {};
+  const lastMessage = messages.at(-1) || (typeof record.progress?.last_message === 'string' ? record.progress.last_message : '');
+  if (lastMessage) evidence.last_message = fitString(lastMessage, 300);
+  const touched = [...new Set((record.progress?.touched_files || record.result?.touched_files || [])
+    .filter(file => typeof file === 'string' && file))].slice(0, 8);
+  if (touched.length) evidence.touched_files = touched.map(file => fitString(file, 120));
+  if (commands.length) evidence.recent_commands = commands.slice(-5);
+  while (Object.keys(evidence).length && Buffer.byteLength(JSON.stringify(evidence)) > 2048) {
+    const withOutput = evidence.recent_commands?.filter(command => command.output_excerpt);
+    const longest = withOutput?.sort((left, right) => right.output_excerpt.length - left.output_excerpt.length)[0];
+    if (longest) {
+      longest.output_excerpt = fitString(longest.output_excerpt, Math.max(0, Math.floor(longest.output_excerpt.length / 2)), true);
+      if (!longest.output_excerpt) delete longest.output_excerpt;
+    } else if (evidence.last_message) {
+      evidence.last_message = fitString(evidence.last_message, Math.max(0, Math.floor(evidence.last_message.length / 2)));
+      if (!evidence.last_message) delete evidence.last_message;
+    } else if (evidence.recent_commands?.length > 1) {
+      evidence.recent_commands.shift();
+    } else if (evidence.touched_files?.length > 1) {
+      evidence.touched_files.pop();
+    } else {
+      delete evidence.recent_commands;
+      delete evidence.touched_files;
+      delete evidence.last_message;
+    }
+  }
+  return Object.keys(evidence).length ? evidence : undefined;
+}
+
+export function attachPartialEvidence(record, sessionsDir) {
+  if (!['failed', 'outcome_unknown'].includes(record.state)) return;
+  const evidence = recoverPartialEvidence(record, sessionsDir);
+  if (!evidence) return;
+  record.progress = { ...record.progress, partial_evidence: evidence };
+}
+
+export function changedFiles(record) {
+  const status = record.after?.status?.trim();
+  return status && status !== record.before?.status?.trim()
+    ? status.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : record.changed_files;
+}
+
+function failedCommands(commands) {
+  return commands.filter(entry => Number.isInteger(entry?.exit_code) && entry.exit_code !== 0)
+    .slice(0, 3).map(entry => ({ command: fitString(entry.command, 160), exit_code: entry.exit_code,
+      output_tail: fitString(entry.output_tail || entry.output, 240, true) }));
+}
+
+function sessionHoldRemainingSec(record, nowMs = Date.now()) {
+  if (record.deadline != null && Number.isFinite(record.deadline)) {
+    return Math.max(0, Math.ceil(record.deadline - nowMs / 1000));
+  }
+  const ts = [record.unconfirmed_at, record.finished_at, record.progress?.updated_at, record.started_at, record.created_at]
+    .map(value => typeof value === 'string' ? Date.parse(value) : (typeof value === 'number' ? value * (value < 1e12 ? 1000 : 1) : NaN))
+    .find(Number.isFinite);
+  return Number.isFinite(ts) ? Math.max(0, Math.ceil(UNCONFIRMED_HOLD_MS - (nowMs - ts))) : Math.ceil(UNCONFIRMED_HOLD_MS / 1000);
+}
+
+export function compactRunReceipt(record, stall) {
+  const result = record.result || {}, progress = record.progress || {};
+  const receipt = { ...stall };
+  if (['failed', 'outcome_unknown'].includes(record.state)) {
+    const evidence = progress.partial_evidence || recoverPartialEvidence(record, resolveSessionsDir());
+    if (evidence && Object.keys(evidence).length) receipt.partial_evidence = evidence;
+  }
+  if (record.state === 'outcome_unknown' && record.remote_turn_unconfirmed) {
+    receipt.session_hold_remaining_sec = sessionHoldRemainingSec(record);
+    receipt.unlock_hint = `gpt_ctl(action="interrupt", run_id="${record.run_id}")`;
+  }
+  for (const key of ['run_id', 'session_id', 'state', 'cli', 'model', 'tier', 'sandbox', 'cwd', 'worktree_path',
+    'elapsed_sec', 'created_at', 'finished_at', 'waiting_since']) {
+    const value = record[key] ?? result[key];
+    if (value != null && value !== '' && !(key === 'waiting_since' && receipt.finished_at)) {
+      receipt[key] = typeof value === 'string' ? fitString(value, 384) : value;
+    }
+  }
+  receipt.full_command = `gempt-wait --full ${record.run_id}`;
+  const paths = new Set();
+  for (const [key, files] of [['changed_files', changedFiles(record) ?? result.changed_files],
+    ['touched_files', progress.touched_files ?? result.touched_files]]) {
+    for (const file of files || []) {
+      if (typeof file !== 'string' || !file) continue;
+      const path = key === 'changed_files' ? file.replace(/^[MADRCUT?!]{1,2} +/, '') : file;
+      if (paths.has(path)) continue;
+      paths.add(path);
+      if (paths.size <= 12) (receipt[key] ??= []).push(fitString(file, 120));
+    }
+  }
+  if (paths.size) receipt.files_total = paths.size;
+  const commands = Array.isArray(result.commands) ? result.commands : progress.recent_commands || [];
+  receipt.command_count = commands.length;
+  const failures = failedCommands(commands);
+  if (failures.length) receipt.failed_commands = failures;
+  const verification = result.verification;
+  if (verification) {
+    const checks = failedCommands(verification.checks || []).map(check => {
+      const duplicate = failures.some(entry => entry.command === check.command && entry.exit_code === check.exit_code && entry.output_tail === check.output_tail);
+      return duplicate ? { command: check.command, exit_code: check.exit_code } : check;
+    });
+    receipt.verification = { status: fitString(verification.status, 64),
+      summary: fitString(verification.summary ?? (typeof verification === 'string' ? verification : undefined), 300),
+      ...(checks.length ? { checks } : {}) };
+  }
+  const rawUsage = result.usage ?? progress.token_usage;
+  if (rawUsage) {
+    const usage = normalizeUsage(rawUsage);
+    if (Object.keys(usage).length) receipt.usage = { ...usage,
+      cache_hit_ratio: cacheHitRatio(usage) ?? (Number.isFinite(rawUsage.cache_hit_ratio) ? rawUsage.cache_hit_ratio : undefined) };
+  }
+  const warnings = result.warnings ?? record.warnings;
+  if (warnings?.length) receipt.warnings = (Array.isArray(warnings) ? warnings : [warnings]).slice(0, 3).map(w => fitString(String(w), 120));
+  if (record.error) receipt.error = fitString(String(record.error), 400);
+  if (record.state === 'waiting_gemini') Object.assign(receipt, {
+    pending_tool_call: record.pending_tool_call ?? pendingToolCalls(record)[0], ...replyFields(record),
+  });
+  const text = result.text || progress.last_message || '';
+  receipt.text = '';
+  const size = () => Buffer.byteLength(JSON.stringify(receipt));
+  if (text.length <= RECEIPT_BYTES && size() + Buffer.byteLength(JSON.stringify(text)) - 2 <= RECEIPT_BYTES) {
+    receipt.text = text;
+    return receipt;
+  }
+  receipt.truncated = true;
+  for (const key of ['touched_files', 'changed_files', 'warnings']) {
+    if (size() <= RECEIPT_BYTES) break;
+    delete receipt[key];
+  }
+  if (size() > RECEIPT_BYTES && receipt.verification) delete receipt.verification.checks;
+  if (size() > RECEIPT_BYTES) delete receipt.failed_commands;
+  receipt.text = fitString(text, RECEIPT_BYTES - size());
+  return receipt;
+}
+
+export function toolReplyPath(directory, callId) {
+  if (typeof callId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(callId)) throw new Error('Invalid tool call_id.');
+  return join(directory, 'tool_replies', `${callId}.json`);
+}
+
+export function pendingToolCalls(record) {
+  if (record?.state !== 'waiting_gemini') return [];
+  const calls = Array.isArray(record.pending_tool_calls) ? record.pending_tool_calls : [record.pending_tool_call];
+  return calls
+    .filter((call) => typeof call?.call_id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(call.call_id));
+}
+
+export function buildReplyCommand(runId, callId) {
+  runDirectory(runId);
+  toolReplyPath('', callId);
+  return `gempt reply-tool ${runId} ${callId} "<answer>"`;
+}
+
+export function replyFields(record) {
+  const replies = pendingToolCalls(record).map(({ call_id }) => ({
+    call_id: call_id, reply_command: buildReplyCommand(record.run_id, call_id),
+  }));
+  return replies.length ? { reply_command: replies[0].reply_command,
+    ...(replies.length > 1 ? { reply_commands: replies } : {}) } : {};
+}
+
+export function normalizeRunIds(runIds) {
+  const ids = [...new Set((typeof runIds === 'string' ? runIds.split(',') : runIds)
+    .filter((id) => typeof id === 'string').map((id) => id.trim()).filter(Boolean))];
+  if (!ids.length) throw new Error('At least one run_id is required.');
+  for (const id of ids) runDirectory(id);
+  return ids;
+}
+
+function executable(path) {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function formatWaitInvocation(args, env = process.env) {
+  const shims = process.platform === 'win32' ? ['gempt-wait.cmd', 'gempt-wait.exe', 'gempt-wait'] : ['gempt-wait'];
+  const onPath = (env.PATH || env.Path || '').split(delimiter).filter(Boolean).some((dir) =>
+    shims.some((shim) => executable(join(dir, shim))));
+  if (onPath && !['1', 'true', 'yes'].includes(env.GEMPT_DISABLE_WAIT_SHIM?.trim())) return `gempt-wait ${args}`;
+  const nodeBin = resolveNodeExecutable({ env });
+  if (process.platform === 'win32') {
+    const shell = String(env.GEMPT_SHELL || '').trim().toLowerCase();
+    if (shell === 'cmd') {
+      const q = (text) => `"${text.replaceAll('"', '""')}"`;
+      return `${q(nodeBin)} ${q(waitPath)} ${args}`;
+    }
+    const q = (text) => `'${text.replaceAll("'", "''")}'`;
+    return `& ${q(nodeBin)} ${q(waitPath)} ${args}`;
+  }
+  const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+  return `${quote(nodeBin)} ${quote(waitPath)} ${args}`;
+}
+
+export function buildWaitCommand(runIds, { waitAll = false, env = process.env } = {}) {
+  const ids = normalizeRunIds(Array.isArray(runIds) ? runIds : String(runIds));
+  const args = `--compact ${waitAll ? '--all ' : ''}${ids.join(',')}`;
+  return formatWaitInvocation(args, env);
+}
+
+export function buildBoardWaitCommand(swarmId, { since = 0, mentionsOnly = true, env = process.env } = {}) {
+  const cleanId = String(swarmId || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(cleanId)) {
+    throw new Error(`Invalid swarm_id '${swarmId}'.`);
+  }
+  const parts = ['--compact', '--board', cleanId];
+  const after = Math.max(0, Math.trunc(Number(since) || 0));
+  if (after > 0) parts.push('--since', String(after));
+  if (mentionsOnly === false) parts.push('--all-messages');
+  return formatWaitInvocation(parts.join(' '), env);
+}
+
+export function nextPollDelay(previousMs, changed) {
+  return changed || !previousMs ? 150 : Math.min(previousMs * 2, 600);
+}
+
+export const WARM_SESSION_TTL_MS = 5 * 60_000;
+export const WARM_SESSION_CONTEXT_LIMIT = 120_000;
+
+export function journalEvidence(record, directory) {
+  const turnId = turnOf(record);
+  return turnId ? turnEvidence(join(directory, 'events.jsonl'), threadOf(record), turnId) : {};
+}
+
+export function rootRunTotals(records) {
+  const totalByRoot = new Map();
+  const roots = new Set(records.filter((run) => run.gpt_lead || run.parent_run_id).map((run) => run.root_run_id));
+  for (const run of records) {
+    if (!run.root_run_id || !roots.has(run.root_run_id)) continue;
+    const group = totalByRoot.get(run.root_run_id) || { fresh_tokens: 0, turns: 0, helpers: new Map() };
+    const usage = normalizeUsage([run.result?.usage, run.progress?.token_usage, run.usage]
+      .find((value) => value && Object.keys(value).length));
+    group.fresh_tokens += Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0)) + (usage.output_tokens || 0);
+    group.turns++;
+    if (run.parent_run_id) {
+      const key = run.swarm_agent || run.run_id;
+      const prior = group.helpers.get(key);
+      if (!prior || String(prior.created_at) < String(run.created_at)) group.helpers.set(key, run);
+    }
+    totalByRoot.set(run.root_run_id, group);
+  }
+  return new Map([...totalByRoot].map(([id, { fresh_tokens, turns, helpers }]) => {
+    const latest = [...helpers.values()];
+    return [id, { fresh_tokens, turns, helpers: helpers.size,
+      active: latest.filter((run) => ACTIVE_STATES.has(run.state)).length,
+      failed: latest.filter((run) => ['failed', 'interrupted', 'outcome_unknown'].includes(run.state)).length }];
+  }));
+}
+
+export function runWithinRoot(record, root) {
+  return !root || recordInWorkspace(record, [resolvePath(root)]);
+}
+
+function dispatchHostContext(config, sourceCwd, requestedCwd) {
+  const source = readHostContext(config, sourceCwd, { preferToolCwd: true });
+  if (samePath(sourceCwd, requestedCwd)) return source;
+  const requested = readHostContext(config, requestedCwd, { preferToolCwd: true });
+  return requested.recorded_at_ms || !source.conversation_id ? requested : source;
+}
+
+function dispatchPolicyHost(args, prior, context, raw) {
+  const explicit = sessionPolicyHost(args, prior);
+  if (explicit) return explicit;
+  if (!prior && context.recorded_at_ms) return context.conversation_id;
+  const inferred = prior?.host_conversation_id || context.conversation_id;
+  return inferred && getWorkSplit(resolveEffectiveConfig(raw, inferred)) === 'autopilot' ? inferred : null;
+}
+
+export function checkRunPolicy(args, { configPath, sessionsDir }) {
+  const prior = args.session_id ? readJsonSafe(join(sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
+  const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : null;
+  const source = cwd && (recordSourceCwd({ cwd, source_cwd: prior?.source_cwd }) || cwd);
+  const context = source ? dispatchHostContext(configPath, source, cwd) : {};
+  const raw = readJsonSafe(configPath);
+  const host = dispatchPolicyHost(args, prior, context, raw);
+  const cfg = resolveEffectiveConfig(raw, host);
+  return checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_run', args, {
+    bypass: workSplitBypass(configPath, args.host_conversation_id?.trim() || prior?.host_conversation_id || context.conversation_id),
+  });
+}
+
+export function canReuseSession(session, run, target, workSplit, allowUpgrade, sessionsDir) {
+  if (!session || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
+      || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
+      || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
+      || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway
+      || Date.now() - Date.parse(run.finished_at) > WARM_SESSION_TTL_MS) return false;
+  if (workSplit === 'assist' && (session.access === 'change' || (!target.unrestrictedInspect
+      && (session.sandbox !== 'read-only' || target.sandbox !== 'read-only')))) return false;
+  if (!target.unrestrictedInspect && session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
+  if (!target.unrestrictedInspect && session.sandbox === 'read-only' && target.sandbox !== 'read-only' && !allowUpgrade) return false;
+  const turns = Object.values(session.turn_details || {});
+  const latest = turns.at(-1);
+  if (latest?.run_id !== run.run_id || turns.some(turn => turn?.host_conversation_id !== run.host_conversation_id)) return false;
+  const contextTokens = latest.context_tokens ?? run.progress?.context_tokens;
+  if (Number.isSafeInteger(contextTokens) && contextTokens > 0) return contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  let tokens = 0;
+  for (const turn of turns) {
+    tokens += normalizeUsage(turn.usage || {}).total_tokens ?? Infinity;
+    if (tokens >= WARM_SESSION_CONTEXT_LIMIT) break;
+  }
+  if (tokens < WARM_SESSION_CONTEXT_LIMIT) return true;
+  if (run.transport !== 'app-server') return false;
+  try {
+    return journalEvidence(run, runDirectory(run.run_id, sessionsDir)).contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  } catch {
+    return false;
+  }
+}
+
+export { dispatchHostContext, dispatchPolicyHost };

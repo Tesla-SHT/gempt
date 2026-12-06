@@ -8,6 +8,7 @@ import { readHostContext } from './host-context.mjs';
 import { cacheHitRatio } from './token-usage.mjs';
 import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMemberActivity, readRunCached, runSummary } from './live-service.mjs';
 import { interruptRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
+import { listIndexedRunEntries } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
@@ -647,9 +648,12 @@ function enrichAttention(item, roster) {
 
 function relatedRuns({ sessionsDir, roots }, ids, swarmsById) {
   const matching = [];
-  for (const { id, stat } of stateEntries(sessionsDir)) {
+  let entries;
+  try { entries = listIndexedRunEntries({ sessionsDir, includeState: true }); } catch { /* Use the directory scan. */ }
+  for (const entry of entries ?? stateEntries(sessionsDir)) {
+    const { id, stat } = entry;
     let record;
-    try { record = readRunCached(id, sessionsDir, { stat, readonly: true }); } catch { continue; }
+    try { record = readRunCached(id, sessionsDir, { stat, indexed: entry.record ? entry : undefined, readonly: true }); } catch { continue; }
     const host = record.host_conversation_id || swarmsById.get(record.swarm_id)?.host_conversation_id;
     if (ids.has(host) && recordInWorkspace(record, roots)) matching.push({ ...record, host_conversation_id: host });
   }

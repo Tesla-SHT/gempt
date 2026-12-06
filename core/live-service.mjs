@@ -8,6 +8,7 @@ import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { ACTIVE_STATES, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
+import { listIndexedRunEntries, readIndexedRunEntry } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
@@ -22,10 +23,16 @@ const firstObject = (...values) => values.map(object).find((value) => Object.key
 const RUN_STATE_CACHE_LIMIT = 1024;
 const runStateCache = new Map();
 
-export function readRunCached(runId, sessionsDir, { stat, readonly = false, allowLegacyId = false } = {}) {
+export function readRunCached(runId, sessionsDir, { stat, indexed: indexedEntry = null, readonly = false, allowLegacyId = false } = {}) {
   const path = join(runDirectory(runId, sessionsDir), 'state.json');
+  let indexed = indexedEntry;
+  if (!indexed) {
+    try { indexed = readIndexedRunEntry(runId, { sessionsDir }); } catch { /* Use state.json below. */ }
+  }
   stat ??= statSync(path, { throwIfNoEntry: false });
-  const version = stat && `${stat.mtimeMs}:${stat.size}`;
+  if (!stat) indexed = null;
+  const version = indexed ? `idx:${indexed.updated_at}:${stat?.mtimeMs}:${stat?.size}`
+    : stat && `${stat.mtimeMs}:${stat.size}`;
   const cached = runStateCache.get(path);
   if (version && cached?.version === version) {
     runStateCache.delete(path);
@@ -152,9 +159,13 @@ export function scopedRunRecords(args, options) {
   const workspace = bound && bound === active ? workspaceName(roots?.[0] ?? array(context.workspace_paths)[0]) : '';
   let sessionCount = 0;
   const items = [];
-  for (const { id, stat } of stateEntries(sessionsDir)) {
+  let entries;
+  try { entries = listIndexedRunEntries({ sessionsDir, includeState: true }); } catch { /* Use the directory scan. */ }
+  const candidates = entries ?? stateEntries(sessionsDir);
+  for (const entry of candidates) {
+    const { id, stat } = entry;
     try {
-      const record = readRunCached(id, sessionsDir, { stat, readonly: true });
+      const record = readRunCached(id, sessionsDir, { stat, indexed: entry.record ? entry : undefined, readonly: true });
       if (!inScope(record)) continue;
       const matches = Boolean(bound && record.host_conversation_id === bound);
       if (matches) sessionCount++;
