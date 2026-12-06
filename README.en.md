@@ -1,8 +1,8 @@
-# GemPT v0.11.2
+# GemPT v1.0.0
 
 > **Dual-Engine Orchestration for Antigravity × GPT & 11 Pluggable Execution CLIs**
 >
-> Keep Gemini in the foreground for architecture discussions and visual verification while delegating heavy engineering work to GPT/Codex and 11 execution CLIs — complete with isolated Git worktrees, native thread-fork context reuse, 4-mode two-way hard-gated work splitting, and a unified Swarm / Hive workbench.
+> Keep Gemini in the foreground for architecture discussions and visual verification while delegating heavy engineering work to GPT/Codex and 11 execution CLIs — complete with isolated Git worktrees, native thread-fork context reuse, 6-tier proportional work splitting, four-layer Autopilot orchestration, and a unified Swarm / Hive workbench.
 
 [中文文档](./README.md) · [Antigravity Plugin README](./plugin/README.md) · [Releases](https://github.com/Tesla-SHT/gempt/releases) · [Third-Party Licenses](./THIRD_PARTY_LICENSES.txt)
 
@@ -14,11 +14,18 @@ GemPT enables Gemini to consult any delegate model available in Magpie (`gpt_ask
 
 Runtime code uses only Node.js built-in modules (`>= 22.13.0`). The GemPT panel ships prebuilt with full third-party license notices in [THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt).
 
+## v1.0.0 Highlights
+
+- **Six-tier proportional work split & four-layer Autopilot.** From `gemini` to `autopilot`, work is allocated by GPT’s fresh-token share. `Human → Gemini → GPT Lead → GPT Workers` coordinate through `board_join`, child waits, and lineage usage aggregation, with parent-child hierarchy in the sidebar.
+- **Core architecture & storage overhaul.** SQLite indexed run storage and concurrency fixes; Evolution Round adds verification gates, `owned_paths`, DAG orchestration, ACP / stdio-duplex, a circuit breaker, dead-run reclamation, fresh-cache v2, and a refactored Overview.
+- **R1–R8 performance & cache improvements.** Dual-side prompt-cache key sharing, hot-session reuse, runner probe short-circuiting and capability caching, and zero-pollution dynamic metadata.
+- **Pluggable CLIs & bidirectional control.** Pi / Step runners, Claude duplex steering, Gemini Board MCP, session routing policies and named presets, plus managed Codex Desktop/CLI instance isolation.
+
 ## Prerequisites
 
 - **Node.js `>= 22.13.0`**
 - **Magpie `>= 0.1.1340`** ([yetone/magpie](https://github.com/yetone/magpie) / [usemagpie.ai](https://usemagpie.ai)), connected to at least one chat model. GPT is recommended. Set the gateway address in GemPT if using a custom endpoint.
-- **Magpie-side GemPT plugin `0.11.2`**: hosts the `Plugins → GemPT` control page and manages the shared Codex `app-server` (installing Codex CLI alone cannot replace it).
+- **Magpie-side GemPT plugin `1.0.0`**: hosts the `Plugins → GemPT` control page and manages the shared Codex `app-server` (installing Codex CLI alone cannot replace it).
 - **Codex CLI** (`npm install -g @openai/codex`, tested with `0.164.0`): required for `gpt_run` repository execution (optional if you only use `gpt_ask`).
 - **Git**: required when using `workspace="share"` for isolated worktrees.
 
@@ -30,7 +37,7 @@ Search for **GemPT** directly in the Magpie Plugin Marketplace, or install from 
 
 ```bash
 # Recommended: install from the GitHub release tag
-magpie plugin add github:Tesla-SHT/gempt#v0.11.2
+magpie plugin add github:Tesla-SHT/gempt#v1.0.0
 ```
 
 > **Note:** `gempt` is not yet published on the npm registry; do not run bare `magpie plugin add gempt` yet (it returns 404).
@@ -45,10 +52,10 @@ Installation targets the account running Magpie. For a custom layout, set `GEMPT
 
 ```bash
 # Recommended: one-command install from the GitHub release tag
-npx --yes github:Tesla-SHT/gempt#v0.11.2 install-agy
+npx --yes github:Tesla-SHT/gempt#v1.0.0 install-agy
 ```
 
-> **Note:** Since `gempt` is not yet published on the npm registry, use the GitHub tag above or install from a local checkout (bare `npx --yes gempt@0.11.2 install-agy` is not yet active).
+> **Note:** Since `gempt` is not yet published on the npm registry, use the GitHub tag above or install from a local checkout (bare `npx --yes gempt@1.0.0 install-agy` is not yet active).
 
 From a local checkout:
 - **Linux / macOS**: `bash install.sh`
