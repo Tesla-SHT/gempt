@@ -36,7 +36,7 @@ function mountSidecar() {
   const settingsKey = document.documentElement.dataset.settingsKey;
   const opaque = self.origin === "null";
   const fetchPage = !opaque && bridge?.fetch ? bridge.fetch.bind(bridge) : fetch;
-  let workspaceUris;
+  let workspaceUris = [];
   const sidecar = {
     ui: bridge?.ui,
     onWorkspaceChange(listener) {
@@ -59,7 +59,7 @@ function mountSidecar() {
         },
         body: JSON.stringify({ path, body: body === undefined ? undefined : JSON.parse(body), conversationId: conversation() ?? undefined,
           settingsKey: body === undefined ? undefined : settingsKey,
-          workspaceUris: (path.startsWith("./api/live/") || path.startsWith("./api/swarm/")) ? workspaceUris : undefined }),
+          workspaceUris: workspaceUris ?? [] }),
       });
     } finally {
       cleanup();

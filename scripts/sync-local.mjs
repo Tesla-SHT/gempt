@@ -3,10 +3,12 @@
  * Sync local GemPT checkout to installed Antigravity plugin and reload Magpie plugin.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { agyInstallPaths, resolveHomeDir } from '../core/bundle-paths.mjs';
 import { buildMagpieCliEnv, findMagpieCli } from '../core/magpie.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -24,8 +26,39 @@ function normalizeSpecPath(value) {
   return resolve(String(value || '')).toLowerCase();
 }
 
-function findLocalMagpieSpec() {
-  const dir = process.env.MAGPIE_CONFIG_DIR || join(homedir(), '.config', 'magpie');
+export const BUNDLE_PARITY_FILES = Object.freeze([
+  'core/assets/http-ui/app.js',
+  'core/run-journal.mjs',
+  'magpie_plugin/lib/page-api.mjs',
+]);
+
+function sha256(file) {
+  try {
+    return createHash('sha256').update(readFileSync(file)).digest('hex');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export function verifyInstalledBundleParity(target, env = process.env) {
+  const installed = agyInstallPaths(target, undefined, env).target;
+  const mismatches = [];
+  for (const file of BUNDLE_PARITY_FILES) {
+    const workspaceHash = sha256(join(ROOT, file));
+    const installedHash = sha256(join(installed, 'runtime', file));
+    if (!workspaceHash || !installedHash || workspaceHash !== installedHash) {
+      mismatches.push(`${file}: workspace=${workspaceHash || 'missing'} installed=${installedHash || 'missing'}`);
+    }
+  }
+  if (mismatches.length) {
+    throw new Error(`[sync:local] Installed bundle SHA-256 parity check failed for ${installed}:\n${mismatches.join('\n')}`);
+  }
+  return { target: installed, files: [...BUNDLE_PARITY_FILES] };
+}
+
+function findLocalMagpieSpec(env = process.env) {
+  const dir = env.MAGPIE_CONFIG_DIR || join(resolveHomeDir(env), '.config', 'magpie');
   const file = join(dir, 'plugins.json');
   if (!existsSync(file)) return '';
   try {
@@ -73,7 +106,7 @@ export function shouldSkipMagpieSelfReload(env = process.env) {
   return Boolean(String(env?.GEMPT_RUN_ID || '').trim() || String(env?.GEMPT_WORKER_CONTEXT || '').trim());
 }
 
-export function syncLocal({ env = process.env } = {}) {
+export function syncLocal({ env = process.env, target } = {}) {
   console.log('[sync:local] 1/3 Building HTTP UI bundle...');
   if (npm) {
     run(process.execPath, [npm, 'run', 'build:mcp-app'], { env });
@@ -82,9 +115,12 @@ export function syncLocal({ env = process.env } = {}) {
   }
 
   console.log('[sync:local] 2/3 Installing Antigravity plugin & shims...');
-  run(process.execPath, [join(ROOT, 'bin', 'gempt.mjs'), 'install-agy'], { env });
+  const installArgs = target ? ['--target', target] : [];
+  run(process.execPath, [join(ROOT, 'bin', 'gempt.mjs'), 'install-agy', ...installArgs], { env });
+  const parity = verifyInstalledBundleParity(target, env);
+  console.log(`[sync:local] Installed bundle SHA-256 parity verified (${parity.files.length} files).`);
 
-  const localSpec = findLocalMagpieSpec();
+  const localSpec = findLocalMagpieSpec(env);
   const magpieCli = localSpec ? resolveMagpieCli() : '';
   if (localSpec && magpieCli && shouldSkipMagpieSelfReload(env)) {
     console.log(`[sync:local] 3/3 Skipped Magpie reload (running inside GemPT worker ${env.GEMPT_RUN_ID || ''}; reloading Magpie plugin from inside a worker kills the host. Run \`magpie plugin off/on\` outside GemPT or set GEMPT_ALLOW_SELF_RELOAD=1).`);
@@ -104,5 +140,11 @@ export function syncLocal({ env = process.env } = {}) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-  syncLocal();
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: { target: { type: 'string' } },
+    allowPositionals: false,
+  });
+  if (values.target !== undefined && !values.target.trim()) throw new Error('--target must not be empty.');
+  syncLocal({ target: values.target });
 }
