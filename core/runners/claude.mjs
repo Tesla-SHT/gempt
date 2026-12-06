@@ -112,7 +112,13 @@ export const claudeRunner = {
       onIdentity,
     });
 
-    const permissionMode = sandbox === 'read-only' ? 'plan' : 'acceptEdits';
+    const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    const permissionMode = sandbox === 'read-only'
+      ? 'plan'
+      : (sandbox === 'danger-full-access' && !isRoot && supports(/bypassPermissions\b/))
+        ? 'bypassPermissions'
+        : 'acceptEdits';
     const args = [
       '-p',
       '--output-format', 'stream-json',
@@ -121,9 +127,15 @@ export const claudeRunner = {
     ];
     if (model) args.push('--model', model);
     const level = String(ctx.effort || '').toLowerCase();
-    const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
     const partialMessages = supports(/--include-partial-messages\b/);
     if (partialMessages) args.push('--include-partial-messages');
+    const permissionPromptsNone = supports(/--permission-prompts\b/);
+    if (permissionPromptsNone) args.push('--permission-prompts', 'none');
+    const excludeDynamicPrompt = supports(/--exclude-dynamic-system-prompt-sections\b/);
+    if (excludeDynamicPrompt) args.push('--exclude-dynamic-system-prompt-sections');
+    const forwardSubagentText = supports(/--forward-subagent-text\b/);
+    if (forwardSubagentText) args.push('--forward-subagent-text');
+    if (supports(/--no-chrome\b/)) args.push('--no-chrome');
     const strictMcp = String(env.GEMPT_CLAUDE_INHERIT_MCP || '0').trim() !== '1' && supports(/--strict-mcp-config\b/);
     const canSetEffort = supports(/--effort\b/);
     const appliedEffort = canSetEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(level) ? level : null;
@@ -139,6 +151,9 @@ export const claudeRunner = {
         ...this.capabilities, persistent: duplex, steer: duplex, effort: canSetEffort, fork: canFork,
         ...(partialMessages ? { partialMessages: true } : {}),
         ...(strictMcp ? { strictMcp: true } : {}),
+        ...(permissionPromptsNone ? { permissionPromptsNone: true } : {}),
+        ...(excludeDynamicPrompt ? { excludeDynamicSystemPrompt: true } : {}),
+        ...(forwardSubagentText ? { forwardSubagentText: true } : {}),
       },
     });
     if (ctx.nativeFork && !fork) {

@@ -97,7 +97,7 @@ test('each runner imports independently and exposes its inspect route and Live c
     assert.deepEqual(Object.keys(route.info.capabilities).sort(), keys);
     assert.deepEqual(route.info.capabilities, capabilities);
     assert.equal(capabilities.fork, ['codex', 'opencode', 'claude', 'pi', 'step', 'grok'].includes(id));
-    assert.equal(capabilities.effort, ['codex', 'opencode', 'claude', 'pi', 'step', 'kimi', 'copilot'].includes(id));
+    assert.equal(capabilities.effort, ['codex', 'opencode', 'claude', 'pi', 'step', 'kimi', 'copilot', 'qoder'].includes(id));
     assert.equal(capabilities.osSandbox, ['codex', 'grok'].includes(id));
     assert.equal(capabilities.askGemini, id === 'codex');
     assert.equal(capabilities.boardMcp, ['codex', 'opencode', 'claude', 'gemini', 'step'].includes(id));
@@ -1368,7 +1368,7 @@ if (id === 'gemini') {
     const payload = JSON.parse(match[1]);
     const flags = inspectFlags[id];
     assert.deepEqual(payload.args.slice(payload.args.indexOf(flags[0]), payload.args.indexOf(flags[0]) + flags.length), flags, id);
-    const effort = { pi: 'high', kimi: 'on', copilot: 'high' }[id] ?? null;
+    const effort = { pi: 'high', kimi: 'on', copilot: 'high', qoder: 'high' }[id] ?? null;
     checkReceipt(done, sessionsDir, { readOnly: getRunner(id).capabilities.readOnly, effort });
     if (id === 'pi') assert.equal(payload.args[payload.args.indexOf('--thinking') + 1], 'high');
     if (id === 'kimi') assert.ok(payload.args.includes('--thinking'));

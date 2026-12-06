@@ -10,7 +10,10 @@ import {
   opencodeRunner,
   permissionRules,
   permissionsForTurn,
+  v2PermissionRules,
 } from '../core/runners/opencode.mjs';
+import { geminiRunner } from '../core/runners/gemini.mjs';
+import { piRunner } from '../core/runners/pi.mjs';
 
 function makeTmpDir(t, prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -124,6 +127,7 @@ test('OpenCode handles permission.asked and question.asked without deadlocking a
     const args = process.argv.slice(2);
     const log = (entry) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
     if (args[0] === 'serve') {
+      if (args.includes('--help')) process.exit(0);
       const port = Number(args[args.indexOf('--port') + 1]);
       const sseClients = new Set();
       let permReplied = null;
@@ -235,6 +239,7 @@ test('OpenCode shared server pool reuses warm server across turns and isolates d
     import { createServer } from 'node:http';
     const args = process.argv.slice(2);
     if (args[0] === 'serve') {
+      if (args.includes('--help')) process.exit(0);
       const port = Number(args[args.indexOf('--port') + 1]);
       appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ pid: process.pid, port }) + '\\n');
       const sseClients = new Set();
@@ -330,4 +335,170 @@ test('OpenCode CLI fallback surfaces structured JSON errors even when stderr is 
     }),
     /ModelNotFoundError: Provider model bad\/model does not exist/,
   );
+});
+
+test('OpenCode v2 API protocol auto-detects /api routes, Basic Auth, v2 SSE events and v2 permission replies', async (t) => {
+  const v2Rules = v2PermissionRules(permissionsForTurn('workspace-write', false));
+  assert.ok(v2Rules.every((r) => typeof r.action === 'string' && typeof r.resource === 'string' && typeof r.effect === 'string'));
+  assert.ok(v2Rules.some((r) => r.action === 'skill' && r.resource === '*' && r.effect === 'deny'));
+
+  const dir = makeTmpDir(t, 'gempt-oc-v2-');
+  const poolDir = join(dir, 'pool');
+  const logFile = join(dir, 'v2.jsonl');
+  const env = { ...process.env, GEMPT_OPENCODE_POOL_DIR: poolDir };
+  t.after(() => closeOpenCodePool({ all: true, env }));
+
+  const cliPath = makeMockCli(dir, 'mock-opencode-v2', `
+    import { appendFileSync } from 'node:fs';
+    import { createServer } from 'node:http';
+    const args = process.argv.slice(2);
+    if (args.includes('--help')) { console.log('--hostname --port'); process.exit(0); }
+    const log = (entry) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+    if (args[0] === 'serve') {
+      const port = Number(args[args.indexOf('--port') + 1]);
+      const expectedAuth = 'Basic ' + Buffer.from('opencode:' + (process.env.OPENCODE_SERVER_PASSWORD || '')).toString('base64');
+      const sseClients = new Set();
+      let permReplied = null;
+      const broadcast = (obj) => {
+        const chunk = 'data: ' + JSON.stringify(obj) + '\\n\\n';
+        for (const c of sseClients) c.write(chunk);
+      };
+      const server = createServer(async (req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1:' + port);
+        if (url.pathname === '/global/health' || url.pathname === '/session') {
+          // Simulate OpenCode v2.4.5 SPA HTML fallback on root routes!
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          return res.end('<!doctype html><html><body>SPA</body></html>');
+        }
+        if (req.headers.authorization !== expectedAuth) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ _tag: 'UnauthorizedError' }));
+        }
+        if (url.pathname === '/openapi.json') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ openapi: '3.1.0', info: { title: 'opencode HttpApi' } }));
+        }
+        if (url.pathname === '/api/session' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ data: [] }));
+        }
+        if (url.pathname === '/api/event') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.flushHeaders();
+          sseClients.add(res);
+          req.on('close', () => sseClients.delete(res));
+          return;
+        }
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (url.pathname === '/api/session' && req.method === 'POST') {
+          log({ action: 'v2_create', body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ data: { id: 'ses_v2_1' } }));
+        }
+        if (url.pathname === '/api/session/ses_v2_1/permission/perm_v2/reply' && req.method === 'POST') {
+          permReplied = body;
+          log({ action: 'v2_perm', body });
+          res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+          return;
+        }
+        if (url.pathname === '/api/session/ses_v2_1/prompt' && req.method === 'POST') {
+          log({ action: 'v2_prompt', body });
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: { id: body.id } }));
+          while (!sseClients.size) await new Promise((r) => setTimeout(r, 10));
+          broadcast({ type: 'permission.asked', data: { id: 'perm_v2', sessionID: 'ses_v2_1', permission: 'bash' } });
+          const deadline = Date.now() + 2000;
+          while (!permReplied && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+          broadcast({ type: 'session.text.delta', data: { sessionID: 'ses_v2_1', assistantMessageID: 'm_v2', ordinal: 0, delta: 'V2_' } });
+          broadcast({ type: 'session.text.delta', data: { sessionID: 'ses_v2_1', assistantMessageID: 'm_v2', ordinal: 0, delta: 'OK' } });
+          broadcast({ type: 'session.text.ended', data: { sessionID: 'ses_v2_1', assistantMessageID: 'm_v2', ordinal: 0, text: 'V2_OK' } });
+          broadcast({ type: 'session.usage.updated', data: { sessionID: 'ses_v2_1', tokens: { input: 10, output: 4, cache: { read: 2, write: 0 } } } });
+          broadcast({ type: 'session.execution.succeeded', data: { sessionID: 'ses_v2_1' } });
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      server.listen(port, '127.0.0.1');
+    }
+  `);
+
+  const { runFile } = createRunFile(dir);
+  const res = await opencodeRunner.runTurn({
+    cliPath, cwd: dir, runFile, prompt: 'hello v2', model: 'gpt-5', sandbox: 'workspace-write', timeoutSec: 5, env,
+  });
+  assert.equal(res.text, 'V2_OK');
+  assert.equal(res.runnerSessionId, 'ses_v2_1');
+  assert.equal(res.usage.output_tokens, 4);
+  const events = readFileSync(logFile, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find((e) => e.action === 'v2_perm')?.body?.decision, 'once');
+  assert.equal(events.find((e) => e.action === 'v2_prompt')?.body?.delivery, 'steer');
+});
+
+test('Claude latest flags enable permission-prompts none, dynamic prompt exclusion, subagent forwarding, and bypassPermissions in full-access', async (t) => {
+  const dir = makeTmpDir(t, 'gempt-claude-latest-');
+  const argsCapture = join(dir, 'args.json');
+  const cliPath = makeMockCli(dir, 'claude', `
+    import { writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    if (process.argv.includes('--help')) {
+      console.log('--input-format --output-format --include-partial-messages --strict-mcp-config --permission-prompts --exclude-dynamic-system-prompt-sections --forward-subagent-text --no-chrome bypassPermissions');
+      process.exit(0);
+    }
+    writeFileSync(${JSON.stringify(argsCapture)}, JSON.stringify(process.argv.slice(2)));
+    const rl = createInterface({ input: process.stdin });
+    for await (const _line of rl) {
+      console.log(JSON.stringify({ type: 'assistant', session_id: 'cs-1', message: { id: 'm1', content: [{ type: 'text', text: 'OK' }] } }));
+      console.log(JSON.stringify({ type: 'result', session_id: 'cs-1', result: 'OK', is_error: false }));
+      break;
+    }
+  `);
+  const { runFile } = createRunFile(dir);
+  const res = await claudeRunner.runTurn({
+    cliPath, cwd: dir, runFile, prompt: 'test latest flags', sandbox: 'danger-full-access', timeoutSec: 5, env: { ...process.env },
+  });
+  assert.equal(res.text, 'OK');
+  const args = JSON.parse(readFileSync(argsCapture, 'utf8'));
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  assert.equal(args[args.indexOf('--permission-mode') + 1], isRoot ? 'acceptEdits' : 'bypassPermissions');
+  assert.equal(args[args.indexOf('--permission-prompts') + 1], 'none');
+  assert.ok(args.includes('--exclude-dynamic-system-prompt-sections'));
+  assert.ok(args.includes('--forward-subagent-text'));
+  assert.ok(args.includes('--no-chrome'));
+});
+
+test('Gemini sets GEMINI_CLI_TRUST_WORKSPACE=true by default and Pi RPC deduplicates id-less message_update frames', async (t) => {
+  const dir = makeTmpDir(t, 'gempt-gem-pi-');
+  const gemCli = makeMockCli(dir, 'gemini', `
+    for await (const _c of process.stdin) {}
+    console.log(JSON.stringify({ type: 'message', role: 'assistant', content: 'TRUST=' + process.env.GEMINI_CLI_TRUST_WORKSPACE }));
+  `);
+  const gemRes = await geminiRunner.runTurn({
+    cliPath: gemCli, cwd: dir, runFile: createRunFile(dir).runFile, prompt: 'hi', timeoutSec: 5, env: { ...process.env },
+  });
+  assert.equal(gemRes.text, 'TRUST=true');
+
+  const piCli = makeMockCli(dir, 'pi', `
+    import { createInterface } from 'node:readline';
+    if (process.argv.includes('--help')) { console.log('--mode rpc'); process.exit(0); }
+    const rl = createInterface({ input: process.stdin });
+    for await (const line of rl) {
+      const msg = JSON.parse(line);
+      if (msg.type === 'get_state') {
+        console.log(JSON.stringify({ id: msg.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'pi-s1' } }));
+      } else if (msg.type === 'prompt') {
+        console.log(JSON.stringify({ id: msg.id, type: 'response', command: 'prompt', success: true, data: {} }));
+        console.log(JSON.stringify({ type: 'message_start', message: { role: 'assistant', content: [] } }));
+        console.log(JSON.stringify({ type: 'message_update', message: { role: 'assistant', content: [{ type: 'text', text: 'DEDUP' }] } }));
+        console.log(JSON.stringify({ type: 'message_update', message: { role: 'assistant', content: [{ type: 'text', text: 'DEDUP_OK' }] } }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'DEDUP_OK' }] } }));
+        console.log(JSON.stringify({ type: 'turn_end', toolResults: [], message: { role: 'assistant', content: [{ type: 'text', text: 'DEDUP_OK' }] } }));
+        console.log(JSON.stringify({ type: 'agent_end', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'DEDUP_OK' }] }] }));
+      }
+    }
+  `);
+  const piRes = await piRunner.runTurn({
+    cliPath: piCli, cwd: dir, runFile: createRunFile(dir).runFile, prompt: 'hi', timeoutSec: 5, env: { ...process.env },
+  });
+  assert.equal(piRes.text, 'DEDUP_OK');
 });

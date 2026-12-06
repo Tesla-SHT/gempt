@@ -51,7 +51,7 @@ const PKG = (() => {
   }
 })();
 
-const BUILD_ID = `${PKG.version || '1.0.1'}-${Math.trunc(statSync(THIS_FILE).mtimeMs)}`;
+const BUILD_ID = `${PKG.version || '1.0.2'}-${Math.trunc(statSync(THIS_FILE).mtimeMs)}`;
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 function readJsonBody(req, maxBytes = MAX_POST_BYTES) {
   return new Promise((resolveBody, rejectBody) => {

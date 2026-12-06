@@ -1,6 +1,6 @@
 {
   "name": "gempt",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Antigravity MCP orchestration that pairs Gemini with models from your Magpie gateway.",
   "author": {
     "name": "yizhang-dream",

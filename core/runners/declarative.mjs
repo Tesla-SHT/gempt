@@ -28,29 +28,44 @@ export const DECLARATIVE_SPECS = [
     envVars: ['CURSOR_CLI_PATH', 'CURSOR_AGENT_BIN'],
     installHint: 'curl https://cursor.com/install -fsS | bash',
     readOnly: 'plan_mode',
-    buildArgs: ({ model, runnerSessionId, sandbox }) => [
+    buildArgs: ({ model, runnerSessionId, sandbox, supports }) => [
       '-p', '--output-format', 'stream-json',
+      ...(supports(/--stream-partial-output\b/) ? ['--stream-partial-output'] : []),
+      ...(supports(/--trust\b/) ? ['--trust'] : []),
       ...(model ? ['--model', model] : []),
       ...(runnerSessionId ? ['--resume', runnerSessionId] : []),
-      ...(sandbox === 'read-only' ? ['--mode', 'ask'] : []),
+      ...(sandbox === 'read-only' ? ['--mode', 'ask'] : (supports(/(?:^|\s)-f,\s*--force\b|--force\b/) ? ['--force'] : [])),
     ],
-    extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { CURSOR_API_BASE_URL: `${gatewayUrl}/v1`, CURSOR_API_KEY: apiKey } : {},
+    extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl
+      ? { CURSOR_API_BASE_URL: `${gatewayUrl}/v1`, CURSOR_API_ENDPOINT: `${gatewayUrl}/v1`, CURSOR_API_KEY: apiKey }
+      : {},
   },
   {
     id: 'kimi',
     label: 'Kimi CLI',
     binaryNames: ['kimi'],
     envVars: ['KIMI_CLI_PATH', 'KIMI_BIN'],
-    installHint: 'uv tool install kimi-cli',
+    installHint: 'curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash',
     readOnly: 'plan_mode',
     effort: (level, supports) => {
       const off = ['none', 'off'].includes(level);
       const flag = off ? '--no-thinking' : '--thinking';
       return supports(off ? /--no-thinking\b(?!-)/ : /--thinking\b(?!-)/) ? [flag] : [];
     },
-    buildArgs: ({ model, sandbox, runnerSessionId }) => ['--print', '--output-format', 'stream-json',
-      ...(model ? ['--model', model] : []), ...(sandbox === 'read-only' ? ['--plan'] : []),
-      ...(runnerSessionId ? ['--session', runnerSessionId] : [])],
+    buildArgs: ({ model, sandbox, runnerSessionId, supports, prompt }) => {
+      const usesPromptFlag = supports(/--prompt\b/) && !supports(/--print\b/);
+      if (usesPromptFlag) {
+        return [
+          '-p', prompt, '--output-format', 'stream-json',
+          ...(model ? ['-m', model] : []),
+          ...(sandbox === 'read-only' ? ['--plan'] : []),
+          ...(runnerSessionId ? ['-S', runnerSessionId] : []),
+        ];
+      }
+      return ['--print', '--output-format', 'stream-json',
+        ...(model ? ['--model', model] : []), ...(sandbox === 'read-only' ? ['--plan'] : []),
+        ...(runnerSessionId ? ['--session', runnerSessionId] : [])];
+    },
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { KIMI_BASE_URL: `${gatewayUrl}/v1`, KIMI_API_KEY: apiKey } : {},
   },
   {
@@ -74,10 +89,42 @@ export const DECLARATIVE_SPECS = [
     envVars: ['KILO_CLI_PATH', 'KILOCODE_BIN'],
     installHint: 'npm install -g @kilocode/cli',
     readOnly: 'plan_mode',
-    buildArgs: ({ model, sandbox, runnerSessionId }) => [
-      ...(sandbox === 'read-only' ? ['--mode', 'ask'] : ['--auto']), '--json',
-      ...(model ? ['--model', model] : []), ...(runnerSessionId ? ['--session', runnerSessionId] : [])],
-    extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { KILOCODE_BASE_URL: `${gatewayUrl}/v1`, KILOCODE_API_KEY: apiKey } : {},
+    buildArgs: ({ model, sandbox, runnerSessionId, supportsSub }) => {
+      if (supportsSub('run', /--format\b/)) {
+        return [
+          'run', '--format', 'json',
+          ...(supportsSub('run', /--pure\b/) ? ['--pure'] : []),
+          ...(sandbox === 'read-only' ? ['--agent', 'plan'] : (supportsSub('run', /--auto\b/) ? ['--auto'] : [])),
+          ...(model ? ['--model', `magpie/${model}`] : []),
+          ...(runnerSessionId ? ['--session', runnerSessionId] : []),
+        ];
+      }
+      return [
+        ...(sandbox === 'read-only' ? ['--mode', 'ask'] : ['--auto']), '--json',
+        ...(model ? ['--model', model] : []), ...(runnerSessionId ? ['--session', runnerSessionId] : []),
+      ];
+    },
+    extraEnv: ({ gatewayUrl, apiKey, model }) => {
+      if (!gatewayUrl) return {};
+      const modelId = model || 'gpt-5';
+      const ocConfig = JSON.stringify({
+        provider: {
+          magpie: {
+            npm: '@ai-sdk/openai-compatible',
+            name: 'Magpie',
+            options: { baseURL: `${gatewayUrl}/v1`, apiKey },
+            models: { [modelId]: { name: modelId } },
+          },
+        },
+        model: `magpie/${modelId}`,
+      });
+      return {
+        KILOCODE_BASE_URL: `${gatewayUrl}/v1`,
+        KILOCODE_API_KEY: apiKey,
+        KILO_CONFIG_CONTENT: ocConfig,
+        OPENCODE_CONFIG_CONTENT: ocConfig,
+      };
+    },
   },
   {
     id: 'copilot',
@@ -88,11 +135,28 @@ export const DECLARATIVE_SPECS = [
     installHint: 'npm install -g @github/copilot',
     readOnly: 'permission_deny',
     effort: (level, supports) => supports(/--reasoning-effort\b/) ? [`--reasoning-effort=${level}`] : [],
-    buildArgs: ({ model, sandbox, runnerSessionId, supports }) => [...(model ? ['--model', model] : []),
-      ...(sandbox === 'read-only' ? ['--deny-tool=write', '--deny-tool=shell'] : []),
+    buildArgs: ({ model, sandbox, runnerSessionId, supports, prompt }) => [
+      ...(supports(/--prompt\b/) ? ['-p', prompt] : []),
+      ...(supports(/--trust-folder\b/) ? ['--trust-folder'] : []),
+      ...(supports(/--no-auto-update\b/) ? ['--no-auto-update'] : []),
+      ...(model ? ['--model', model] : []),
+      ...(sandbox === 'read-only'
+        ? ['--deny-tool=write', '--deny-tool=shell']
+        : (supports(/--allow-all\b/) ? ['--allow-all'] : [])),
       ...(supports(/--output-format\b/) ? ['--output-format=json'] : []),
-      ...(runnerSessionId ? [`--resume=${runnerSessionId}`] : [])],
-    extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { GITHUB_COPILOT_BASE_URL: `${gatewayUrl}/v1`, COPILOT_API_KEY: apiKey } : {},
+      ...(runnerSessionId ? [`--resume=${runnerSessionId}`] : []),
+    ],
+    extraEnv: ({ gatewayUrl, apiKey, model }) => gatewayUrl
+      ? {
+        GITHUB_COPILOT_BASE_URL: `${gatewayUrl}/v1`,
+        COPILOT_API_KEY: apiKey,
+        COPILOT_PROVIDER_BASE_URL: `${gatewayUrl}/v1`,
+        COPILOT_PROVIDER_TYPE: 'openai',
+        COPILOT_PROVIDER_API_KEY: apiKey,
+        COPILOT_PROVIDER_WIRE_API: 'completions',
+        ...(model ? { COPILOT_MODEL: model } : {}),
+      }
+      : {},
   },
   {
     id: 'qoder',
@@ -101,9 +165,16 @@ export const DECLARATIVE_SPECS = [
     envVars: ['QODER_CLI_PATH', 'QODER_BIN'],
     installHint: 'npm install -g @qoder-ai/qodercli',
     readOnly: 'tool_allowlist',
-    buildArgs: ({ model, sandbox, runnerSessionId }) => ['-p', '--output-format', 'stream-json',
+    effort: (level, supports) => supports(/--reasoning-effort\b/) ? ['--reasoning-effort', level] : [],
+    buildArgs: ({ model, sandbox, runnerSessionId, supports }) => ['-p', '--output-format', 'stream-json',
       ...(model ? ['--model', model] : []),
-      ...(sandbox === 'read-only' ? ['--permission-mode', 'default', '--allowed-tools', 'read,grep,find,ls'] : []),
+      ...(sandbox === 'read-only'
+        ? ['--permission-mode', 'default', '--allowed-tools', 'read,grep,find,ls']
+        : sandbox === 'danger-full-access' && supports(/bypass_permissions\b/)
+          ? ['--permission-mode', 'bypass_permissions']
+          : supports(/accept_edits\b/)
+            ? ['--permission-mode', 'accept_edits']
+            : []),
       ...(runnerSessionId ? ['--resume', runnerSessionId] : [])],
     extraEnv: ({ gatewayUrl, apiKey }) => gatewayUrl ? { QODER_BASE_URL: `${gatewayUrl}/v1`, QODER_API_KEY: apiKey } : {},
   },
@@ -198,7 +269,7 @@ function ingestStructuredLine(envelope, journal, state) {
   }
   if (state.id === 'pi' && ingestPiEvent(ev, journal, state)) return;
   const type = ev.type || data.type || '';
-  const usage = data.usage ?? message.usage ?? data.stats ?? data.tokens ?? data.usageMetadata
+  const usage = data.usage ?? message.usage ?? data.stats ?? data.tokens ?? data.part?.tokens ?? data.usageMetadata
     ?? (type === 'assistant.usage' ? data : undefined);
   if (usage || message.role === 'tool') state.started = true;
   recordTokenUsage(usage, journal, data.apiCallId || (message === data ? undefined : message.id));
@@ -252,7 +323,7 @@ function ingestStructuredLine(envelope, journal, state) {
     journal.appendDelta(streamId, chunk);
     return;
   }
-  const content = message.content ?? data.content_block ?? data.text ?? (type === 'message' ? data.message : undefined);
+  const content = message.content ?? data.content_block ?? data.text ?? data.part?.text ?? (type === 'message' ? data.message : undefined);
   const blocks = Array.isArray(content) ? content : [content];
   const text = [];
   for (const block of blocks) {
@@ -361,6 +432,7 @@ export function createDeclarativeRunner(spec) {
       const invocation = resolveExecutableInvocation(cliPath, { env });
       const cleanGateway = String(gatewayUrl || '').replace(/\/+$/, '');
       const supports = (flag) => cliSupportsFlag(cliPath, flag, [], { cwd, env });
+      const supportsSub = (sub, flag) => cliSupportsFlag(cliPath, flag, [sub], { cwd, env });
       const structuredOutput = !['grok', 'copilot'].includes(spec.id) || supports(/--output-format\b/);
       const canResume = structuredOutput && (spec.id !== 'kimi' || supports(/--session\b(?!-)/));
       const canFork = structuredOutput && capabilities.fork && supports(/--fork-session\b/);
@@ -399,13 +471,13 @@ export function createDeclarativeRunner(spec) {
         const key = sessionId ? createHash('sha256').update(sessionId).digest('hex') : randomUUID();
         resumeId = join(dir, key + '.jsonl');
       }
-      // Kimi's print protocol emits chat messages without the native session ID.
-      // Its --session option creates the supplied ID on the first turn.
-      if (spec.id === 'kimi' && canResume && !resumeId && sessionId) resumeId = randomUUID();
+      // Legacy Kimi --print creates the supplied --session ID on the first turn;
+      // Kimi Code 2.x (-p/-S) only accepts an existing session ID for resume.
+      if (spec.id === 'kimi' && canResume && !resumeId && sessionId && supports(/--print\b/)) resumeId = randomUUID();
       if (['pi', 'kimi'].includes(spec.id) && resumeId) journal.setIdentity(resumeId);
       const turnPrompt = String(fork?.prompt ?? prompt ?? '');
       const args = spec.buildArgs({ model, sandbox, runnerSessionId: resumeId, gatewayUrl: cleanGateway,
-        supports, fork, prompt: turnPrompt });
+        supports, supportsSub, fork, prompt: turnPrompt });
       args.push(...effortArgs);
       const token = String(apiKey || '').trim() || 'gempt-local';
       const childEnv = buildRunnerBaseEnv({
@@ -416,7 +488,7 @@ export function createDeclarativeRunner(spec) {
         swarmAgent,
         sessionsDir,
         configPath,
-        extra: spec.extraEnv ? spec.extraEnv({ gatewayUrl: cleanGateway, apiKey: token }) : {},
+        extra: spec.extraEnv ? spec.extraEnv({ gatewayUrl: cleanGateway, apiKey: token, model }) : {},
       });
 
       let temporaryDir;
@@ -477,8 +549,9 @@ export function createDeclarativeRunner(spec) {
       });
 
       child.stdin.on('error', () => {});
-      // Pi consumes piped prompts only after EOF. Keeping prompts on stdin also avoids argv limits.
-      child.stdin.end(spec.id === 'grok' ? '' : turnPrompt);
+      // Pi consumes piped prompts only after EOF. Skip stdin when the prompt is already passed as a -p argument.
+      const promptInArgs = spec.id === 'grok' || (args.includes('-p') && args[args.indexOf('-p') + 1] === turnPrompt);
+      child.stdin.end(promptInArgs ? '' : turnPrompt);
 
       const exitResult = await new Promise((resolveExit, rejectExit) => {
         child.once('error', (err) => {

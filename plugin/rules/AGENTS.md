@@ -1,4 +1,4 @@
-# GemPT v1.0.1
+# GemPT v1.0.2
 - 按 GPT 未缓存输入与输出的占比分工。`gemini`（0%）由 Gemini 和原生子代理处理，关闭咨询、派单和唤醒。`assist`（约 15%，10–20%）由 Gemini 实施，GPT 可咨询及每回合一次 `inspect`。`copilot`（约 35%，25–40%）由 Gemini 编排，双方可写，重探索、改动或验证可交 GPT 工位。`balanced`（约 50%，45–55%）双方共享编排，Gemini 基准两次定点读取和一条非元数据命令，GPT 负责工作区写入；通用原生子代理每轮一次。`delegate`（约 80%，75–85%）保留 Gemini 的 Swarm 编排，工作区读写和非元数据命令交给 GPT。`autopilot`（约 92%，90% 以上）由 Gemini 单点派发一个 GPT 老大，再向人类汇报验收，老大负责拆单、派手下、等齐和验证。`delegate` / `autopilot` 只允许 `browser`、`image-generator` 等宿主专属原生子代理。
 - 轻量协助到执行托管档位的纯只读审查，可用同步 `gpt_ask(file_paths)` 核对 1–5 个已知文件，未知路径用单个 `gpt_run(access="inspect", workspace="inherit")`。四层全权只允许无附件短咨询，工作区审查交给 `inspect` 老大。可能编辑文件或运行测试/命令的任务使用 `gpt_run(access="change", workspace="inherit")`。沿用 Gemini 家族配对，杂活传 `tier="chore"`。
 - 支持 11 种可插拔执行 CLI（`auto` 按模型亲和自动选，或显式传 `cli`：`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）；零 CLI 环境仍可用 `gpt_ask`。

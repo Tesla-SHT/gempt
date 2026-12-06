@@ -73,8 +73,9 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
   let turnTimer;
   let duplex;
   let pendingSteer = [];
-  const seenMessages = new Set();
+  const seenMessages = new Map();
   let messageSeq = 0;
+  let activeMessageId = null;
   let resolveTerminal;
   let rejectTerminal;
   const terminalPromise = new Promise((resolve, reject) => {
@@ -102,15 +103,22 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     else resolveTerminal();
   };
 
-  const recordMessage = (message, fallbackId) => {
+  const recordMessage = (message, fallbackId, { streaming = false } = {}) => {
     if (!message || message.role !== 'assistant') return;
-    const id = String(message.id || fallbackId || `rpc-message-${++messageSeq}`);
+    const explicitId = message.id || fallbackId;
+    const id = String(explicitId || activeMessageId || `rpc-message-${++messageSeq}`);
+    if (streaming && !activeMessageId) activeMessageId = id;
     const { text, thinking } = textBlocks(message.content);
-    if (thinking) journal.recordReasoning(`${id}-thinking`, thinking);
-    if (text && !seenMessages.has(id)) {
-      seenMessages.add(id);
-      journal.completeMessage(id, text);
+    const prev = seenMessages.get(id) || { text: '', thinking: '' };
+    if (thinking && thinking !== prev.thinking) journal.recordReasoning(`${id}-thinking`, thinking);
+    if (text && text !== prev.text) {
+      if (streaming && prev.text && text.startsWith(prev.text)) {
+        journal.appendDelta(id, text.slice(prev.text.length));
+      } else {
+        journal.completeMessage(id, text);
+      }
     }
+    seenMessages.set(id, { text: text || prev.text, thinking: thinking || prev.thinking });
     if (message.usage) {
       const usage = { ...message.usage };
       if (usage.cacheRead != null || usage.cacheWrite != null) {
@@ -148,21 +156,52 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     }
     const sid = event.entry?.data?.sessionId || event.sessionId || event.session_id;
     if (typeof sid === 'string' && sid.trim() && sid !== fork?.id) journal.setIdentity(sid.trim());
-    if (event.type === 'message_start' || event.type === 'message_end') {
-      recordMessage(event.message || event, event.messageId || event.id);
+    if (event.type === 'message_start') {
+      const msg = event.message || event;
+      if (msg?.role === 'assistant') {
+        activeMessageId = String(msg.id || event.messageId || event.id || `rpc-message-${++messageSeq}`);
+        recordMessage(msg, activeMessageId, { streaming: true });
+      }
+    } else if (event.type === 'message_end') {
+      const msg = event.message || event;
+      if (msg?.role === 'assistant') {
+        const id = msg.id || event.messageId || event.id || activeMessageId || `rpc-message-${++messageSeq}`;
+        recordMessage(msg, id, { streaming: false });
+        activeMessageId = null;
+      }
     } else if (event.type === 'message_update') {
-      if (typeof event.delta === 'string' && event.delta) journal.appendDelta(event.messageId || `rpc-stream-${++messageSeq}`, event.delta);
-      if (event.message) recordMessage(event.message, event.messageId || event.id);
+      const targetId = event.message?.id || event.messageId || event.id || activeMessageId || `rpc-message-${++messageSeq}`;
+      if (!activeMessageId) activeMessageId = String(targetId);
+      if (typeof event.delta === 'string' && event.delta) {
+        const prev = seenMessages.get(activeMessageId) || { text: '', thinking: '' };
+        seenMessages.set(activeMessageId, { ...prev, text: prev.text + event.delta });
+        journal.appendDelta(activeMessageId, event.delta);
+      }
+      if (event.message) recordMessage(event.message, activeMessageId, { streaming: true });
     } else if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update') {
       recordTool(event);
     } else if (event.type === 'tool_execution_end') {
       recordTool(event, true);
     } else if (event.type === 'agent_end') {
       const messages = Array.isArray(event.messages) ? event.messages : event.message ? [event.message] : [];
-      messages.forEach((message, index) => recordMessage(message, `rpc-agent-${index}`));
+      const assistantMessages = messages.filter((m) => m && m.role === 'assistant');
+      if (seenMessages.size === 0) {
+        assistantMessages.forEach((message, index) => recordMessage(message, `rpc-agent-${index}`));
+      } else {
+        for (const message of assistantMessages) {
+          if (message.id && !seenMessages.has(String(message.id))) recordMessage(message, message.id);
+          else if (message.stopReason === 'error' || message.stopReason === 'aborted') {
+            failure = new Error(message.errorMessage || `Pi request ${message.stopReason}.`);
+          }
+        }
+      }
       finishTerminal(failure);
     } else if (event.type === 'turn_end' && (event.toolResultCount === 0 || (event.toolResultCount == null && Array.isArray(event.toolResults) && event.toolResults.length === 0))) {
-      if (event.message) recordMessage(event.message, event.messageId || event.id);
+      if (event.message) {
+        const id = event.message.id || event.messageId || event.id || activeMessageId || (seenMessages.size ? [...seenMessages.keys()].at(-1) : undefined);
+        recordMessage(event.message, id);
+      }
+      activeMessageId = null;
       finishTerminal(failure);
     }
   };

@@ -61,7 +61,7 @@ export function createAcpRunner(options = /** @type {Record<string, any>} */ ({}
     installHint: options.installHint || 'Install an ACP-compatible coding agent and configure its executable path.',
     args: options.args || [],
     protocolVersion: options.protocolVersion ?? 1,
-    clientInfo: options.clientInfo || { name: 'gempt', version: '1.0.1' },
+    clientInfo: options.clientInfo || { name: 'gempt', version: '1.0.2' },
     clientCapabilities: options.clientCapabilities || {},
     startupTimeoutSec: options.startupTimeoutSec ?? 5,
     shutdownGraceMs: options.shutdownGraceMs ?? 1000,

@@ -122,11 +122,14 @@ export const geminiRunner = {
       swarmAgent,
       sessionsDir,
       configPath,
-      extra: cleanGateway ? {
-        GEMINI_API_BASE: cleanGateway,
-        GOOGLE_GEMINI_BASE_URL: cleanGateway,
-        GEMINI_API_KEY: token,
-      } : {},
+      extra: {
+        ...(env.GEMINI_CLI_TRUST_WORKSPACE === undefined ? { GEMINI_CLI_TRUST_WORKSPACE: 'true' } : {}),
+        ...(cleanGateway ? {
+          GEMINI_API_BASE: cleanGateway,
+          GOOGLE_GEMINI_BASE_URL: cleanGateway,
+          GEMINI_API_KEY: token,
+        } : {}),
+      },
     });
 
     let temporaryDir;

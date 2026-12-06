@@ -127,6 +127,20 @@ export function permissionRules(permissions) {
   return rules;
 }
 
+export function v2PermissionRules(permissions) {
+  const rules = [];
+  for (const [action, value] of Object.entries(permissions)) {
+    if (typeof value === 'string') {
+      rules.push({ action, resource: '*', effect: value });
+    } else if (value && typeof value === 'object') {
+      for (const [resource, effect] of Object.entries(value)) {
+        if (typeof effect === 'string') rules.push({ action, resource, effect });
+      }
+    }
+  }
+  return rules;
+}
+
 export function decideOpenCodePermission(request, sandbox = 'workspace-write', networkAccess = false) {
   const permissions = permissionsForTurn(sandbox, networkAccess);
   const candidates = [String(request?.permission || ''), String(request?.tool?.callID || '')];
@@ -188,13 +202,61 @@ function stopPoolServer(entry, path, child) {
   if (path && readPoolRecord(path)?.pid === entry?.pid) removePoolRecord(path);
 }
 
-async function healthyOpenCode(baseUrl, headers, signal) {
-  try {
-    const response = await fetch(baseUrl + '/global/health', { headers, signal });
-    if (!response.ok) { await response.body?.cancel(); return false; }
-    const body = await response.json();
-    return body?.healthy === true;
-  } catch { return false; }
+async function detectOpenCodeApiVersion(baseUrl, headers, signal) {
+  // Check OpenCode v2 first via /openapi.json or /api/session (must be JSON, never HTML SPA fallback).
+  for (const path of ['/api/session', '/openapi.json']) {
+    try {
+      const response = await fetch(baseUrl + path, { headers, signal });
+      const ct = String(response.headers.get('content-type') || '');
+      if (response.ok && ct.includes('json')) {
+        const body = await response.json().catch(() => null);
+        if (path === '/openapi.json' && body?.openapi && /opencode/i.test(String(body?.info?.title || ''))) return 'v2';
+        if (path === '/api/session' && body && Array.isArray(body.data)) return 'v2';
+      } else {
+        await response.body?.cancel();
+      }
+    } catch { /* try next */ }
+  }
+  // Check OpenCode v1 endpoints (must be JSON, never HTML SPA fallback).
+  for (const path of ['/global/health', '/health', '/session']) {
+    try {
+      const response = await fetch(baseUrl + path, { headers, signal });
+      const ct = String(response.headers.get('content-type') || '');
+      if (response.ok && (ct.includes('json') || !ct.includes('html'))) {
+        if (path === '/global/health') {
+          const body = await response.json().catch(() => null);
+          if (body?.healthy === true) return 'v1';
+        } else {
+          await response.body?.cancel();
+          return 'v1';
+        }
+      } else {
+        await response.body?.cancel();
+      }
+    } catch { /* try next */ }
+  }
+  return null;
+}
+
+async function healthyOpenCode(baseUrl, headers, signal, expectedVersion = null) {
+  if (expectedVersion === 'v2') {
+    try {
+      const response = await fetch(baseUrl + '/api/session', { headers, signal });
+      const ct = String(response.headers.get('content-type') || '');
+      await response.body?.cancel();
+      return response.ok && ct.includes('json');
+    } catch { return false; }
+  }
+  if (expectedVersion === 'v1') {
+    try {
+      const response = await fetch(baseUrl + '/global/health', { headers, signal });
+      const ct = String(response.headers.get('content-type') || '');
+      if (!response.ok || !ct.includes('json')) { await response.body?.cancel(); return false; }
+      const body = await response.json();
+      return body?.healthy === true;
+    } catch { return false; }
+  }
+  return Boolean(await detectOpenCodeApiVersion(baseUrl, headers, signal));
 }
 
 const livePoolChildren = new Map();
@@ -231,13 +293,14 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
     if (!entry || entry.fingerprint !== fingerprint || !entry.base_url || !entry.pid) return null;
     if (!isLocalPidAlive(entry.pid)) { removePoolRecord(path); return null; }
     const headers = entry.password ? { authorization: 'Basic ' + Buffer.from('opencode:' + entry.password).toString('base64') } : {};
-    if (!await healthyOpenCode(entry.base_url, headers, AbortSignal.timeout(1000))) {
+    const apiVersion = entry.api_version || await detectOpenCodeApiVersion(entry.base_url, headers, AbortSignal.timeout(1000));
+    if (!apiVersion || !await healthyOpenCode(entry.base_url, headers, AbortSignal.timeout(1000), apiVersion)) {
       stopPoolServer(entry, path);
       return null;
     }
-    const acquired = { ...entry, fingerprint, headers, child: livePoolChildren.get(entry.pid) || null };
+    const acquired = { ...entry, api_version: apiVersion, fingerprint, headers, child: livePoolChildren.get(entry.pid) || null };
     acquired.last_used_at = Date.now();
-    writePoolRecord(path, { ...entry, last_used_at: acquired.last_used_at });
+    writePoolRecord(path, { ...entry, api_version: apiVersion, last_used_at: acquired.last_used_at });
     return acquired;
   };
   const reused = await reuse();
@@ -258,10 +321,16 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
 
   const port = await pickFreePort();
   const baseUrl = 'http://127.0.0.1:' + port;
-  const password = String(childEnv.OPENCODE_SERVER_PASSWORD || '').trim();
-  const invocation = resolveExecutableInvocation(cliPath, { env: childEnv });
-  const child = spawn(invocation.command, invocation.buildArgs(['serve', '--hostname', '127.0.0.1', '--port', String(port)]), {
-    cwd, env: childEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore'], ...invocation.options,
+  const password = String(childEnv.OPENCODE_SERVER_PASSWORD || '').trim() || randomBytes(18).toString('base64url');
+  const serveEnv = { ...childEnv, OPENCODE_SERVER_PASSWORD: password };
+  const invocation = resolveExecutableInvocation(cliPath, { env: serveEnv });
+  const serveArgs = ['serve', '--hostname', '127.0.0.1', '--port', String(port)];
+  if (String(childEnv.GEMPT_OPENCODE_LOAD_PLUGINS || '0').trim() !== '1'
+      && cliSupportsFlag(cliPath, /--pure\b/, ['serve'], { cwd, env: childEnv })) {
+    serveArgs.push('--pure');
+  }
+  const child = spawn(invocation.command, invocation.buildArgs(serveArgs), {
+    cwd, env: serveEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore'], ...invocation.options,
   });
   const entry = {
     fingerprint,
@@ -269,8 +338,9 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
     owner_pid: process.pid,
     base_url: baseUrl,
     password,
+    api_version: null,
     last_used_at: Date.now(),
-    version: 1,
+    version: 2,
   };
   livePoolChildren.set(child.pid, child);
   child.once('exit', () => {
@@ -279,15 +349,17 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
     if (current?.pid === child.pid) removePoolRecord(path);
   });
   writePoolRecord(path, entry);
-  const headers = password ? { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') } : {};
+  const headers = { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') };
   const startupMs = Number(childEnv.GEMPT_OPENCODE_STARTUP_MS) || 12000;
-  const ready = await waitForOpenCodeServer(baseUrl, child, startupMs, headers);
-  if (!ready) {
+  const apiVersion = await waitForOpenCodeServer(baseUrl, child, startupMs, headers);
+  if (!apiVersion) {
     livePoolChildren.delete(child.pid);
     stopPoolServer(entry, path, child);
     return null;
   }
   child.unref();
+  entry.api_version = apiVersion;
+  writePoolRecord(path, entry);
   const acquired = { ...entry, fingerprint, headers, child };
   return {
     ...acquired,
@@ -403,7 +475,7 @@ function extractPartsText(parts) {
     .trim();
 }
 
-async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000, headers = {}) {
+async function waitForOpenCodeServer(baseUrl, child, startupMs = 12000, headers = {}) {
   const deadline = Date.now() + startupMs;
   let exited = false;
   const onExit = () => { exited = true; };
@@ -411,25 +483,19 @@ async function waitForOpenCodeServer(baseUrl, child, startupMs = 6000, headers =
   child.once('error', onExit);
   try {
     while (!exited && Date.now() < deadline) {
-      for (const path of ['/global/health', '/health', '/session']) {
-        if (exited) return false;
-        try {
-          const res = await fetch(`${baseUrl}${path}`, { headers, signal: AbortSignal.timeout(600) });
-          await res.body?.cancel();
-          if (res.ok) return !exited;
-        } catch { /* retry */ }
-      }
+      const version = await detectOpenCodeApiVersion(baseUrl, headers, AbortSignal.timeout(800));
+      if (version && !exited) return version;
       await sleep(80);
     }
-    return false;
+    return null;
   } finally {
     child.off('exit', onExit);
     child.off('error', onExit);
   }
 }
 
-async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle, onError, headers = {}, onPermission, sandbox, networkAccess = false }) {
-  const endpoints = ['/event', '/global/event'];
+async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle, onError, headers = {}, onPermission, sandbox, networkAccess = false, apiVersion = 'v1' }) {
+  const endpoints = apiVersion === 'v2' ? ['/api/event', '/event'] : ['/event', '/global/event'];
   let res = null;
   for (const ep of endpoints) {
     try {
@@ -455,9 +521,72 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
     try { ev = JSON.parse(raw); } catch { return; }
     const payload = ev?.payload && typeof ev.payload === 'object' ? ev.payload : ev;
     const type = String(payload?.type || '');
-    const props = payload?.properties && typeof payload.properties === 'object' ? payload.properties : payload;
+    const props = (payload?.properties && typeof payload.properties === 'object')
+      ? payload.properties
+      : (payload?.data && typeof payload.data === 'object' ? payload.data : payload);
     const evSid = props?.sessionID || props?.sessionId || props?.part?.sessionID || props?.info?.sessionID;
     if (sessionId && evSid && evSid !== sessionId) return;
+
+    // OpenCode v2.x SSE events
+    if (type === 'session.text.delta') {
+      const itemId = `${props.assistantMessageID || 'oc2-msg'}:${props.ordinal ?? 0}`;
+      if (typeof props.delta === 'string' && props.delta) journal.appendDelta(itemId, props.delta);
+      return;
+    }
+    if (type === 'session.text.ended') {
+      const itemId = `${props.assistantMessageID || 'oc2-msg'}:${props.ordinal ?? 0}`;
+      if (typeof props.text === 'string' && props.text) journal.completeMessage(itemId, props.text);
+      return;
+    }
+    if (type === 'session.reasoning.delta' || type === 'session.reasoning.ended') {
+      const itemId = `reason-${props.assistantMessageID || ++msgSeq}:${props.ordinal ?? 0}`;
+      const text = props.text || props.delta || '';
+      if (text) journal.recordReasoning(itemId, text);
+      return;
+    }
+    if (type === 'session.tool.started' || type === 'session.tool.updated' || type === 'session.tool.completed' || type === 'session.tool.failed') {
+      const toolId = String(props.callID || props.toolCallID || props.id || `oc2-tool-${++msgSeq}`);
+      const name = String(props.tool || props.name || '');
+      const input = props.input && typeof props.input === 'object' ? props.input : {};
+      if (/bash|shell|command/i.test(name)) {
+        journal.recordCommand(
+          toolId,
+          String(input.command || props.title || ''),
+          type === 'session.tool.completed' ? 0 : (type === 'session.tool.failed' ? 1 : null),
+          String(props.output || props.error || ''),
+        );
+      } else if (/edit|write|patch/i.test(name)) {
+        const file = input.filePath || input.file_path || input.path;
+        if (file) journal.recordFiles(toolId, [file]);
+      }
+      return;
+    }
+    if (type === 'session.usage.updated' && props?.tokens) {
+      journal.recordUsage(props.tokens, props.assistantMessageID || 'oc2-usage');
+      return;
+    }
+    if (type === 'session.execution.succeeded') {
+      onIdle?.();
+      return;
+    }
+    if (type === 'session.execution.interrupted' || type === 'session.execution.cancelled') {
+      onError?.(new TurnInterrupted(String(props?.reason || props?.message || 'OpenCode turn interrupted.')));
+      return;
+    }
+    if (type === 'session.execution.failed' || type === 'session.execution.error') {
+      const detail = String(props?.error?.data?.message || props?.error?.message || props?.message || props?.error?.name || 'OpenCode session failed.');
+      onError?.(props?.error?.name === 'MessageAbortedError' ? new TurnInterrupted(detail) : new Error(detail));
+      return;
+    }
+    if (type === 'form.created') {
+      const form = props?.form && typeof props.form === 'object' ? props.form : props;
+      const formId = form?.id || props?.formID;
+      if (formId) {
+        journal.recordReasoning('form-' + formId, 'Interactive form rejected (headless)');
+        void Promise.resolve(onPermission?.({ id: formId, sessionID: evSid || sessionId }, { reply: 'reject', reason: 'interactive forms are disabled in headless mode', form: true })).catch((error) => onError?.(error));
+      }
+      return;
+    }
 
     if (type === 'message.part.updated' && props?.part) {
       const part = props.part;
@@ -493,16 +622,16 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
       const request = props?.request && typeof props.request === 'object' ? props.request : props;
       if (request?.id) {
         const decision = decideOpenCodePermission(request, sandbox, networkAccess);
-        journal.appendDelta('permission-' + request.id, 'Permission ' + decision.reply + ': ' + permissionDescription(request) + ' (' + decision.reason + ')\n');
+        journal.recordReasoning('permission-' + request.id, 'Permission ' + decision.reply + ': ' + permissionDescription(request) + ' (' + decision.reason + ')');
         void Promise.resolve(onPermission?.(request, decision)).catch((error) => onError?.(error));
       }
     } else if (type === 'permission.replied' || type === 'permission.v2.replied') {
-      if (props?.requestID || props?.permissionID) journal.appendDelta('permission-replied', 'Permission ' + (props.requestID || props.permissionID) + ': ' + (props.reply || props.decision || 'replied') + '\n');
+      if (props?.requestID || props?.permissionID) journal.recordReasoning('permission-replied', 'Permission ' + (props.requestID || props.permissionID) + ': ' + (props.reply || props.decision || 'replied'));
     } else if (type === 'question.asked' || type === 'question.v2.asked') {
       const request = props?.request && typeof props.request === 'object' ? props.request : props;
       if (request?.id) {
         const questions = Array.isArray(request.questions) ? request.questions.map((q) => q.question).filter(Boolean).join('; ') : 'assistant question';
-        journal.appendDelta('question-' + request.id, 'Question rejected (headless): ' + questions + '\n');
+        journal.recordReasoning('question-' + request.id, 'Question rejected (headless): ' + questions);
         void Promise.resolve(onPermission?.(request, { reply: 'reject', reason: 'interactive questions are disabled in headless mode', question: true })).catch((error) => onError?.(error));
       }
     } else if (type === 'session.error') {
@@ -533,22 +662,34 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
   const password = String(childEnv.OPENCODE_SERVER_PASSWORD || '').trim();
   const headers = password ? { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') } : {};
 
+  let apiVersion = 'v1';
+  if (baseUrl) {
+    apiVersion = (await detectOpenCodeApiVersion(baseUrl, headers, AbortSignal.timeout(2000))) || 'v1';
+  }
   if (!baseUrl) {
     if (poolEnabled(childEnv)) {
       pooledServer = await acquireOpenCodeServer({ cliPath, cwd: ctx.cwd, childEnv, configContent });
       if (pooledServer) {
         baseUrl = pooledServer.base_url;
+        apiVersion = pooledServer.api_version || 'v1';
         Object.assign(headers, pooledServer.headers);
       }
     }
     if (!baseUrl) {
       const port = await pickFreePort();
       baseUrl = `http://127.0.0.1:${port}`;
-      const invocation = resolveExecutableInvocation(cliPath, { env: childEnv });
+      const localPassword = password || randomBytes(18).toString('base64url');
+      const serveEnv = { ...childEnv, OPENCODE_SERVER_PASSWORD: localPassword };
+      headers.authorization = 'Basic ' + Buffer.from('opencode:' + localPassword).toString('base64');
+      const invocation = resolveExecutableInvocation(cliPath, { env: serveEnv });
       const args = ['serve', '--hostname', '127.0.0.1', '--port', String(port)];
+      if (String(childEnv.GEMPT_OPENCODE_LOAD_PLUGINS || '0').trim() !== '1'
+          && cliSupportsFlag(cliPath, /--pure\b/, ['serve'], { cwd: ctx.cwd, env: childEnv })) {
+        args.push('--pure');
+      }
       serverChild = spawn(invocation.command, invocation.buildArgs(args), {
         cwd: ctx.cwd,
-        env: childEnv,
+        env: serveEnv,
         windowsHide: true,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'ignore', 'pipe'],
@@ -556,13 +697,15 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       });
       serverChild.stderr?.resume();
       journal.setRunnerPid(serverChild.pid);
-      const ready = await waitForOpenCodeServer(baseUrl, serverChild, Number(childEnv.GEMPT_OPENCODE_STARTUP_MS) || 12000, headers);
-      if (!ready) {
+      const detected = await waitForOpenCodeServer(baseUrl, serverChild, Number(childEnv.GEMPT_OPENCODE_STARTUP_MS) || 12000, headers);
+      if (!detected) {
         terminateProcessTree(serverChild);
         return { fallback: true };
       }
+      apiVersion = detected;
     }
   }
+  const apiPrefix = apiVersion === 'v2' ? '/api' : '';
 
 
   const abortController = new AbortController();
@@ -606,11 +749,14 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
     let prompt = ctx.prompt;
     if (ctx.nativeFork?.id) {
       const parent = ctx.nativeFork.id;
-      const childId = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(parent)}/fork`, {
+      const childId = await requestOpenCode(`${baseUrl}${apiPrefix}/session/${encodeURIComponent(parent)}/fork`, {
         method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
       }).then(async (res) => {
-        if (res.ok) return (await res.json()).id;
+        if (res.ok) {
+          const parsed = await res.json();
+          return parsed?.data?.id || parsed?.id;
+        }
         await res.body?.cancel();
       }).catch(() => null);
       abortController.signal.throwIfAborted();
@@ -624,7 +770,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       await ctx.onForkMode?.(meta.forkMode);
     } else if (ocSessionId) {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const check = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}`, {
+        const check = await requestOpenCode(`${baseUrl}${apiPrefix}/session/${encodeURIComponent(ocSessionId)}`, {
           headers,
           signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(2000)]),
         }).catch(() => null);
@@ -643,21 +789,31 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       }
     }
     if (!ocSessionId) {
-      const createRes = await requestOpenCode(`${baseUrl}/session`, {
+      const turnPerms = permissionsForTurn(ctx.sandbox, ctx.networkAccess);
+      const createBody = apiVersion === 'v2'
+        ? {
+          title: ctx.sessionId || 'gempt-opencode',
+          ...agent,
+          ...(ctx.model ? { model: { providerID: 'magpie', id: ctx.model, ...(ctx.effort ? { variant: ctx.effort } : {}) } } : {}),
+          permissions: v2PermissionRules(turnPerms),
+        }
+        : {
+          title: ctx.sessionId || 'gempt-opencode',
+          ...agent,
+          permission: permissionRules(turnPerms),
+        };
+      const createRes = await requestOpenCode(`${baseUrl}${apiPrefix}/session`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          title: ctx.sessionId || 'gempt-opencode', ...agent,
-          permission: permissionRules(permissionsForTurn(ctx.sandbox, ctx.networkAccess)),
-        }),
+        body: JSON.stringify(createBody),
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
       });
       if (!createRes.ok) {
         const body = await createRes.text().catch(() => '');
-        throw new Error(`OpenCode POST /session failed (${createRes.status}): ${body}`);
+        throw new Error(`OpenCode POST ${apiPrefix}/session failed (${createRes.status}): ${body}`);
       }
       const created = await createRes.json();
-      const id = created?.id || created?.session?.id;
+      const id = created?.data?.id || created?.id || created?.session?.id;
       ocSessionId = typeof id === 'string' ? id.trim() : '';
       if (!ocSessionId || ocSessionId === ctx.nativeFork?.id) throw new Error('OpenCode /session did not return a fresh session id.');
     }
@@ -668,6 +824,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
     const messageId = 'msg_' + prefix + randomBytes(7).toString('hex');
     journal.setIdentity(ocSessionId, undefined, {
       server_url: baseUrl,
+      api_version: apiVersion,
       session_id: ocSessionId,
       message_id: messageId,
       message_started_at: Date.now(),
@@ -699,25 +856,36 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       headers,
       sandbox: ctx.sandbox,
       networkAccess: Boolean(ctx.networkAccess),
+      apiVersion,
       onIdle: resolveIdle,
       onError: rejectStream,
       onPermission: async (request, decision) => {
         const requestId = encodeURIComponent(request.id);
-        const endpoints = decision.question
+        const sidEnc = encodeURIComponent(request.sessionID || ocSessionId);
+        const endpoints = decision.form
           ? [
-            ['/question/' + requestId + '/reject', {}],
-            ['/permission/' + requestId, { reply: 'reject', message: decision.reason }],
+            ['DELETE', `/api/session/${sidEnc}/form/${requestId}`, undefined],
           ]
-          : [
-            ['/permission/' + requestId, { reply: decision.reply, ...(decision.reply === 'reject' ? { message: decision.reason } : {}) }],
-            ['/session/' + encodeURIComponent(request.sessionID || ocSessionId) + '/permissions/' + requestId, { response: decision.reply }],
-          ];
+          : decision.question
+            ? [
+              ['POST', '/question/' + requestId + '/reject', {}],
+              ['POST', '/permission/' + requestId, { reply: 'reject', message: decision.reason }],
+            ]
+            : apiVersion === 'v2'
+              ? [
+                ['POST', `/api/session/${sidEnc}/permission/${requestId}/reply`, { decision: decision.reply, ...(decision.reply === 'reject' ? { message: decision.reason } : {}) }],
+              ]
+              : [
+                ['POST', '/permission/' + requestId, { reply: decision.reply, ...(decision.reply === 'reject' ? { message: decision.reason } : {}) }],
+                ['POST', '/session/' + sidEnc + '/permissions/' + requestId, { response: decision.reply }],
+              ];
         let lastError;
-        for (const [endpoint, payload] of endpoints) {
+        for (const [method, endpoint, payload] of endpoints) {
           try {
             const response = await requestOpenCode(baseUrl + endpoint, {
-              method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
-              body: JSON.stringify(payload), signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
+              method, headers: { ...headers, ...(payload !== undefined ? { 'content-type': 'application/json' } : {}) },
+              ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+              signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
             });
             await response.body?.cancel();
             if (response.ok) return;
@@ -733,15 +901,24 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
     );
 
     try {
-      const messagePayload = {
-        messageID: messageId,
-        ...(inspect ? inspectMessageOptions(ctx.networkAccess) : {}),
-        ...(ctx.effort ? { variant: ctx.effort } : {}),
-        parts: [{ type: 'text', text: String(prompt || '') }],
-        ...(ctx.model ? { model: { providerID: 'magpie', modelID: ctx.model } } : {}),
-      };
+      const promptEndpoint = apiVersion === 'v2'
+        ? `${baseUrl}/api/session/${encodeURIComponent(ocSessionId)}/prompt`
+        : `${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`;
+      const messagePayload = apiVersion === 'v2'
+        ? {
+          id: messageId,
+          text: String(prompt || ''),
+          delivery: 'steer',
+        }
+        : {
+          messageID: messageId,
+          ...(inspect ? inspectMessageOptions(ctx.networkAccess) : {}),
+          ...(ctx.effort ? { variant: ctx.effort } : {}),
+          parts: [{ type: 'text', text: String(prompt || '') }],
+          ...(ctx.model ? { model: { providerID: 'magpie', modelID: ctx.model } } : {}),
+        };
       messageInFlight = true;
-      const msgRes = await requestOpenCode(`${baseUrl}/session/${encodeURIComponent(ocSessionId)}/message`, {
+      const msgRes = await requestOpenCode(promptEndpoint, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(messagePayload),
@@ -750,12 +927,12 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       if (!msgRes.ok) {
         if (msgRes.status < 500) messageInFlight = false;
         const errBody = await msgRes.text().catch(() => '');
-        throw new Error(`OpenCode POST /session/${ocSessionId}/message failed (${msgRes.status}): ${errBody}`);
+        throw new Error(`OpenCode POST ${promptEndpoint.replace(baseUrl, '')} failed (${msgRes.status}): ${errBody}`);
       }
 
       let responseText = '';
       const ct = String(msgRes.headers.get('content-type') || '');
-      if (ct.includes('application/json')) {
+      if (apiVersion === 'v1' && ct.includes('application/json')) {
         const data = await msgRes.json().catch(() => null);
         if (data?.info?.error) {
           messageInFlight = false;
@@ -785,6 +962,23 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
 
       if (isRunInterruptRequested(journal.directory)) {
         throw new TurnInterrupted('OpenCode turn interrupted.');
+      }
+
+      if (apiVersion === 'v2' && !journal.getText()) {
+        const listRes = await requestOpenCode(`${baseUrl}/api/session/${encodeURIComponent(ocSessionId)}/message`, {
+          headers, signal: AbortSignal.timeout(3000),
+        }).catch(() => null);
+        if (listRes?.ok) {
+          const listData = await listRes.json().catch(() => null);
+          const assistantMsg = (Array.isArray(listData?.data) ? listData.data : []).find((m) => m?.type === 'assistant');
+          const fetched = extractPartsText(assistantMsg?.content);
+          if (fetched) {
+            responseText = fetched;
+            journal.completeMessage(assistantMsg.id || 'oc2-reply', fetched);
+          }
+        } else {
+          await listRes?.body?.cancel();
+        }
       }
 
       const finalText = responseText || journal.getText();
@@ -838,6 +1032,8 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
   const invocation = resolveExecutableInvocation(cliPath, { env: ctx.env });
   const args = ['run', '--format', 'json'];
   const supports = (flag) => cliSupportsFlag(cliPath, flag, ['run'], { env: ctx.env, cwd: ctx.cwd });
+  if (supports(/--standalone\b/)) args.push('--standalone');
+  if (String(ctx.env?.GEMPT_OPENCODE_LOAD_PLUGINS || '0').trim() !== '1' && supports(/--pure\b/)) args.push('--pure');
   const canFork = supports(/--fork\b(?!-)/);
   const fork = canFork && ctx.nativeFork?.id ? ctx.nativeFork : null;
   const canSetEffort = supports(/--variant\b/);
@@ -987,7 +1183,7 @@ export const opencodeRunner = {
   label: 'OpenCode',
   binaryNames: ['opencode'],
   envVars: ['OPENCODE_CLI_PATH', 'OPENCODE_BIN'],
-  installHint: 'npm install -g opencode-ai',
+  installHint: 'npm install -g @opencode/cli',
   capabilities: Object.freeze({
     persistent: true,
     steer: true,
@@ -1137,15 +1333,32 @@ export const opencodeRunner = {
   async steer(record, message) {
     const serverUrl = record?.server_url || record?.runner_meta?.server_url;
     const ocSessionId = record?.runner_session_id || record?.runner_meta?.session_id;
+    const apiVersion = record?.runner_meta?.api_version || 'v1';
     if (!serverUrl || !ocSessionId) {
       throw Object.assign(new Error(`OpenCode run ${record?.run_id} has no live HTTP session to steer.`), { status: 409 });
     }
-    const endpoints = [
-      `${serverUrl}/session/${encodeURIComponent(ocSessionId)}/prompt_async`,
-      `${serverUrl}/session/${encodeURIComponent(ocSessionId)}/message`,
-    ];
+    const endpoints = apiVersion === 'v2'
+      ? [{ url: `${serverUrl}/api/session/${encodeURIComponent(ocSessionId)}/prompt`, payload: { text: String(message), delivery: 'steer' } }]
+      : [
+        {
+          url: `${serverUrl}/session/${encodeURIComponent(ocSessionId)}/prompt_async`,
+          payload: {
+            ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions(record.runner_meta?.network_access) : {}),
+            ...(record.applied_effort ? { variant: record.applied_effort } : {}),
+            parts: [{ type: 'text', text: String(message) }],
+          },
+        },
+        {
+          url: `${serverUrl}/session/${encodeURIComponent(ocSessionId)}/message`,
+          payload: {
+            ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions(record.runner_meta?.network_access) : {}),
+            ...(record.applied_effort ? { variant: record.applied_effort } : {}),
+            parts: [{ type: 'text', text: String(message) }],
+          },
+        },
+      ];
     let lastErr;
-    for (const url of endpoints) {
+    for (const { url, payload } of endpoints) {
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -1153,11 +1366,7 @@ export const opencodeRunner = {
             'content-type': 'application/json',
             ...(record.runner_meta?.auth_header ? { authorization: record.runner_meta.auth_header } : {}),
           },
-          body: JSON.stringify({
-            ...(record.applied_read_only === 'permission_deny' ? inspectMessageOptions(record.runner_meta?.network_access) : {}),
-            ...(record.applied_effort ? { variant: record.applied_effort } : {}),
-            parts: [{ type: 'text', text: String(message) }],
-          }),
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(5000),
         });
         if (res.ok) {
@@ -1203,8 +1412,12 @@ export const opencodeRunner = {
       }
     }
     if (serverUrl && ocSessionId) {
+      const apiVersion = record?.runner_meta?.api_version || 'v1';
+      const abortUrl = apiVersion === 'v2'
+        ? `${serverUrl}/api/session/${encodeURIComponent(ocSessionId)}/interrupt`
+        : `${serverUrl}/session/${encodeURIComponent(ocSessionId)}/abort`;
       try {
-        const res = await fetch(`${serverUrl}/session/${encodeURIComponent(ocSessionId)}/abort`, {
+        const res = await fetch(abortUrl, {
           method: 'POST',
           headers: authHeaders,
           signal: AbortSignal.timeout(3000),
