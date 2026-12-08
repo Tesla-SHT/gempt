@@ -147,7 +147,7 @@ test('preset lifecycle, reset and gateway initialization preserve unrelated bind
   assert.equal(f.read().conversation_bindings[b].profile, saved.id);
   assert.equal(action('delete', options).ok, true);
   assert.equal(Object.hasOwn(f.read().conversation_bindings, b), false);
-  assert.deepEqual(f.read().conversation_bindings[a].overrides.routing_policy, { mcp_effort: 'high' });
+  assert.deepEqual(f.read().conversation_bindings[a].overrides.routing_policy, { auto_effort: false, mcp_effort: 'high' });
   assert.equal(action('apply', options).status, 400);
   assert.equal(action('reset', options).ok, true);
   assert.deepEqual(policySnapshot(resolveEffectiveConfig(f.read(), a)), policySnapshot(f.read()));

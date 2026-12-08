@@ -8,7 +8,7 @@ const [
   { WORKLOAD },
   { bindToolCwd, readHostContext, updateHostContext },
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
-  { checkWorkSplitDispatch, GEMPT_VERSION, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
+  { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
   { normalizeWorkspaceCwd },
   { readRunReceiptSnapshot, turnFreshControl, turnQuotas },
 ] = await Promise.all([
@@ -743,12 +743,16 @@ export async function handle(payload) {
       if (conversationId && !isWorker) turnFreshControl(conversationId, state, freshOptions);
       return rememberRouting(state);
     })) return {};
+    const effortMode = getAutoEffort(cfg?.routing_policy) ? 'auto' : getMcpEffort(cfg?.routing_policy);
+    const pairedModel = family ? getPairing(cfg?.routing_policy, family) : '';
+    const modelMeta = pairedModel && pairedModel !== 'default' ? `, model=${pairedModel}` : '';
+    const effortMeta = ` [effort=${effortMode}${modelMeta}]`;
     if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
     if (ordinary === 'assist') {
-      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''}).\n`
+      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''})${effortMeta}.\n`
         + assistBanner + bindingHint)] };
     }
-    return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''}).\n`
+    return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''})${effortMeta}.\n`
       + guidance)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);

@@ -12,7 +12,7 @@ import { resolveNodeExecutable } from '../../core/node-executable.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
   buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
-  resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
+  resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getAutoEffort, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
   isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
@@ -419,7 +419,7 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
     mcp_effort: getMcpEffort(policy),
     default_tier: defaultTier,
     failover_mode: String(policy.failover_mode || 'subscription_only'),
-    auto_effort: Boolean(rawCfg?.routing_policy?.auto_effort),
+    auto_effort: getAutoEffort(rawCfg?.routing_policy),
     default_sandbox: String(rawCfg?.codex?.default_sandbox || 'workspace-write'),
     subscription,
     ...gatewayFields,
@@ -515,7 +515,7 @@ export async function initSubscriptionConfig({ configPath, magpieConfigDir, prob
       pairings: existingPolicy.pairings ?? {},
       default_tier: defaultTier,
       failover_mode: failover ?? 'paired',
-      auto_effort: Boolean(existingPolicy.auto_effort),
+      auto_effort: getAutoEffort(existingPolicy),
       mcp_effort: getMcpEffort(existingPolicy),
       excluded_models: excludedList,
     },

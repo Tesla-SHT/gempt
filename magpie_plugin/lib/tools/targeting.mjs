@@ -7,7 +7,7 @@ import {
 import { DEFAULT_EXEC_TIMEOUT_SEC, classifyTaskEffort, isAstraModel } from '../routing.mjs';
 import { getRunner, resolveRunnerId } from '../../../core/runners/registry.mjs';
 import {
-  getExecSandboxConfig, getMcpEffort, getPairing, hasRuntimeConfig,
+  getAutoEffort, getExecSandboxConfig, getMcpEffort, getPairing, hasRuntimeConfig,
   isPairingModelId, resolveEffectiveConfig,
 } from '../../../core/config.mjs';
 import { pickDelegatePlan } from '../../../core/magpie.mjs';
@@ -209,11 +209,12 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   };
   let resolved = resolveTarget(explicitEffort || String(priorSession?.reasoning_effort || '').trim());
   let autoEffortInfo = null;
-  if (policy?.auto_effort && !explicitEffort && !priorSession && resolved.tier !== 'chore') {
+  if (getAutoEffort(policy) && !explicitEffort && !priorSession && resolved.tier !== 'chore') {
     autoEffortInfo = classifyTaskEffort({
       tier: resolved.tier, tierDefaultEffort: resolved.effort, modelId: resolved.model, escalate,
       goal: args.goal, context: args.context, constraints: args.constraints,
       fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
+      modelProfiles: policy?.model_effort_profiles,
     });
     resolved = resolveTarget(autoEffortInfo.effort);
   }

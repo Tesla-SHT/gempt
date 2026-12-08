@@ -18,6 +18,7 @@ export const VALID_FAILOVER_MODES = ['subscription_only', 'api_fallback'];
 export const FEATURES = Object.freeze({ api_fallback: true });
 export const DEFAULT_MAGPIE_URL = 'http://127.0.0.1:3425';
 export const DEFAULT_MCP_EFFORT = 'medium';
+export const DEFAULT_AUTO_EFFORT = true;
 export const DEFAULT_WORK_SPLIT = 'balanced';
 export const DEFAULT_CONCURRENCY = 'auto';
 export const UI_LANGUAGES = ['auto', 'zh', 'en'];
@@ -128,6 +129,12 @@ export function isCodexModelId(modelId) {
 export function getMcpEffort(policy) {
   const effort = String(policy?.mcp_effort || '').trim().toLowerCase();
   return VALID_EFFORTS.includes(effort) && effort !== 'ultra' ? effort : DEFAULT_MCP_EFFORT;
+}
+
+export function getAutoEffort(policy) {
+  if (typeof policy?.auto_effort === 'boolean') return policy.auto_effort;
+  if (typeof policy?.mcp_effort === 'string' && VALID_EFFORTS.includes(policy.mcp_effort.trim().toLowerCase())) return false;
+  return DEFAULT_AUTO_EFFORT;
 }
 
 export function getPairing(policy, family) {
@@ -435,7 +442,7 @@ const policyFields = [
   ['routing_policy.work_split', DEFAULT_WORK_SPLIT, value => normalizeWorkSplit(value) !== null],
   ['routing_policy.concurrency', DEFAULT_CONCURRENCY, isConcurrency],
   ['routing_policy.default_tier', 'sonnet', value => TIER_ORDER.includes(value)],
-  ['routing_policy.auto_effort', false, value => typeof value === 'boolean'],
+  ['routing_policy.auto_effort', DEFAULT_AUTO_EFFORT, value => typeof value === 'boolean'],
   ['routing_policy.mcp_effort', DEFAULT_MCP_EFFORT, value => VALID_EFFORTS.includes(value) && value !== 'ultra'],
   ...Object.entries(WORKLOAD.pairings).map(([family, fallback]) =>
     [`routing_policy.pairings.${family}`, fallback, value => isPairingModelId(value)]),
@@ -523,6 +530,7 @@ export function policySnapshot(cfg) {
   const normalized = {
     'routing_policy.work_split': getWorkSplit(cfg),
     'routing_policy.default_tier': normalizeDefaultTier(cfg?.routing_policy?.default_tier) || 'sonnet',
+    'routing_policy.auto_effort': getAutoEffort(cfg?.routing_policy),
     'routing_policy.mcp_effort': getMcpEffort(cfg?.routing_policy),
     'execution.default_cli': getExecutionConfig(cfg).default_cli,
   };
@@ -656,7 +664,7 @@ export function editEffortSettings(loaded, { mcpEffort, tierEffort, tier, autoEf
       const effort = mcpEffort.trim().toLowerCase();
       policy.mcp_effort = effort;
     }
-    policy.auto_effort = autoEffort ?? (mcpEffort === undefined && Boolean(policy.auto_effort));
+    policy.auto_effort = autoEffort ?? (mcpEffort === undefined && getAutoEffort(policy));
     return {
       next: { ...loaded.data, routing_policy: policy },
       response: { ok: true, status: 200, auto_effort: policy.auto_effort, mcp_effort: getMcpEffort(policy), config_path: loaded.path },
@@ -677,7 +685,7 @@ export function editEffortSettings(loaded, { mcpEffort, tierEffort, tier, autoEf
     };
   }
 
-  let nextAutoEffort = Boolean(existingPolicy.auto_effort);
+  let nextAutoEffort = getAutoEffort(existingPolicy);
   if (autoEffort !== undefined) nextAutoEffort = autoEffort;
 
   const nextTiers = { ...existingTiers };

@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { getAutoEffort } from '../core/config.mjs';
 import { handleTool } from '../core/mcp-server.mjs';
 import { acpRunner } from '../core/runners/acp.mjs';
 import { declarativeRunners } from '../core/runners/declarative.mjs';
@@ -18,6 +19,7 @@ import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { outputTokensPerSec } from '../core/token-usage.mjs';
 import { waitMonitor } from '../core/wait.mjs';
 import { runSummary } from '../core/live-service.mjs';
+import { classifyTaskEffort } from '../magpie_plugin/lib/routing.mjs';
 import { buildEditGuidance } from '../magpie_plugin/lib/tools/context.mjs';
 import { callResponses } from '../magpie_plugin/lib/tools/gateway.mjs';
 import { formatSummaryHeader } from '../magpie_plugin/lib/tools/session.mjs';
@@ -452,4 +454,100 @@ test('waitMonitor emits repeat-failure warning and TPS in heartbeat; TPS helpers
     result: { elapsed_sec: 4, usage: { input_tokens: 10, output_tokens: 120 }, text: 'ok' },
   });
   assert.equal(summary.tokens_per_sec, 30);
+});
+
+test('getAutoEffort defaults to true (smart) and respects explicit overrides', () => {
+  assert.equal(getAutoEffort({}), true);
+  assert.equal(getAutoEffort(undefined), true);
+  assert.equal(getAutoEffort({ auto_effort: false }), false);
+  assert.equal(getAutoEffort({ mcp_effort: 'high' }), false);
+  assert.equal(getAutoEffort({ auto_effort: true, mcp_effort: 'high' }), true);
+});
+
+test('classifyTaskEffort caps step/stepthesis at high and honors custom model_effort_profiles', () => {
+  const hardGoal = 'Architect distributed consensus state machine migration, prove convergence invariant, and debug deadlock across 6 modules';
+  const stepAuto = classifyTaskEffort({
+    tier: 'opus', modelId: 'step/step-5', escalate: true, goal: hardGoal, fileCount: 6,
+  });
+  assert.equal(stepAuto.effort, 'high');
+  assert.equal(stepAuto.clamped, true);
+  assert.ok(stepAuto.signals.includes('model_cap:high'));
+
+  const stepthesisAuto = classifyTaskEffort({
+    tier: 'opus', modelId: 'stepthesis/step-5', escalate: true, goal: hardGoal, fileCount: 6,
+  });
+  assert.equal(stepthesisAuto.effort, 'high');
+  assert.equal(stepthesisAuto.clamped, true);
+
+  const customCap = classifyTaskEffort({
+    tier: 'opus', modelId: 'custom/fast-reasoner', goal: hardGoal, fileCount: 6,
+    modelProfiles: { 'custom/fast-reasoner': { min: 'medium', max: 'medium', note: 'Best at medium' } },
+  });
+  assert.equal(customCap.effort, 'medium');
+  assert.equal(customCap.clamped, true);
+  assert.ok(customCap.signals.includes('model_cap:medium'));
+
+  const customFloor = classifyTaskEffort({
+    tier: 'sonnet', modelId: 'custom/deep-model', goal: 'fix typo',
+    modelProfiles: { 'custom/deep-model': { min: 'high', max: 'xhigh' } },
+  });
+  assert.equal(customFloor.effort, 'high');
+  assert.equal(customFloor.clamped, true);
+  assert.ok(customFloor.signals.includes('model_floor:high'));
+});
+
+test('gpt_ask forwards explicit effort and SessionStart banner reports effort=auto and paired model', async (t) => {
+  const dir = fixture(t);
+  const sessionsDir = join(dir, 'sessions');
+  const configPath = join(dir, 'config.json');
+  mkdirSync(sessionsDir, { recursive: true });
+  let seenEffort;
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'step/step-5' }] }));
+      return;
+    }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      seenEffort = parsed.reasoning?.effort;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'r-effort', model: 'step/step-5', output_text: 'ok',
+        usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+
+  writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    magpie: { base_url: `http://127.0.0.1:${port}`, api_key: 'k' },
+    routing_policy: { work_split: 'assist', pairings: { neon: 'step/step-5' } },
+  }));
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: join(dir, 'magpie') };
+
+  const res = await handleTool('gpt_ask', { goal: 'quick check', gemini_family: 'neon', effort: 'low' }, env);
+  const payload = JSON.parse(res.content[0].text);
+  assert.equal(payload.reasoning_effort, 'low');
+  assert.equal(seenEffort, 'low');
+
+  const hookOut = execFileSync(process.execPath, [join(ROOT, 'plugin', 'work_split_hook.mjs')], {
+    input: JSON.stringify({
+      hookEventName: 'SessionStart',
+      conversationId: 'conv-banner-effort',
+      cwd: dir,
+      workspacePaths: [dir],
+      modelName: 'gemini-4-neon-high',
+    }),
+    env,
+    encoding: 'utf8',
+  });
+  const banner = JSON.parse(hookOut).injectSteps[0].systemMessage.systemMessage;
+  assert.match(banner, /\[effort=auto, model=step\/step-5\]/);
 });

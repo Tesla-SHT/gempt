@@ -180,6 +180,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     const consultSessionId = sessionId || generateSessionId('consult');
     const controller = new AbortController();
     const execute = () => consult.execute({ goal, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
+      ...(args.effort ? { reasoning_effort: args.effort } : {}),
       session_id: sessionId, gemini_family: family, mcp: true, host_conversation_id: hostId },
       { ...(callCtx || {}), consultSessionId, signal: controller.signal });
     const consultBudgetSec = configuredConsultTimeoutSec(cfg?.limits);
@@ -249,6 +250,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
   const waitSec = args.wait_sec ?? (Number.isFinite(syncBudget) && syncBudget > 0 ? Math.min(syncBudget, 10) : 0);
   const res = await dispatchRun({ goal, cwd, access, workspace: args.workspace, title: args.title, tier: args.tier,
     ...(args.cli ? { cli: args.cli } : {}),
+    ...(args.effort ? { reasoning_effort: args.effort } : {}),
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     verify_cmd: args.verify_cmd, max_verify_retries: args.max_verify_retries, owned_paths: args.owned_paths,
     host_conversation_id: args.host_conversation_id, gemini_family: args.gemini_family, mcp: true, session_id: sessionId,

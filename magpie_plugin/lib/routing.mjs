@@ -111,6 +111,44 @@ const SIGNAL_RULES = [
   ],
 ];
 
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const effortOrderRank = (effort) => EFFORT_ORDER.indexOf(String(effort || "").trim().toLowerCase());
+
+export const DEFAULT_MODEL_EFFORT_PROFILES = Object.freeze([
+  { match: "astra", min: "high", max: "xhigh", default: "high", note: "Astra floor high; xhigh for hard architecture/math." },
+  { match: "step/", min: "low", max: "high", default: "high", note: "Cap auto effort at high; step models degrade or overthink at xhigh." },
+  { match: "stepthesis/", min: "low", max: "high", default: "high", note: "Cap auto effort at high; step models degrade or overthink at xhigh." },
+  { match: "codex/gpt-6.2-sol", min: "low", max: "xhigh", default: "medium", note: "Sol scales cleanly across low..xhigh." },
+]);
+
+export function resolveModelEffortProfile(modelId, customProfiles = null) {
+  const id = String(modelId || "").trim().toLowerCase();
+  if (!id) return null;
+  const matchesPattern = (pattern) => {
+    const ptn = String(pattern || "").trim().toLowerCase();
+    if (!ptn) return false;
+    if (ptn.endsWith("/")) return id.startsWith(ptn);
+    return id === ptn || id.includes(ptn);
+  };
+  const builtIn = DEFAULT_MODEL_EFFORT_PROFILES.find((entry) => matchesPattern(entry.match)) || null;
+  let custom = null;
+  if (customProfiles && typeof customProfiles === "object" && !Array.isArray(customProfiles)) {
+    const entries = Object.entries(customProfiles).filter(([, v]) => v && typeof v === "object" && !Array.isArray(v));
+    const exact = entries.find(([k]) => k.trim().toLowerCase() === id);
+    const matched = exact || entries.filter(([k]) => matchesPattern(k)).sort((a, b) => b[0].length - a[0].length)[0];
+    if (matched) custom = matched[1];
+  }
+  if (!builtIn && !custom) return null;
+  const merged = { ...(builtIn || {}), ...(custom || {}) };
+  const cleanEffort = (v) => EFFORT_ORDER.includes(String(v || "").trim().toLowerCase()) ? String(v).trim().toLowerCase() : undefined;
+  return {
+    min: cleanEffort(merged.min) ?? null,
+    max: cleanEffort(merged.max) ?? null,
+    default: cleanEffort(merged.default) ?? null,
+    note: typeof merged.note === "string" ? merged.note : "",
+  };
+}
+
 export function isAstraModel(modelId) {
   return String(modelId || '').toLowerCase().includes('astra');
 }
@@ -132,6 +170,7 @@ export function classifyTaskEffort({
   constraints = '',
   fileCount = 0,
   isResume = false,
+  modelProfiles = null,
 } = /** @type {Record<string, any>} */ ({})) {
   const cleanTier = String(tier || 'sonnet').trim().toLowerCase() || 'sonnet';
   const baseEffort = String(tierDefaultEffort || TIER_DEFAULT_EFFORTS[cleanTier] || 'medium').trim().toLowerCase();
@@ -188,8 +227,8 @@ export function classifyTaskEffort({
   }
 
   if (escalate) {
-    score += 2;
-    signals.push('+2:escalate_requested');
+    score += 3;
+    signals.push('+3:escalate_requested');
   }
 
   let candidate;
@@ -204,6 +243,17 @@ export function classifyTaskEffort({
     clamped = true;
     signals.push('astra_floor:high');
   }
+  const profile = resolveModelEffortProfile(modelId, modelProfiles);
+  if (profile?.min && effortOrderRank(candidate) < effortOrderRank(profile.min)) {
+    candidate = profile.min;
+    clamped = true;
+    if (!(profile.min === 'high' && signals.includes('astra_floor:high'))) signals.push(`model_floor:${profile.min}`);
+  }
+  if (profile?.max && effortOrderRank(candidate) > effortOrderRank(profile.max)) {
+    candidate = profile.max;
+    clamped = true;
+    signals.push(`model_cap:${profile.max}`);
+  }
 
   return {
     tier: cleanTier,
@@ -213,6 +263,7 @@ export function classifyTaskEffort({
     signals,
     auto_applied: true,
     clamped,
+    ...(profile ? { model_profile: profile } : {}),
     reason: 'classified',
   };
 }

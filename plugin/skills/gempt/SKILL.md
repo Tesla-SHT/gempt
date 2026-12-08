@@ -62,10 +62,14 @@ GemPT v1.0.2 使用 Node.js（`>= 22.13.0`）。Antigravity 的 `gempt_gempt` MC
 
 调用 `gpt_ask` 或 `gpt_run` 时沿用当前 Gemini 家族。已知时可传 `gemini_family`。回执记录 `paired:<family>`、实际模型和思考强度。日志提纯、摘要与粗分类使用 `/gempt-chore`，由 `gpt_ask(tier="chore")` 调用高速模型。
 
-- **思考强度纪律**：
-  1. **新线程开局定好强度，严禁中途 `resume` 加码**：开启 `auto_effort`（页面「智能」）时，首轮按任务风险在 `low..xhigh` 间确定；`resume` 续跑锁定原强度。
-  2. **失败升级必开新线程**：首轮失败、超时或未验证通过时，省略 `session_id` 重开线程。
+- **思考强度纪律（默认开启「智能」`auto_effort: true`）**：
+  1. **默认智能定档 + 模型安全边界**：新配置默认开启 `auto_effort`（页面「智能」），首轮按任务风险在 `low..xhigh` 间自动确定，并受内置及自定义 `routing_policy.model_effort_profiles` 约束（例如 `step/*`、`stepthesis/*` 自动封顶 `high`，避免 `xhigh` 过思考/退化；`astra` 保底 `high`）；`resume` 续跑锁定原强度，严禁中途加码。
+  2. **失败升级必开新线程**：首轮失败、超时或未验证通过时，省略 `session_id` 重开线程，可显式传 `effort` 调整档位。
   3. **禁用 `ultra` 与高强度子代理扇出**：默认配置与自动定档最高止步 `xhigh`，避免并发高思考导致配额雪崩。
+- **模型思考强度调研与实践校准**：
+  1. **首遇/换模先调研**：看到会话启动横幅中的配对模型（`model=...`）属于新模型或尚未校准的模型时，先简短调研其支持的思考强度枚举、官方/社区推荐档位，以及高档位是否容易过思考、空输出或指令遵循退化。
+  2. **按档派单、实践中验证**：默认走「智能」定档（或在有明确依据时对新线程传 `effort`），结合回执中的 `tokens_per_sec`、`reasoning_tokens`、命令失败率、耗时与成稿质量实测对比不同档位表现。
+  3. **发现退化即调档并沉淀**：若实测某模型在高档位反而不如低一档（如 `step` 在 `xhigh` 易退化而 `high` 更稳），立即在新线程降档，并将校准结论写入 `routing_policy.model_effort_profiles`（或记忆）供后续自动生效。
 
 固定强度保存在 `routing_policy.mcp_effort`。Astra 至少用 `medium`。
 
