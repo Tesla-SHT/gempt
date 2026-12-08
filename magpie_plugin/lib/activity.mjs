@@ -1,4 +1,4 @@
-import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
+import { cacheHitRatio, normalizeUsage, outputTokensPerSec } from '../../core/token-usage.mjs';
 import { isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, rootRunTotals, rootRunTotalsFor, stateEntries } from '../../core/runs.mjs';
 import { isValidSessionId } from '../../core/state.mjs';
 import {
@@ -406,7 +406,8 @@ function activityRequest(source, context) {
     error: String(source.error || ''),
     elapsed_sec: activityNumber(source.elapsed_sec),
     ttft_ms: activityNumber(source.ttft_ms),
-    output_tokens_per_sec: activityNumber(source.tokens_per_sec ?? source.output_tokens_per_sec),
+    output_tokens_per_sec: activityNumber(source.tokens_per_sec ?? source.output_tokens_per_sec)
+      ?? outputTokensPerSec(activityUsage(source.usage ?? source.progress?.token_usage), activityNumber(source.elapsed_sec)),
     cost: activityNumber(source.cost_usd ?? source.cost),
     usage: activityUsage(source.usage ?? source.progress?.token_usage),
     verification: {

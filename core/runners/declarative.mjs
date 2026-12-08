@@ -15,6 +15,7 @@ import {
 } from './detect.mjs';
 import {
   createRunJournal,
+  extractTextOutput,
   TurnInterrupted,
   isRunInterruptRequested,
   markRunInterruptRequested,
@@ -247,8 +248,9 @@ function recordToolEvent(ev, journal, state) {
   if (command || /shell|bash|command/i.test(name)) state.shellTools.add(id);
   if (state.shellTools.has(id)) {
     const result = ev.output ?? ev.result ?? shell.result?.success;
-    const output = typeof result === 'string' ? result : result?.output ?? result?.content?.[0]?.text ?? result?.content ?? ev.content;
-    const exitCode = ev.exit_code ?? ev.exitCode ?? result?.exitCode ?? (ev.is_error || ev.success === false ? 1 : ev.success ? 0 : null);
+    const output = extractTextOutput(result?.output ?? result?.content ?? result ?? ev.content ?? '');
+    const exitCode = ev.exit_code ?? ev.exitCode ?? result?.exitCode ?? result?.details?.execution?.exitCode
+      ?? (ev.is_error || ev.success === false || result?.isError ? 1 : ev.success ? 0 : null);
     journal.recordCommand(id, command, exitCode, output);
   } else if (/edit|write|patch/i.test(name)) {
     const path = input.file_path || input.filePath || input.path;
@@ -274,7 +276,7 @@ function ingestStructuredLine(envelope, journal, state) {
   if (usage || message.role === 'tool') state.started = true;
   recordTokenUsage(usage, journal, data.apiCallId || (message === data ? undefined : message.id));
   if (type === 'error' || type === 'session.error' || (type === 'result' && (ev.is_error || ev.error || ev.status === 'error'))) {
-    state.resultError = String(data.error?.message || data.error || data.message || data.result || 'CLI reported error.');
+    state.resultError = extractTextOutput(data.error) || extractTextOutput(data.message) || extractTextOutput(data.result) || 'CLI reported error.';
     return;
   }
   if (type === 'result') {
@@ -566,6 +568,7 @@ export function createDeclarativeRunner(spec) {
       await rlClosed;
 
       if (isRunInterruptRequested(journal.directory)) {
+        if (stderr.trim()) journal.recordStderr(stderr);
         journal.finish('interrupted', `${spec.label} turn interrupted.`);
         throw new TurnInterrupted(`${spec.label} turn interrupted.`);
       }

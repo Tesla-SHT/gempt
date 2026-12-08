@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { buildRunnerBaseEnv, cliSupportsFlag, findExecutable, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
-import { createRunJournal, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
+import { createRunJournal, extractTextOutput, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
 import { interruptRpcRun, runRpcTurn, steerRpcRun, supportsRpcMode } from './pi-rpc.mjs';
 
 const EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -36,6 +36,24 @@ function recordMessage(message, index, finished, journal, state) {
 }
 
 function ingestLegacy(event, journal, state) {
+  if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
+    const id = String(event.toolCallId || event.tool_call_id || event.id || `pi-tool-${++state.toolSeq}`);
+    const name = String(event.toolName || event.tool_name || event.name || '');
+    const input = event.args || event.input || event.arguments || {};
+    const command = input.command || input.cmd || event.command;
+    if (/bash|shell|command/i.test(name) || command) {
+      const result = event.result ?? event.output;
+      const output = extractTextOutput(result?.output ?? result?.content ?? result ?? event.content ?? '');
+      const ending = event.type === 'tool_execution_end';
+      const exitCode = event.exitCode ?? event.exit_code ?? result?.exitCode ?? result?.details?.execution?.exitCode
+        ?? (ending ? (event.isError || event.is_error || result?.isError ? 1 : 0) : null);
+      journal.recordCommand(id, command, exitCode, output);
+    } else if (/edit|write|patch/i.test(name)) {
+      const path = input.file_path || input.filePath || input.path || event.path;
+      if (path) journal.recordFiles(id, [path]);
+    }
+    return;
+  }
   if (event.type === 'agent_end') {
     const messages = Array.isArray(event.messages) ? event.messages : [event.message];
     messages.filter((message) => message?.role === 'assistant').forEach((message, index) => recordMessage(message, index, true, journal, state));
@@ -61,7 +79,7 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, resumeId, for
   journal.setRunnerPid(child.pid);
   let timedOut = false;
   let stderr = '';
-  const state = { turnIndex: 0, messages: [], error: '', sessionFile: resumeId };
+  const state = { turnIndex: 0, toolSeq: 0, messages: [], error: '', sessionFile: resumeId };
   const timer = scheduleTimeout(() => {
     timedOut = true;
     terminateProcessTree(child);
@@ -89,6 +107,7 @@ async function runJsonTurn({ runner, ctx, journal, childEnv, args, resumeId, for
   }).finally(() => timer?.());
   await closed;
   if (isRunInterruptRequested(journal.directory)) {
+    if (stderr.trim()) journal.recordStderr(stderr);
     journal.finish('interrupted', 'Pi turn interrupted.');
     throw new TurnInterrupted('Pi turn interrupted.');
   }

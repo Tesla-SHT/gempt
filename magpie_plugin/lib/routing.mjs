@@ -53,6 +53,8 @@ export const EFFORT_CONSULT_TIMEOUT_SEC = Object.freeze({
   ultra: 300,
 });
 
+export const MCP_SYNC_CONSULT_WAIT_SEC = 150;
+
 export const TIER_DEFAULT_EFFORTS = Object.freeze({
   sonnet: 'medium',
   opus: 'high',

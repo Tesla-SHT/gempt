@@ -2,7 +2,7 @@ import { controlResident } from './app-server-control.mjs';
 import { commandAclMonitor } from './codex-diagnostics.mjs';
 import { deadlineForTimeout, scheduleTimeout } from '../../core/timeout.mjs';
 import { getBoardMcpSpec, TurnInterrupted } from '../../core/runners/journal.mjs';
-import { cacheHitRatio, codexRequestContextTokens, normalizeUsage } from '../../core/token-usage.mjs';
+import { cacheHitRatio, codexRequestContextTokens, normalizeUsage, outputTokensPerSec } from '../../core/token-usage.mjs';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -196,6 +196,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       commands.set(entry.id, { command: entry.command, exit_code: entry.exitCode ?? null,
         output: entry.aggregatedOutput || '' });
       progress.recent_commands = [...commands.values()].slice(-5);
+      progress.command_count = commands.size;
+      progress.failed_command_count = [...commands.values()].filter((c) => Number.isInteger(c.exit_code) && c.exit_code !== 0).length;
     } else if (entry.type === 'fileChange') {
       for (const change of entry.changes) touched.add(change.path);
       progress.touched_files = [...touched].slice(-50);
@@ -351,7 +353,10 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         break;
       }
       case 'thread/tokenUsage/updated': {
-        progress.token_usage = usage;
+        const startMs = Date.parse(record.started_at || '') || Date.now();
+        const activeElapsedSec = Math.max(0, (Date.now() - startMs - pausedMs - (pausedAt === null ? 0 : Date.now() - pausedAt)) / 1000);
+        const tps = outputTokensPerSec(usage, activeElapsedSec);
+        progress.token_usage = tps != null ? { ...usage, output_tokens_per_sec: tps } : usage;
         if (!save() && !usageFlush) usageFlush = setTimeout(() => save(true), 500 - (Date.now() - lastWrite));
         break;
       }

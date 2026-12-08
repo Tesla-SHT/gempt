@@ -47,3 +47,9 @@ export function cacheHitRatio(usage) {
   return usage.input_tokens > 0 && usage.cached_input_tokens != null
     ? Math.min(1, usage.cached_input_tokens / usage.input_tokens) : null;
 }
+
+export function outputTokensPerSec(usage, elapsedSec) {
+  const out = usage?.output_tokens ?? usage?.completion_tokens ?? usage?.outputTokens ?? usage?.output;
+  if (!Number.isFinite(out) || out <= 0 || !Number.isFinite(elapsedSec) || elapsedSec <= 0) return null;
+  return Number((out / elapsedSec).toFixed(1));
+}

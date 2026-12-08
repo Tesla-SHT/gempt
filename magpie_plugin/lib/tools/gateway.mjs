@@ -14,7 +14,8 @@ export function isLoopbackUrl(rawUrl) {
   }
 }
 
-function postGatewayJson(url, { apiKey = '', payload = {}, timeoutSec = null } = {}) {
+function postGatewayJson(url, { apiKey = '', payload = {}, timeoutSec = null, signal = null } = {}) {
+  if (signal?.aborted) return Promise.reject(new Error('Request aborted.'));
   let parsed;
   try {
     parsed = new URL(url);
@@ -36,10 +37,12 @@ function postGatewayJson(url, { apiKey = '', payload = {}, timeoutSec = null } =
   return new Promise((resolveReq, rejectReq) => {
     let cancelIdleTimer;
     let settled = false;
+    let onAbort;
     const finish = (err, val) => {
       if (settled) return;
       settled = true;
       cancelIdleTimer?.();
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       if (err) rejectReq(err);
       else resolveReq(val);
     };
@@ -100,6 +103,10 @@ function postGatewayJson(url, { apiKey = '', payload = {}, timeoutSec = null } =
       req.on('finish', reset);
     }
     req.on('error', (err) => finish(err));
+    if (signal) {
+      onAbort = () => req.destroy(new Error('Request aborted.'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     req.write(bodyStr);
     req.end();
   });
@@ -138,7 +145,7 @@ function extractChatText(data) {
   return '';
 }
 
-export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages, reasoningEffort = '', instructions = '', maxOutputTokens = null, timeoutSec = null }) {
+export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages, reasoningEffort = '', instructions = '', maxOutputTokens = null, timeoutSec = null, signal = null }) {
   const url = `${baseUrl.replace(/\/+$/, '')}/v1/responses`;
   const payload = { model, input: messages };
   if (maxOutputTokens != null) payload.max_output_tokens = maxOutputTokens;
@@ -147,11 +154,11 @@ export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages
 
   let data;
   try {
-    data = await postGatewayJson(url, { apiKey, timeoutSec,
+    data = await postGatewayJson(url, { apiKey, timeoutSec, signal,
       payload: cacheKey ? { ...payload, prompt_cache_key: cacheKey } : payload });
   } catch (err) {
     if (!cacheKey || ![400, 422].includes(err.statusCode) || !/prompt_cache_key/i.test(err.message)) throw err;
-    data = await postGatewayJson(url, { apiKey, payload, timeoutSec });
+    data = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
   }
   if (data.error) {
     throw new Error(`Model error from ${model}: ${typeof data.error === 'string' ? data.error : JSON.stringify(data.error)}`);
@@ -173,7 +180,7 @@ export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages
   };
 }
 
-export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffort = '', instructions = '', maxOutputTokens = null, timeoutSec = null }) {
+export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffort = '', instructions = '', maxOutputTokens = null, timeoutSec = null, signal = null }) {
   const url = `${baseUrl.replace(/\/+$/, '')}/v1/chat/completions`;
   const fullMessages = String(instructions || '').trim()
     ? [{ role: 'system', content: String(instructions).trim() }, ...messages]
@@ -184,7 +191,7 @@ export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffo
 
   let data;
   try {
-    data = await postGatewayJson(url, { apiKey, payload, timeoutSec });
+    data = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
   } catch (err) {
     const roleError = /\b(?:user|roles?|messages?)\b/i.test(err.message)
       && /\b(?:alternat(?:e|ing|ion)|consecutive|in a row|back.to.back)\b/i.test(err.message);
@@ -193,7 +200,7 @@ export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffo
     const count = end < 0 ? messages.length : end;
     const merged = { role: 'user', content: messages.slice(0, count).map((m) => m.content).join('\n\n') };
     const retry = [...fullMessages.slice(0, fullMessages.length - messages.length), merged, ...messages.slice(count)];
-    data = await postGatewayJson(url, { apiKey, payload: { ...payload, messages: retry }, timeoutSec });
+    data = await postGatewayJson(url, { apiKey, payload: { ...payload, messages: retry }, timeoutSec, signal });
   }
   if (data.error) {
     throw new Error(`Model error from ${model}: ${typeof data.error === 'string' ? data.error : JSON.stringify(data.error)}`);

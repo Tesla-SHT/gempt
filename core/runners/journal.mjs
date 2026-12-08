@@ -1,5 +1,31 @@
 import { deadlineForTimeout } from '../timeout.mjs';
-import { cacheHitRatio, normalizeUsage } from '../token-usage.mjs';
+import { cacheHitRatio, normalizeUsage, outputTokensPerSec } from '../token-usage.mjs';
+
+export function extractTextOutput(value) {
+  if (typeof value === 'string') return value;
+  if (value == null) return '';
+  if (Array.isArray(value)) {
+    return value.map((entry) => extractTextOutput(entry)).filter(Boolean).join('\n');
+  }
+  if (typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.output === 'string') return value.output;
+    if (value.content !== undefined) {
+      const inner = extractTextOutput(value.content);
+      if (inner) return inner;
+    }
+    if (typeof value.stdout === 'string' || typeof value.stderr === 'string') {
+      return [value.stdout, value.stderr].filter((part) => typeof part === 'string' && part).join('\n');
+    }
+    if (typeof value.message === 'string') return value.message;
+    if (value.error !== undefined) {
+      const inner = extractTextOutput(value.error);
+      if (inner) return inner;
+    }
+    try { return JSON.stringify(value); } catch { return ''; }
+  }
+  return String(value);
+}
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -190,13 +216,16 @@ export function createRunJournal({
   const recordCommand = (id, command, exitCode = null, output = '') => {
     const cmdId = String(id || `cmd-${commands.size + 1}`);
     const prev = commands.get(cmdId) || { command: '', exit_code: null, output: '' };
+    const textOutput = extractTextOutput(output);
     const next = {
       command: String(command || prev.command || ''),
       exit_code: Number.isInteger(exitCode) ? exitCode : prev.exit_code,
-      output: String(output || prev.output || ''),
+      output: textOutput || prev.output || '',
     };
     commands.set(cmdId, next);
     progress.recent_commands = [...commands.values()].slice(-5);
+    progress.command_count = commands.size;
+    progress.failed_command_count = [...commands.values()].filter((c) => Number.isInteger(c.exit_code) && c.exit_code !== 0).length;
     emit('item/completed', {
       item: {
         id: cmdId,
@@ -206,6 +235,15 @@ export function createRunJournal({
         aggregatedOutput: next.output,
       },
     });
+    save(true);
+  };
+
+  const recordStderr = (text) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const tail = clean.length > 4096 ? clean.slice(-4096) : clean;
+    progress.stderr_tail = tail;
+    emit('item/completed', { item: { id: `runner-stderr-${Date.now()}`, type: 'reasoning', summary: [`[stderr] ${tail}`] } });
     save(true);
   };
 
@@ -241,6 +279,8 @@ export function createRunJournal({
       usage = { ...usage, ...normalized };
     }
     usage.cache_hit_ratio = cacheHitRatio(usage);
+    const tps = outputTokensPerSec(usage, (Date.now() - startMs) / 1000);
+    if (tps != null) usage.output_tokens_per_sec = tps;
     progress.token_usage = usage;
     emit('thread/tokenUsage/updated', {
       tokenUsage: {
@@ -284,6 +324,7 @@ export function createRunJournal({
     completeMessage,
     recordReasoning,
     recordCommand,
+    recordStderr,
     recordFiles,
     recordUsage,
     finish,

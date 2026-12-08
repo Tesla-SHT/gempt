@@ -29,7 +29,8 @@ import {
   CONSULT_SYSTEM_PROMPT, CONSULT_TIERS, EXEC_STRIP_ENV, SANDBOX_RANK,
   VALID_API_MODES, VALID_EFFORTS_SET,
 } from './constants.mjs';
-import { buildConsultMessages, buildExecPrompt, readContextFiles, EDIT_GUIDANCE } from './context.mjs';
+import { outputTokensPerSec } from '../../../core/token-usage.mjs';
+import { buildConsultMessages, buildEditGuidance, buildExecPrompt, readContextFiles } from './context.mjs';
 import { callChat, callResponses, isLoopbackUrl, shouldRetryFallback } from './gateway.mjs';
 import { callingAgent, emptyReasoningBudgetWarning, isExecEnabled, selectExecSandbox } from './registration.mjs';
 import { formatSummaryHeader, generateSessionId, loadSession, nowIso, saveSession, sessionPath } from './session.mjs';
@@ -245,7 +246,7 @@ export function createExecutionTools({
         const timeoutSec = configuredTimeout === null || limits.consult_timeout_customized === true ? configuredTimeout
           : Math.max(configuredTimeout, effortTimeoutFloor(effort, { mode: 'consult' }));
         const caller = apiMode === 'chat' ? callChat : callResponses;
-        const sessionId = priorSession?.session_id || generateSessionId('consult');
+        const sessionId = priorSession?.session_id || callCtx?.consultSessionId || generateSessionId('consult');
         const keyParts = blocks.length ? [validatedCwd, ...blocks.map((block) => block.path)] : sessionId;
         const cacheKey = priorSession?.prompt_cache_key || createHash('sha256').update(JSON.stringify(keyParts)).digest('hex');
         const candidates = [resolved.model, ...(resolved.fallbackModels || [])];
@@ -268,6 +269,7 @@ export function createExecutionTools({
               instructions: resolved.tier === 'chore' ? 'Be concise, faithful to exact facts, and omit conversational filler.' : CONSULT_SYSTEM_PROMPT,
               maxOutputTokens: maxTokens,
               timeoutSec,
+              signal: callCtx?.signal || null,
             });
             usedModel = cand;
             break;
@@ -289,6 +291,7 @@ export function createExecutionTools({
         const reasoningBudgetWarning = emptyReasoningBudgetWarning(reply, effort, maxTokens);
         if (reasoningBudgetWarning) warnings.push(reasoningBudgetWarning);
         const elapsedSec = (Date.now() - t0) / 1000;
+        const tps = outputTokensPerSec(reply.usage, elapsedSec);
         const adjustedTokens = maxTokens !== configuredMax ? {
           requested_max_output_tokens: configuredMax, effective_max_output_tokens: maxTokens,
         } : {};
@@ -325,7 +328,9 @@ export function createExecutionTools({
               tier: resolved.tier, served_model: reply.servedModel || usedModel,
               requested_model: resolved.model, sent_model: usedModel, reasoning_effort: effort,
               ...adjustedTokens, ...adjustedTimeout, ...(reasoningBudgetWarning ? { empty_due_to_reasoning_budget: true } : {}),
-              warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec, usage: reply.usage, response_id: reply.responseId,
+              warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec,
+              ...(tps != null ? { output_tokens_per_sec: tps, tokens_per_sec: tps } : {}),
+              usage: reply.usage, response_id: reply.responseId,
             },
           },
         });
@@ -356,6 +361,7 @@ export function createExecutionTools({
           escalated: resolved.escalated,
           auto_effort: autoEffortInfo,
           elapsed_sec: Number(elapsedSec.toFixed(2)),
+          ...(tps != null ? { tokens_per_sec: tps } : {}),
           usage: reply.usage,
           warnings,
           agent,
@@ -383,7 +389,7 @@ export function createExecutionTools({
           verification: { type: 'string', description: 'Exact tests/commands Codex should run to verify completion.' },
           expected_report: { type: 'string', description: 'Structure for Codex final report.' },
           session_id: { type: 'string', description: 'Optional exec session_id to resume.' },
-          cli: { type: 'string', enum: [...CLI_CHOICES], description: "Optional execution CLI backend ('auto' or specific CLI)." },
+          cli: { type: 'string', enum: [...CLI_CHOICES], description: "Execution CLI backend ('auto' or specific CLI). Rejected when execution.default_cli is locked to a specific CLI." },
           sandbox: { type: 'string', enum: VALID_SANDBOXES },
           reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
           background: { type: 'boolean', description: 'Return a run_id immediately. Use gempt-wait to await completion or gempt_ctl for a status snapshot.' },
@@ -537,7 +543,8 @@ export function createExecutionTools({
         const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
         const warmScope = { hostId, cwd: workdir, sessionsDir: resolvedSessionsDir };
         const promptFields = { goal, context: args.context, fileBlocks: blocks, constraints: args.constraints,
-          verification: args.verification, expectedReport: args.expected_report, writable: effectiveSandbox !== 'read-only' };
+          verification: args.verification, expectedReport: args.expected_report, writable: effectiveSandbox !== 'read-only',
+          cli: resolvedCli, model: targetModel };
         const workerPath = process.platform === 'win32' ? workerContext?.replaceAll('\\', '/') : workerContext;
         const workerBrief = [gptLead && 'You are the GPT lead. Handle small or tightly coupled work yourself. For independent work use board_swarm(action="add") to dispatch helpers within the active-worker limit. Use board_join to collect receipts, verify the combined result, and report to Gemini.',
           workerPath && `CLI fallback: use gempt board swarm add --args-json with a JSON object containing name and brief, or gempt board join. Pass --worker-context "${workerPath}". The context is valid for this turn.`].filter(Boolean).join('\n');
@@ -547,7 +554,7 @@ export function createExecutionTools({
           // Persist each turn's own input. Replaying a prompt that already contains the
           // transcript would duplicate the entire history on every session fallback.
           turnContent = resume && swarmWake
-            ? [goal, promptFields.writable && EDIT_GUIDANCE].filter(Boolean).join('\n\n')
+            ? [goal, promptFields.writable && buildEditGuidance({ cli: resolvedCli, model: targetModel })].filter(Boolean).join('\n\n')
             : buildExecPrompt({ ...promptFields, isResume: resume });
           if (resume) return withWorkerContext(turnContent);
           const card = readWarmContext(warmScope);
@@ -695,6 +702,7 @@ export function createExecutionTools({
             ? (session.codex_dynamic_board_tools ? 'dynamic' : 'mcp')
             : (runner.capabilities.boardMcp ? 'mcp' : 'cli')));
         const boardCapable = boardToolMode !== 'none';
+        const execTps = outputTokensPerSec(res.usage, res.elapsedSec);
         const boardTelemetry = {
           board_tool_mode: boardToolMode,
           board_capable: boardCapable,
@@ -717,7 +725,9 @@ export function createExecutionTools({
               work_split: session.work_split, access: session.access,
               reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
               context_tokens: res.contextTokens,
-              elapsed_sec: res.elapsedSec, usage: res.usage, verification: args.verification, commands: res.commands,
+              elapsed_sec: res.elapsedSec,
+              ...(execTps != null ? { output_tokens_per_sec: execTps, tokens_per_sec: execTps } : {}),
+              usage: res.usage, verification: args.verification, commands: res.commands,
             },
           },
         });
@@ -771,6 +781,7 @@ export function createExecutionTools({
           ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
           cwd: workdir,
           elapsed_sec: Number(res.elapsedSec.toFixed(2)),
+          ...(execTps != null ? { tokens_per_sec: execTps } : {}),
           commands: res.commands,
           usage: res.usage,
           warnings,

@@ -9,7 +9,7 @@ import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journa
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { listIndexedRunEntries, readIndexedRunEntry, upsertRunIndex, indexedRunEntriesCurrent } from './run-store.mjs';
 import { isValidSessionId, resolvePath, validateSessionId, withLockSync } from './state.mjs';
-import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
+import { normalizeUsage, cacheHitRatio, outputTokensPerSec } from './token-usage.mjs';
 import { recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
 
 export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
@@ -322,9 +322,14 @@ export function compactRunReceipt(record, stall) {
   }
   if (paths.size) receipt.files_total = paths.size;
   const commands = Array.isArray(result.commands) ? result.commands : progress.recent_commands || [];
-  receipt.command_count = commands.length;
+  receipt.command_count = Array.isArray(result.commands)
+    ? result.commands.length
+    : (Number.isInteger(progress.command_count) ? progress.command_count : commands.length);
   const failures = failedCommands(commands);
   if (failures.length) receipt.failed_commands = failures;
+  if (!Array.isArray(result.commands) && Number.isInteger(progress.failed_command_count) && progress.failed_command_count > failures.length) {
+    receipt.failed_command_count = progress.failed_command_count;
+  }
   const verification = result.verification;
   if (verification) {
     const checks = failedCommands(verification.checks || []).map(check => {
@@ -338,11 +343,29 @@ export function compactRunReceipt(record, stall) {
   const rawUsage = result.usage ?? progress.token_usage;
   if (rawUsage) {
     const usage = normalizeUsage(rawUsage);
-    if (Object.keys(usage).length) receipt.usage = { ...usage,
-      cache_hit_ratio: cacheHitRatio(usage) ?? (Number.isFinite(rawUsage.cache_hit_ratio) ? rawUsage.cache_hit_ratio : undefined) };
+    if (Object.keys(usage).length) {
+      const elapsedForTps = Number.isFinite(receipt.elapsed_sec) ? receipt.elapsed_sec
+        : (record.started_at ? Math.max(0, (Date.now() - Date.parse(record.started_at)) / 1000) : null);
+      const tps = outputTokensPerSec(usage, elapsedForTps)
+        ?? (Number.isFinite(rawUsage.output_tokens_per_sec) ? rawUsage.output_tokens_per_sec : null);
+      receipt.usage = {
+        ...usage,
+        cache_hit_ratio: cacheHitRatio(usage) ?? (Number.isFinite(rawUsage.cache_hit_ratio) ? rawUsage.cache_hit_ratio : undefined),
+        ...(tps != null ? { output_tokens_per_sec: tps } : {}),
+      };
+      if (tps != null) receipt.tokens_per_sec = tps;
+    }
   }
   const warnings = result.warnings ?? record.warnings;
   if (warnings?.length) receipt.warnings = (Array.isArray(warnings) ? warnings : [warnings]).slice(0, 3).map(w => fitString(String(w), 120));
+  if (progress.stderr_tail && ['failed', 'interrupted', 'outcome_unknown'].includes(record.state)) {
+    const tail = fitString(String(progress.stderr_tail), 400);
+    if (receipt.partial_evidence && typeof receipt.partial_evidence === 'object') {
+      receipt.partial_evidence = { ...receipt.partial_evidence, stderr_tail: tail };
+    } else if (tail) {
+      receipt.warnings = [...(receipt.warnings || []), `stderr: ${tail}`].slice(-3);
+    }
+  }
   if (record.error) receipt.error = fitString(String(record.error), 400);
   if (record.state === 'waiting_gemini') Object.assign(receipt, {
     pending_tool_call: record.pending_tool_call ?? pendingToolCalls(record)[0], ...replyFields(record),

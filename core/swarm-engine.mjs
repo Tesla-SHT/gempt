@@ -1013,6 +1013,10 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
     }
     const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
     const defaultCli = getExecutionConfig(cfg).default_cli;
+    const requestedCli = String(args.cli || '').trim().toLowerCase();
+    if (defaultCli !== 'auto' && requestedCli && requestedCli !== 'auto' && requestedCli !== defaultCli) {
+      throw new Error(`Execution CLI is locked to '${defaultCli}' by execution.default_cli; overriding with cli='${requestedCli}' is not allowed. Stop and report CLI failures to the user instead of switching harnesses.`);
+    }
     const cli = String(args.cli || forkWorker?.cli || parent?.cli || defaultCli || 'auto').trim().toLowerCase() || 'auto';
     if (!CLI_CHOICES.includes(cli)) {
       throw new Error(`Invalid cli '${args.cli}'. Expected one of: ${CLI_CHOICES.join(', ')}.`);

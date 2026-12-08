@@ -145,6 +145,19 @@ export function buildConsultMessages({ goal, context = '', fileBlocks = [], cons
 
 export const EDIT_GUIDANCE = 'For edits, use the built-in editor or apply_patch if available on PATH. If unavailable, edit directly with node or python3. Never probe for editing tools or search filesystem trees for apply_patch.';
 
+export function buildEditGuidance({ platform = process.platform, cli = '', model = '' } = {}) {
+  const codexNonOpenAI = String(cli || '').trim().toLowerCase() === 'codex'
+    && Boolean(model)
+    && !/^(?:codex|openai)\//i.test(String(model).trim());
+  const base = codexNonOpenAI
+    ? 'For edits, use the built-in editor or edit directly with node or python3 (do not use apply_patch on fallback model metadata). Never probe for editing tools or search filesystem trees.'
+    : EDIT_GUIDANCE;
+  if (platform === 'win32') {
+    return `${base} On Windows PowerShell 5.1, avoid piping non-ASCII text through stdin or default redirection (ASCII/GBK); write UTF-8 files directly via python/node with explicit UTF-8 encoding.`;
+  }
+  return base;
+}
+
 export function buildExecPrompt({
   goal,
   context = '',
@@ -154,11 +167,14 @@ export function buildExecPrompt({
   expectedReport = '',
   writable = false,
   isResume = false,
+  cli = '',
+  model = '',
+  platform = process.platform,
 }) {
   const sections = [];
   if (!isResume) sections.push(EXEC_SYSTEM_HEADER);
   sections.push(`## Goal\n${String(goal || '').trim()}`);
-  if (writable) sections.push(EDIT_GUIDANCE);
+  if (writable) sections.push(buildEditGuidance({ platform, cli, model }));
   if (String(context || '').trim()) sections.push(`## Context\n${String(context).trim()}`);
   if (String(constraints || '').trim()) sections.push(`## Hard Constraints\n${String(constraints).trim()}`);
   if (fileBlocks.length) {

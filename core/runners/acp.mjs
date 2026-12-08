@@ -1,5 +1,5 @@
 import { buildRunnerBaseEnv, findExecutable, terminateProcessTree } from './detect.mjs';
-import { createRunJournal, TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+import { createRunJournal, extractTextOutput, TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
 import { StdioDuplex } from './stdio-duplex.mjs';
 
 const liveRuns = new Map();
@@ -44,10 +44,22 @@ function recordUpdate(update, journal, sessionId, state) {
     const id = String(update.toolCallId || `acp-tool-${++state.toolSeq}`);
     const input = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : {};
     if (update.kind === 'execute' || input.command || input.cmd) {
+      state.execTools.add(id);
       journal.recordCommand(id, input.command || input.cmd || update.title || '', null, '');
     } else if (['edit', 'delete', 'move'].includes(update.kind)) {
       const paths = Array.isArray(update.locations) ? update.locations.map((entry) => entry?.path).filter(Boolean) : [];
       if (paths.length) journal.recordFiles(id, paths);
+    }
+    return;
+  }
+  if (update.sessionUpdate === 'tool_call_update') {
+    const id = String(update.toolCallId || '');
+    const input = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : {};
+    if (id && (state.execTools.has(id) || update.kind === 'execute' || input.command || input.cmd)) {
+      state.execTools.add(id);
+      const exitCode = update.status === 'failed' ? 1 : update.status === 'completed' ? 0 : null;
+      const out = extractTextOutput(update.rawOutput ?? update.content ?? '');
+      journal.recordCommand(id, input.command || input.cmd || undefined, exitCode, out);
     }
   }
 }
@@ -124,9 +136,10 @@ export function createAcpRunner(options = /** @type {Record<string, any>} */ ({}
         configPath: ctx.configPath,
       });
       const args = [...settings.args, ...(Array.isArray(ctx.acpArgs) ? ctx.acpArgs : [])];
-      const state = { thoughtSeq: 0, toolSeq: 0 };
+      const state = { thoughtSeq: 0, toolSeq: 0, execTools: new Set() };
       let activeSessionId = null;
       let completed = false;
+      let stderr = '';
       let transport;
 
       const handleMessage = (message) => {
@@ -160,6 +173,7 @@ export function createAcpRunner(options = /** @type {Record<string, any>} */ ({}
           env: childEnv,
           onMessage: handleMessage,
           onMalformedLine: (line) => journal.appendDelta('acp-raw', `${line}\n`),
+          onStderr: (chunk) => { stderr += chunk; },
         });
         journal.setRunnerPid(transport.child.pid);
         liveRuns.set(journal.record.run_id, { transport, sessionId: null, shutdownGraceMs: settings.shutdownGraceMs });
@@ -207,6 +221,7 @@ export function createAcpRunner(options = /** @type {Record<string, any>} */ ({}
         journal.finish('completed');
         return result;
       } catch (error) {
+        if (stderr.trim()) journal.recordStderr(stderr);
         if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
           journal.finish('interrupted', 'ACP turn interrupted.');
           throw new TurnInterrupted('ACP turn interrupted.');

@@ -20,6 +20,7 @@ import {
 } from './detect.mjs';
 import {
   createRunJournal,
+  extractTextOutput,
   TurnInterrupted,
   getBoardMcpSpec,
   isRunInterruptRequested,
@@ -553,7 +554,7 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
           toolId,
           String(input.command || props.title || ''),
           type === 'session.tool.completed' ? 0 : (type === 'session.tool.failed' ? 1 : null),
-          String(props.output || props.error || ''),
+          extractTextOutput(props.output ?? props.error ?? ''),
         );
       } else if (/edit|write|patch/i.test(name)) {
         const file = input.filePath || input.file_path || input.path;
@@ -607,7 +608,7 @@ async function consumeOpenCodeSse({ baseUrl, sessionId, journal, signal, onIdle,
             partId,
             String(state.input?.command || state.title || ''),
             state.status === 'completed' ? 0 : (state.status === 'error' ? 1 : null),
-            String(state.output || ''),
+            extractTextOutput(state.output ?? ''),
           );
         } else if (/edit|write|patch/i.test(name)) {
           const file = state.input?.filePath || state.input?.path;

@@ -92,6 +92,16 @@ export function buildZeroCliError(detected = []) {
 export function resolveRunnerId({ requested = '', model = '', access, sandbox, cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = {} } = /** @type {Record<string, any>} */ ({})) {
   const rawRequested = String(requested || '').trim().toLowerCase();
   const configuredDefault = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase() || 'auto';
+  if (configuredDefault !== 'auto' && rawRequested && rawRequested !== 'auto' && rawRequested !== configuredDefault && opts.allowCliOverride !== true) {
+    return {
+      ok: false,
+      cli: null,
+      cli_locked: true,
+      configured_default: configuredDefault,
+      requested_cli: rawRequested,
+      error: `Execution CLI is locked to '${configuredDefault}' by execution.default_cli; overriding with cli='${rawRequested}' is not allowed. Stop and report CLI failures to the user instead of switching harnesses.`,
+    };
+  }
   const target = rawRequested || configuredDefault || 'auto';
 
   if (target !== 'auto') {

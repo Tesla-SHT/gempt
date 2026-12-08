@@ -5,7 +5,7 @@ import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { buildRunnerBaseEnv, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
-import { createRunJournal, getBoardMcpSpec, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
+import { createRunJournal, extractTextOutput, getBoardMcpSpec, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
 import { interruptRpcRun, runRpcTurn, steerRpcRun, supportsRpcMode } from './pi-rpc.mjs';
 import { withTransportRetry } from './retry.mjs';
 
@@ -17,19 +17,26 @@ function messageText(message) {
   return message.content.filter((block) => block?.type === 'text').map((block) => block.text || '').join('\n');
 }
 
-function writeStepConfig(stepHome, spec) {
+function writeStepConfig(stepHome, spec, sandbox = 'workspace-write') {
   const configDir = join(stepHome, '.stepcode');
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const [command, ...args] = spec.command;
   const lines = [
-    '[mcp_servers.gempt_board]',
-    `command = ${JSON.stringify(command)}`,
-    `args = ${JSON.stringify(args)}`,
-    '',
-    '[mcp_servers.gempt_board.env]',
-    ...Object.entries(spec.environment).map(([key, value]) => `${key} = ${JSON.stringify(String(value))}`),
+    'defaultProjectTrust = "always"',
+    `nonInteractiveApproval = ${JSON.stringify(sandbox === 'read-only' ? 'deny' : 'allow')}`,
     '',
   ];
+  if (spec) {
+    const [command, ...args] = spec.command;
+    lines.push(
+      '[mcp_servers.gempt_board]',
+      `command = ${JSON.stringify(command)}`,
+      `args = ${JSON.stringify(args)}`,
+      '',
+      '[mcp_servers.gempt_board.env]',
+      ...Object.entries(spec.environment).map(([key, value]) => `${key} = ${JSON.stringify(String(value))}`),
+      '',
+    );
+  }
   writeFileSync(join(configDir, 'config.toml'), lines.join('\n'), { mode: 0o600 });
 }
 
@@ -42,9 +49,19 @@ export function buildStepChildEnv({
   swarmAgent = '',
   sessionsDir = '',
   configPath = '',
+  sandbox = 'workspace-write',
+  platform = process.platform,
   realHome = userInfo().homedir,
 } = /** @type {Record<string, any>} */ ({})) {
-  const extra = { HOME: stepHome, STEP_BASE_URL: `${String(gatewayUrl).replace(/\/+$/, '')}/v1`, STEP_API_KEY: token };
+  const preset = sandbox === 'read-only' ? 'ask' : sandbox === 'danger-full-access' ? 'full-access' : 'approve-for-me';
+  const extra = {
+    HOME: stepHome,
+    ...(platform === 'win32' ? { USERPROFILE: stepHome } : {}),
+    STEP_BASE_URL: `${String(gatewayUrl).replace(/\/+$/, '')}/v1`,
+    STEP_API_KEY: token,
+    ...(!String(env.STEP_PERMISSION_PRESET || '').trim() ? { STEP_PERMISSION_PRESET: preset } : {}),
+    STEP_NON_INTERACTIVE_APPROVAL: sandbox === 'read-only' ? 'deny' : 'allow',
+  };
   for (const [key, candidate] of [
     ['GH_CONFIG_DIR', join(realHome, '.config', 'gh')],
     ['GIT_CONFIG_GLOBAL', join(realHome, '.gitconfig')],
@@ -145,6 +162,23 @@ async function runJsonAttempt({ runner, ctx, journal, childEnv, args, fork, boar
         journal.recordUsage(usage, id);
       }
     }
+    if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
+      const id = String(event.toolCallId || event.tool_call_id || event.id || `step-tool-${++seq}`);
+      const name = String(event.toolName || event.tool_name || event.name || '');
+      const input = event.args || event.input || event.arguments || {};
+      const command = input.command || input.cmd || event.command;
+      if (/bash|shell|command/i.test(name) || command) {
+        const result = event.result ?? event.output;
+        const output = extractTextOutput(result?.output ?? result?.content ?? result ?? event.content ?? '');
+        const ending = event.type === 'tool_execution_end';
+        const exitCode = event.exitCode ?? event.exit_code ?? result?.exitCode ?? result?.details?.execution?.exitCode
+          ?? (ending ? (event.isError || event.is_error || result?.isError ? 1 : 0) : null);
+        journal.recordCommand(id, command, exitCode, output);
+      } else if (/edit|write|patch/i.test(name)) {
+        const path = input.file_path || input.filePath || input.path || event.path;
+        if (path) journal.recordFiles(id, [path]);
+      }
+    }
     if (event.type === 'agent_end') {
       agentEnded = true;
       if (Array.isArray(event.messages)) {
@@ -163,6 +197,7 @@ async function runJsonAttempt({ runner, ctx, journal, childEnv, args, fork, boar
   }).finally(() => timer?.());
   await closed;
   if (isRunInterruptRequested(journal.directory)) {
+    if (stderr.trim()) journal.recordStderr(stderr);
     journal.finish('interrupted', 'Step turn interrupted.');
     throw new TurnInterrupted('Step turn interrupted.');
   }
@@ -265,7 +300,7 @@ export const stepcodeRunner = {
     const boardSpec = getBoardMcpSpec({ swarmId: ctx.swarmId, swarmAgent: ctx.swarmAgent, sessionsDir: ctx.sessionsDir, configPath: ctx.configPath, env });
     const stepHome = join(journal.directory, 'step-home');
     mkdirSync(stepHome, { recursive: true, mode: 0o700 });
-    if (boardSpec) writeStepConfig(stepHome, boardSpec);
+    writeStepConfig(stepHome, boardSpec, sandbox);
     const childEnv = buildStepChildEnv({
       env,
       stepHome,
@@ -275,6 +310,7 @@ export const stepcodeRunner = {
       swarmAgent: ctx.swarmAgent,
       sessionsDir: ctx.sessionsDir,
       configPath: ctx.configPath,
+      sandbox,
     });
     const model = ctx.model ? (String(ctx.model).startsWith('step/') ? String(ctx.model) : `step/${ctx.model}`) : '';
     const level = String(ctx.effort || '').toLowerCase();

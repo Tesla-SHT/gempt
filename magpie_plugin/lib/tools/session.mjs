@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { validateSessionId } from '../../../core/state.mjs';
+import { outputTokensPerSec } from '../../../core/token-usage.mjs';
 import { readJsonSafe, writeConfigAtomic } from '../backend.mjs';
 
 export function nowIso() {
@@ -51,6 +52,8 @@ export function formatSummaryHeader({ mode, tier, model, effort, sessionId, elap
   if (tokIn !== undefined || tokOut !== undefined) {
     parts.push(`tokens=in:${tokIn || 0}/out:${tokOut || 0}`);
   }
+  const tps = outputTokensPerSec(usage, elapsedSec);
+  if (tps != null) parts.push(`tps=${tps.toFixed(1)} tok/s`);
   for (const [k, v] of Object.entries(extra)) {
     if (v !== undefined && v !== null && v !== '') parts.push(`${k}=${v}`);
   }

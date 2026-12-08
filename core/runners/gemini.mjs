@@ -304,6 +304,7 @@ export const geminiRunner = {
     await rlClosed;
 
     if (isRunInterruptRequested(journal.directory)) {
+      if (stderr.trim()) journal.recordStderr(stderr);
       journal.finish('interrupted', 'Gemini turn interrupted.');
       throw new TurnInterrupted('Gemini turn interrupted.');
     }

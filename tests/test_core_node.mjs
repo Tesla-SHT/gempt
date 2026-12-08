@@ -50,7 +50,7 @@ const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
 test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
-  assert.equal(createHash('sha256').update(contract).digest('hex'), '118c97fb5cd6407fec4722da216ac8e735f9a82f0cae4775224a8eb3d5b8b97f');
+  assert.equal(createHash('sha256').update(contract).digest('hex'), '89b56082aaa70def18f39efbe95b054172e48fa7776d813437625d0ce4cd60b3');
   const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {

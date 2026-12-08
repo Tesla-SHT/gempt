@@ -100,7 +100,7 @@ try {
     outcome = { state: 'finished', result };
   }
 } catch (err) {
-  if (!(err instanceof TurnInterrupted)) diagnose(`exec-worker: ${err?.stack || err}`);
+  if (!(err instanceof TurnInterrupted) || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
   outcome = { state: err instanceof TurnInterrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
     ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
 } finally { clearInterval(watchParent); }

@@ -14,6 +14,8 @@ import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 const HEARTBEAT_SEC = 30;
 const configuredStaleSec = Number(process.env.GEMPT_WAIT_STALE_SEC);
 const STALE_SEC = Number.isFinite(configuredStaleSec) && configuredStaleSec >= 0 ? configuredStaleSec : 180;
+const configuredRepeatFail = Number(process.env.GEMPT_WAIT_REPEAT_FAIL_THRESHOLD);
+const REPEAT_FAIL_THRESHOLD = Number.isFinite(configuredRepeatFail) && configuredRepeatFail >= 0 ? configuredRepeatFail : 8;
 const COMPLETE_COMPACT_BYTES = 16 * 1024;
 const FULL_COMMAND_BYTES = 1024;
 const FULL_OUTPUT_TAIL_BYTES = 2048;
@@ -86,8 +88,20 @@ function journalHeartbeat({ journal, stats }, cache) {
     fd = openSync(journal, 'r');
     tail.offset = visitJournal(fd, stats.size, tail.offset, (event) => {
       const { method, params } = event;
-      const command = params?.item?.command ?? params?.command ?? event.command;
+      const item = params?.item;
+      const command = item?.command ?? params?.command ?? event.command;
       if (typeof command === 'string' && command) tail.command = command;
+      if (item?.type === 'commandExecution' && Number.isInteger(item.exitCode)) {
+        if (item.exitCode !== 0) {
+          tail.consecutiveFailures = (tail.consecutiveFailures || 0) + 1;
+          tail.sameCmdFailStreak = tail.lastFailCmd === item.command ? (tail.sameCmdFailStreak || 0) + 1 : 1;
+          tail.lastFailCmd = item.command || '';
+        } else {
+          tail.consecutiveFailures = 0;
+          tail.sameCmdFailStreak = 0;
+          tail.lastFailCmd = '';
+        }
+      }
       tail.error = undefined;
       if ((method ?? event.type) === 'error') {
         const detail = params?.error ?? event.error ?? params ?? event;
@@ -112,6 +126,7 @@ export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = fals
   const wallStart = Date.now();
   const journalCache = new Map();
   const warnedStale = new Set();
+  const warnedRepeatFail = new Map();
   let nextHeartbeat = heartbeatSec * 1000;
   let previousSummary;
   return {
@@ -141,12 +156,27 @@ export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = fals
         } else if (age < staleSec * 1000) {
           warnedStale.delete(label);
         }
+        const tail = journalHeartbeat(info, journalCache);
+        const failStreak = tail.consecutiveFailures || 0;
+        const sameStreak = tail.sameCmdFailStreak || 0;
+        const hitRepeat = (REPEAT_FAIL_THRESHOLD > 0 && failStreak >= REPEAT_FAIL_THRESHOLD) || sameStreak >= 5;
+        if (hitRepeat) {
+          const prevWarned = warnedRepeatFail.get(label) || 0;
+          if (failStreak >= prevWarned + 5 || prevWarned === 0) {
+            warnedRepeatFail.set(label, failStreak);
+            console.error(`[gempt-wait] warning: ${label || record?.run_id || 'worker'} repeat command failures (streak=${failStreak}, same_cmd=${sameStreak}, last_cmd=${JSON.stringify(preview(tail.lastFailCmd || tail.command || ''))})`);
+          }
+        } else if (failStreak === 0) {
+          warnedRepeatFail.delete(label);
+        }
         if (heartbeat) {
           const phase = record?.progress?.phase || record?.state || 'working';
-          const tail = journalHeartbeat(info, journalCache);
           const command = (info.stats?.mtimeMs > timestamp(record?.progress?.updated_at) && tail.command)
             || record?.progress?.recent_commands?.at(-1)?.command;
+          const tps = record?.progress?.token_usage?.output_tokens_per_sec;
           summaries.push(`${label ? `${label} ` : ''}${record?.state || 'working'} · phase=${phase}`
+            + (Number.isFinite(tps) && tps > 0 ? ` · ${tps} tok/s` : '')
+            + (failStreak >= 3 ? ` · fail_streak=${failStreak}` : '')
             + (command ? ` · last_cmd=${JSON.stringify(preview(command))}` : '')
             + (tail.error ? ` · error=${JSON.stringify(preview(tail.error))}` : ''));
           updates.push(` · updated ${Math.floor(age / 1000)}s ago`);

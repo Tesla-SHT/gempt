@@ -3,6 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
+import { MCP_SYNC_CONSULT_WAIT_SEC } from '../magpie_plugin/lib/routing.mjs';
+import { generateSessionId, loadSession } from '../magpie_plugin/lib/tools/session.mjs';
+import { outputTokensPerSec } from './token-usage.mjs';
 import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
@@ -18,6 +21,52 @@ export { TOOLS };
 
 const textResult = (data, extras) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], ...extras });
 const launcherSummary = (fields) => ({ ...fields, sidecar_uri: SIDECAR_URI, created_at_ms: Date.now() });
+const inFlightConsults = new Map();
+
+function consultStatusReceipt(sid, sessionsDir) {
+  const cleanId = validateSessionId(sid);
+  const active = inFlightConsults.get(cleanId);
+  if (active) {
+    if (active.status === 'pending') {
+      return {
+        session_id: cleanId,
+        status: 'pending',
+        pending: true,
+        elapsed_sec: Number(((Date.now() - active.startedAt) / 1000).toFixed(2)),
+        message: 'Consult still running; retry shortly.',
+      };
+    }
+    if (active.status === 'failed') {
+      return { session_id: cleanId, status: 'failed', error: active.error };
+    }
+    if (active.status === 'completed' && active.result) {
+      return { status: 'completed', ...active.result };
+    }
+  }
+  const session = loadSession(sessionsDir, cleanId);
+  if (!session) throw new Error(`Unknown consult session '${cleanId}'.`);
+  const turns = Array.isArray(session.turns) ? session.turns : [];
+  const lastAssistant = [...turns].reverse().find((entry) => entry?.role === 'assistant');
+  if (!lastAssistant) {
+    return { session_id: cleanId, status: 'pending', pending: true, message: 'Consult has no completed reply yet.' };
+  }
+  const turnCount = turns.filter((entry) => entry?.role === 'assistant').length;
+  const detail = session.turn_details?.[turnCount] || {};
+  const elapsedSec = Number.isFinite(detail.elapsed_sec) ? Number(detail.elapsed_sec.toFixed(2)) : undefined;
+  const tps = detail.tokens_per_sec ?? detail.output_tokens_per_sec
+    ?? outputTokensPerSec(detail.usage, detail.elapsed_sec);
+  return {
+    session_id: cleanId,
+    status: 'completed',
+    model: session.model || detail.served_model || detail.sent_model,
+    tier: session.tier || detail.tier,
+    reasoning_effort: session.reasoning_effort || detail.reasoning_effort,
+    ...(elapsedSec !== undefined ? { elapsed_sec: elapsedSec } : {}),
+    ...(tps != null ? { tokens_per_sec: tps } : {}),
+    text: lastAssistant.content,
+    warnings: detail.warnings || [],
+  };
+}
 function runStatus(record, options, full) {
   if (!full && !ACTIVE_STATES.has(record.state)) {
     const { run_id, state, session_id, text, error, ...details } = compactRunReceipt(record, {
@@ -48,6 +97,9 @@ async function control(args, options) {
     return textResult(result, { isError: !result.ok });
   }
   if (!['status', 'steer', 'interrupt', 'reply'].includes(action)) throw new Error(`Invalid action: ${action}`);
+  if (action === 'status' && !args.run_id && typeof args.session_id === 'string' && args.session_id.trim()) {
+    return textResult(consultStatusReceipt(args.session_id.trim(), options.sessionsDir));
+  }
   const runId = typeof args.run_id === 'string' && args.run_id ? args.run_id : null;
   if (!runId && action !== 'status') throw new Error(`run_id is required for action='${action}'.`);
   const record = runId && readRun(runId, options.sessionsDir);
@@ -125,15 +177,64 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     const consult = createExecutionTools({ ...options,
       policyConversationId: policyHost, hostCwdBound: Boolean(context.recorded_at_ms && hostId === context.conversation_id) }).consult;
     if (!cwd && args.file_paths != null) throw new Error('cwd is required when providing file_paths.');
+    const consultSessionId = sessionId || generateSessionId('consult');
+    const controller = new AbortController();
     const execute = () => consult.execute({ goal, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
-      session_id: sessionId, gemini_family: family, mcp: true, host_conversation_id: hostId }, callCtx);
+      session_id: sessionId, gemini_family: family, mcp: true, host_conversation_id: hostId },
+      { ...(callCtx || {}), consultSessionId, signal: controller.signal });
     const consultBudgetSec = configuredConsultTimeoutSec(cfg?.limits);
-    const res = sessionId
-      ? await withLock(join(options.sessionsDir, `${validateSessionId(sessionId)}.node.lock`), execute,
+    const runConsult = () => (sessionId
+      ? withLock(join(options.sessionsDir, `${validateSessionId(sessionId)}.node.lock`), execute,
         { staleMs: lockStaleMsForBudget(consultBudgetSec) })
-      : await execute();
-    return textResult({ session_id: res.session_id, model: res.served_model, tier: res.tier, reasoning_effort: res.reasoning_effort,
-      text: res.text, warnings: res.warnings });
+      : execute());
+    const configuredSync = Number(env.GEMPT_MCP_CONSULT_WAIT_SEC);
+    const syncWindowSec = Number.isFinite(configuredSync) && configuredSync > 0 ? configuredSync : MCP_SYNC_CONSULT_WAIT_SEC;
+    const entry = { status: 'pending', startedAt: Date.now(), controller, result: null, error: null };
+    inFlightConsults.set(consultSessionId, entry);
+    const background = runConsult().then((res) => {
+      const payload = {
+        session_id: res.session_id, model: res.served_model, tier: res.tier, reasoning_effort: res.reasoning_effort,
+        ...(res.tokens_per_sec != null ? { tokens_per_sec: res.tokens_per_sec } : {}),
+        text: res.text, warnings: res.warnings,
+      };
+      entry.status = 'completed';
+      entry.result = payload;
+      return payload;
+    }, (err) => {
+      entry.status = 'failed';
+      entry.error = String(err?.message || err);
+      throw err;
+    });
+    background.catch(() => {});
+    if (consultBudgetSec != null && consultBudgetSec <= syncWindowSec) {
+      try {
+        return textResult(await background);
+      } finally {
+        inFlightConsults.delete(consultSessionId);
+      }
+    }
+    let timer;
+    const timeoutMarker = Symbol('sync_window_timeout');
+    const outcome = await Promise.race([
+      background,
+      new Promise((resolveWait) => {
+        timer = setTimeout(() => resolveWait(timeoutMarker), syncWindowSec * 1000);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (outcome !== timeoutMarker) {
+      inFlightConsults.delete(consultSessionId);
+      return textResult(outcome);
+    }
+    setTimeout(() => inFlightConsults.delete(consultSessionId), 10 * 60 * 1000).unref?.();
+    return textResult({
+      session_id: consultSessionId,
+      status: 'pending',
+      pending: true,
+      elapsed_sec: Number(((Date.now() - entry.startedAt) / 1000).toFixed(2)),
+      text: `Consult is still running in the background (exceeded ${syncWindowSec}s MCP sync window). Retrieve the completed answer with gpt_ctl(action="status", session_id="${consultSessionId}"), or dispatch gpt_run(access="inspect") for deep codebase audits.`,
+      warnings: [`Exceeded ${syncWindowSec}s MCP sync window; continuing in background.`],
+    });
   }
   const access = String(args.access || 'change').trim();
   if (!['inspect', 'change'].includes(access)) throw new Error(`Invalid access: ${access}`);
@@ -220,7 +321,12 @@ export async function serveStdio(input = process.stdin, output = process.stdout,
     if (message) output.write(`${JSON.stringify(message)}\n`);
   };
   const readline = createInterface({ input, crlfDelay: Infinity });
-  readline.once('close', stopMonitor);
+  readline.once('close', () => {
+    stopMonitor();
+    for (const entry of inFlightConsults.values()) {
+      if (entry.status === 'pending') entry.controller.abort();
+    }
+  });
   for await (const line of readline) {
     if (!line.trim()) continue;
     let request;

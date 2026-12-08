@@ -67,6 +67,7 @@ export const TOOLS = [
       force: { type: 'boolean', description: 'restart_server with active Codex runs.' },
       full: { type: 'boolean', default: false, description: 'Single-run status: full msg. Compact terminal receipt by default.' },
       run_id: { type: 'string', pattern: '^[0-9a-f]{32}$' },
+      session_id: { type: 'string', description: 'Consult session_id.' },
       message: { type: 'string', description: 'Steer text or reply answer.' },
       call_id: { type: 'string', description: 'Reply to pending ask_gemini call.' },
       host_conversation_id: { type: 'string', description: 'Antigravity conversation for status.' },

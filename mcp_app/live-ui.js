@@ -693,10 +693,13 @@ export function mountLive({ transport, sidecar }) {
     const tokens = usage.total_tokens ?? (usage.input_tokens != null ? usage.input_tokens + (usage.output_tokens ?? 0) : null);
     const rate = snapshot?.cache_hit_rate ?? (usage.input_tokens && usage.cached_input_tokens != null
       ? Math.min(1, usage.cached_input_tokens / usage.input_tokens) : null);
+    const tps = snapshot?.tokens_per_sec ?? run.tokens_per_sec
+      ?? (usage.output_tokens > 0 && run.elapsed_sec > 0 ? usage.output_tokens / run.elapsed_sec : null);
     put("model", run.model || "—");
     put("elapsed", formatElapsed(run.elapsed_sec) || "—");
     put("tokens", tokens == null ? "—" : number.format(tokens));
     put("cache", rate == null ? "—" : percent.format(rate));
+    put("tps", tps == null ? "—" : `${Number(tps).toFixed(1)} tok/s`);
     put("goal", fullGoal ?? (run.goal || tr("未记录任务目标")));
     $("detail-worktree").hidden = !run.worktree_path;
     put("workspace", run.worktree_path || run.cwd || "—");

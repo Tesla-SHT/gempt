@@ -37,7 +37,7 @@ const exemptParts = [
   '/.gemini/antigravity/mcp/', '/.gemini/antigravity/brain/', '/.gemini/config/plugins/',
   '/.zcode/skills/', '/agent-skills/', '/.config/gempt/',
 ];
-const override = /自己(?:改|查|做|跑|执行|测)|不用\s*gpt|别用\s*gpt|别派\s*gpt|不要\s*gpt|别转\s*gpt|gemini\s*(?:自己|直接)?(?:做|改|查|处理)|\b(?:no\s+gpt|skip\s+gempt|bypass\s+gempt|don'?t\s+use\s+gpt)\b/i;
+const override = /自己(?:改|查|做|写|跑|执行|测|处理|修|看|弄|来)|(?:你|请)?直接(?:改|查|做|写|跑|执行|测|处理|修|看|介入)|(?:请你|你来|手动)?介入(?:一下|处理)?|(?:不用|别用|不要用|不要|别派|别转|别走|跳过)\s*(?:使用\s*)?(?:gempt|gpt)|gemini\s*(?:自己|直接)?(?:做|改|查|写|处理|修|跑)|\b(?:no\s+(?:gpt|gempt)|skip\s+gempt|bypass\s+gempt|don'?t\s+use\s+(?:gpt|gempt)|do\s+it\s+yourself|handle\s+(?:it|this)\s+yourself)\b/i;
 const parallelOverride = /并行|多工位|多路|并发|开几个\s*worker|多个\s*(?:worker|swarm|工位)|\b(?:parallel\s+workers?|multi[-\s]*workers?|fan[-\s]*out)\b/i;
 const readCommand = /^(?:(?:sudo|command|time)\s+)?(?:Get-Content|Select-String|Get-ChildItem|gc|sls|gci|cat|head|tail|rg|ripgrep|grep|findstr|find|ls|dir|tree|sed|awk|wc|git(?:\.exe)?\s+(?:diff|show|log|grep|status|branch|rev-parse|tag)|type)(?:\.exe)?(?=\s|$)/i;
 

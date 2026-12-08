@@ -384,6 +384,7 @@ export const claudeRunner = {
     await forkRecorded;
 
     if (isRunInterruptRequested(journal.directory)) {
+      if (stderr.trim()) journal.recordStderr(stderr);
       journal.finish('interrupted', 'Claude turn interrupted.');
       throw new TurnInterrupted('Claude turn interrupted.');
     }

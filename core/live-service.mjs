@@ -1,4 +1,4 @@
-import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
+import { normalizeUsage, cacheHitRatio, outputTokensPerSec } from './token-usage.mjs';
 import { visitJournal } from './run-journal.mjs';
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -108,6 +108,11 @@ export function runSummary(record, compact = false) {
     : Math.round(Math.max(0, (finished ?? Date.now() / 1000) - started) * 10) / 10);
   const lastCommand = array(progress.recent_commands).at(-1);
   const remoteTurnUnconfirmed = Boolean(record.remote_turn_unconfirmed);
+  const rawUsage = firstObject(result.usage, progress.token_usage, record.usage);
+  const usage = normalizeUsage(rawUsage);
+  const tps = outputTokensPerSec(usage, elapsed)
+    ?? (Number.isFinite(rawUsage.output_tokens_per_sec) ? rawUsage.output_tokens_per_sec : null)
+    ?? (Number.isFinite(result.tokens_per_sec) ? result.tokens_per_sec : null);
   return {
     run_id: record.run_id, session_id: text(record.session_id, 128), state: text(record.state, 32),
     ...runRuntimeSummary(record), swarm_id: record.swarm_id ?? null,
@@ -122,7 +127,8 @@ export function runSummary(record, compact = false) {
     goal: bounded(record.goal, compact ? 512 : GOAL_BYTES), last_message: text(progress.last_message || result.text, 200),
     last_command: text(typeof lastCommand === 'string' ? lastCommand : lastCommand?.command, 160),
     started_at: started, finished_at: finished, elapsed_sec: elapsed,
-    usage: normalizeUsage(firstObject(result.usage, progress.token_usage, record.usage)),
+    ...(tps != null ? { tokens_per_sec: tps } : {}),
+    usage,
     progress: { phase: text(progress.phase, 64), updated_at: timestamp(progress.updated_at) },
     pending_tool_call: record.pending_tool_call ? pending(record.pending_tool_call, compact) : null,
     error: text(record.error, compact ? 240 : 2000),
@@ -496,14 +502,20 @@ function stream(record, args, options) {
     if (check.allowed) uris.push([file, check.uri]);
     else restricted.push([file, check.reason]);
   }
-  const totals = normalizeUsage(firstObject(result.usage, journal.usage, progress.token_usage, record.usage));
+  const summary = runSummary(record);
+  const rawUsage = firstObject(result.usage, journal.usage, progress.token_usage, record.usage);
+  const totals = normalizeUsage(rawUsage);
+  const tps = outputTokensPerSec(totals, summary.elapsed_sec)
+    ?? (Number.isFinite(rawUsage.output_tokens_per_sec) ? rawUsage.output_tokens_per_sec : null)
+    ?? summary.tokens_per_sec ?? null;
   return {
-    run: { ...runSummary(record), usage: totals }, timeline: withinBudget(timeline.reverse(), 56 * 1024).reverse(),
+    run: { ...summary, usage: totals, ...(tps != null ? { tokens_per_sec: tps } : {}) }, timeline: withinBudget(timeline.reverse(), 56 * 1024).reverse(),
     ...journal.textPage(fullText), commands: withinBudget(commands.reverse(), 48 * 1024).reverse(),
     next_goal_offset: pageText(record.goal, 0, GOAL_BYTES).next_text_offset,
     touched_files: touched, file_uris: Object.fromEntries(withinBudget(uris, 24 * 1024)),
     restricted_files: Object.fromEntries(withinBudget(restricted, 8 * 1024)), usage: totals,
     cache_hit_rate: cacheHitRatio(totals),
+    ...(tps != null ? { tokens_per_sec: tps } : {}),
   };
 }
 

@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { probeCliHelp, terminateProcessTree } from './detect.mjs';
-import { createRunJournal, TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
+import { createRunJournal, extractTextOutput, TurnInterrupted, isRunInterruptRequested, markRunInterruptRequested } from './journal.mjs';
 import { isTransientTransportError, withTransportRetry } from './retry.mjs';
 import { StdioDuplex } from './stdio-duplex.mjs';
 
@@ -96,6 +96,9 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     });
   };
 
+  const runnerLabel = runner?.label || 'Pi';
+  const seenUnknownEvents = new Set();
+
   const finishTerminal = (error = null) => {
     if (terminal) return;
     terminal = true;
@@ -127,7 +130,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
       journal.recordUsage(usage, id);
     }
     if (message.stopReason === 'error' || message.stopReason === 'aborted') {
-      failure = new Error(message.errorMessage || `Pi request ${message.stopReason}.`);
+      failure = new Error(message.errorMessage || `${runnerLabel} request ${message.stopReason}.`);
     }
   };
 
@@ -138,8 +141,9 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     const command = input.command || input.cmd || event.command;
     if (/bash|shell|command/i.test(name) || command) {
       const result = event.result ?? event.output;
-      const output = typeof result === 'string' ? result : result?.output ?? result?.content ?? event.content ?? '';
-      const exitCode = event.exitCode ?? event.exit_code ?? result?.exitCode ?? (ending ? (event.isError || event.is_error ? 1 : 0) : null);
+      const output = extractTextOutput(result?.output ?? result?.content ?? result ?? event.content ?? '');
+      const exitCode = event.exitCode ?? event.exit_code ?? result?.exitCode ?? result?.details?.execution?.exitCode
+        ?? (ending ? (event.isError || event.is_error || result?.isError ? 1 : 0) : null);
       journal.recordCommand(id, command, exitCode, output);
     } else if (/edit|write|patch/i.test(name)) {
       const path = input.file_path || input.filePath || input.path || event.path;
@@ -147,15 +151,48 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     }
   };
 
+  const replyExtensionUi = (event) => {
+    const method = String(event.method || '');
+    if (['setStatus', 'setWidget', 'setTitle', 'setEditorText'].includes(method)) return;
+    if (method === 'notify') {
+      if (['error', 'warning'].includes(event.notifyType) && event.message) {
+        journal.recordReasoning(`rpc-notify-${++messageSeq}`, `[${event.notifyType}] ${String(event.message).slice(0, 300)}`);
+      }
+      return;
+    }
+    if (!event.id) return;
+    const summary = [method, event.title, event.message].filter(Boolean).join(': ').slice(0, 300);
+    journal.recordReasoning(`rpc-ui-${String(event.id)}`, `Auto-responded to RPC UI request (${summary || 'dialog'})`);
+    let response;
+    if (method === 'confirm') {
+      const sandbox = ctx.sandbox || 'workspace-write';
+      const dangerous = /dangerous|destructive|recursive-force-remove/i.test(`${event.title || ''}\n${event.message || ''}`);
+      const confirmed = sandbox === 'danger-full-access' || (sandbox === 'workspace-write' && !dangerous);
+      response = { type: 'extension_ui_response', id: event.id, confirmed };
+    } else {
+      response = { type: 'extension_ui_response', id: event.id, cancelled: true };
+    }
+    try { duplex?.write(response); } catch {}
+  };
+
   const ingest = (event) => {
     if (!event || typeof event !== 'object') return;
     if (event.type === 'response') return;
     if (event.type === 'error') {
-      finishTerminal(new Error(event.error?.message || event.message || event.error || 'Pi RPC error.'));
+      finishTerminal(new Error(event.error?.message || event.message || event.error || `${runnerLabel} RPC error.`));
       return;
     }
     const sid = event.entry?.data?.sessionId || event.sessionId || event.session_id;
     if (typeof sid === 'string' && sid.trim() && sid !== fork?.id) journal.setIdentity(sid.trim());
+    if (event.type === 'extension_ui_request') {
+      replyExtensionUi(event);
+      return;
+    }
+    if (event.type === 'auto_retry_end' && event.success === false) {
+      failure = new Error(event.finalError || `${runnerLabel} RPC auto-retry failed.`);
+      finishTerminal(failure);
+      return;
+    }
     if (event.type === 'message_start') {
       const msg = event.message || event;
       if (msg?.role === 'assistant') {
@@ -191,7 +228,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
         for (const message of assistantMessages) {
           if (message.id && !seenMessages.has(String(message.id))) recordMessage(message, message.id);
           else if (message.stopReason === 'error' || message.stopReason === 'aborted') {
-            failure = new Error(message.errorMessage || `Pi request ${message.stopReason}.`);
+            failure = new Error(message.errorMessage || `${runnerLabel} request ${message.stopReason}.`);
           }
         }
       }
@@ -203,6 +240,11 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
       }
       activeMessageId = null;
       finishTerminal(failure);
+    } else if (event.type && !['agent_start', 'turn_start', 'turn_end', 'entry_appended', 'auto_retry_start', 'auto_retry_end'].includes(event.type)) {
+      if (seenUnknownEvents.size < 20 && !seenUnknownEvents.has(event.type)) {
+        seenUnknownEvents.add(event.type);
+        journal.recordReasoning(`rpc-unknown-${event.type}`, `Unrecognized RPC event: ${event.type}`);
+      }
     }
   };
 
@@ -228,13 +270,13 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
       if (code != null && code !== 0 && !stderr.trim()) {
         return Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' });
       }
-      return new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`);
+      return new Error(stderr.trim() || `${runnerLabel} RPC exited (${signal || (code ?? 'unknown')}).`);
     },
     onClose: ({ code, signal }) => {
       if (!terminal) {
         const error = code != null && code !== 0 && !stderr.trim()
           ? Object.assign(new Error('connection lost mid-reply: unexpected EOF'), { code: 'ECONNRESET' })
-          : new Error(stderr.trim() || `Pi RPC exited (${signal || (code ?? 'unknown')}).`);
+          : new Error(stderr.trim() || `${runnerLabel} RPC exited (${signal || (code ?? 'unknown')}).`);
         finishTerminal(error);
       }
     },
@@ -278,7 +320,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     const controlUrl = `http://127.0.0.1:${server.address().port}`;
     journal.setIdentity(null, null, { control_url: controlUrl, control_token: token });
 
-    startupTimer = duplex.armTimeout('startup', () => finishTerminal(new Error('Pi RPC startup timed out.')), 5000);
+    startupTimer = duplex.armTimeout('startup', () => finishTerminal(new Error(`${runnerLabel} RPC startup timed out.`)), 5000);
     const state = await send('get_state');
     startupTimer?.();
     const stateSid = state.sessionId || state.session_id;
@@ -286,7 +328,7 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     if (fork?.id) {
       const forked = await send('fork', { entryId: fork.id });
       const forkSid = forked.sessionId || forked.session_id;
-      if (typeof forkSid !== 'string' || !forkSid.trim() || forkSid.trim() === fork.id) throw new Error('Pi RPC did not return a fresh forked session ID.');
+      if (typeof forkSid !== 'string' || !forkSid.trim() || forkSid.trim() === fork.id) throw new Error(`${runnerLabel} RPC did not return a fresh forked session ID.`);
       journal.setIdentity(forkSid.trim());
     }
     promptSent = true;
@@ -297,14 +339,14 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     turnTimer = duplex.armTimeout('turn', () => {
       timedOut = true;
       send('abort').catch(() => {});
-      finishTerminal(new Error(`Pi turn timed out after ${ctx.timeoutSec}s.`));
+      finishTerminal(new Error(`${runnerLabel} turn timed out after ${ctx.timeoutSec}s.`));
     }, ctx.timeoutSec ?? null);
     await terminalPromise;
-    if (isRunInterruptRequested(journal.directory)) throw new TurnInterrupted('Pi turn interrupted.');
-    if (timedOut) throw new Error(`Pi turn timed out after ${ctx.timeoutSec}s.`);
+    if (isRunInterruptRequested(journal.directory)) throw new TurnInterrupted(`${runnerLabel} turn interrupted.`);
+    if (timedOut) throw new Error(`${runnerLabel} turn timed out after ${ctx.timeoutSec}s.`);
     if (failure) throw failure;
     const text = journal.getText();
-    if (!text) throw new Error('Pi finished without an assistant message.');
+    if (!text) throw new Error(`${runnerLabel} finished without an assistant message.`);
     const result = {
       transport: 'rpc',
       appliedEffort: ctx.effort || null,
@@ -326,9 +368,10 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
   } catch (error) {
     duplex.rejectPending(error);
     if (!promptSent) return { fallback: true };
+    if (stderr.trim()) journal.recordStderr(stderr);
     if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
-      journal.finish('interrupted', 'Pi turn interrupted.');
-      throw new TurnInterrupted('Pi turn interrupted.');
+      journal.finish('interrupted', `${runnerLabel} turn interrupted.`);
+      throw new TurnInterrupted(`${runnerLabel} turn interrupted.`);
     }
     if (isTransientTransportError(error)) throw error;
     journal.finish('failed', error.message);
