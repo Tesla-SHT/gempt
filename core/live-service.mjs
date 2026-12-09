@@ -8,7 +8,7 @@ import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { ACTIVE_STATES, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
-import { indexedRunEntriesCurrent, listIndexedRunEntries, readIndexedRunEntry } from './run-store.mjs';
+import { listIndexedRunEntries, readIndexedRunEntry, syncRunIndexWithDisk } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
@@ -27,7 +27,7 @@ export function readRunCached(runId, sessionsDir, { stat, indexed: indexedEntry 
   const path = join(runDirectory(runId, sessionsDir), 'state.json');
   let indexed = indexedEntry;
   if (!indexed) {
-    try { indexed = readIndexedRunEntry(runId, { sessionsDir }); } catch { /* Use state.json below. */ }
+    try { indexed = readIndexedRunEntry(runId, { sessionsDir, includeState: false }); } catch { /* Use state.json below. */ }
   }
   stat ??= statSync(path, { throwIfNoEntry: false });
   if (!stat) indexed = null;
@@ -165,13 +165,29 @@ export function scopedRunRecords(args, options) {
   const workspace = bound && bound === active ? workspaceName(roots?.[0] ?? array(context.workspace_paths)[0]) : '';
   let sessionCount = 0;
   const items = [];
-  let entries;
-  try { entries = listIndexedRunEntries({ sessionsDir, includeState: true }); } catch { /* Use the directory scan. */ }
-  const candidates = entries && indexedRunEntriesCurrent(sessionsDir, entries) ? entries : stateEntries(sessionsDir);
+  if (scope === 'session' && !bound) {
+    return { items, active, bound, scope, workspace, sessionCount, routing, inScope };
+  }
+  let entries = null;
+  try {
+    if (syncRunIndexWithDisk(sessionsDir)) {
+      const query = /** @type {Record<string, any>} */ ({ sessionsDir, includeState: false });
+      if (scope === 'session') {
+        query.hostConversationId = bound;
+      } else if (args.session_id && !bound) {
+        query.sessionId = args.session_id;
+      }
+      entries = listIndexedRunEntries(query);
+    }
+  } catch { /* Use the directory scan. */ }
+  const candidates = entries ?? stateEntries(sessionsDir);
   for (const entry of candidates) {
-    const { id, stat } = entry;
+    const { id } = entry;
     try {
-      const record = readRunCached(id, sessionsDir, { stat, indexed: entry.record ? entry : undefined, readonly: true });
+      const record = readRunCached(id, sessionsDir, {
+        ...(entries ? { indexed: entry } : { stat: entry.stat }),
+        readonly: true,
+      });
       if (!inScope(record)) continue;
       const matches = Boolean(bound && record.host_conversation_id === bound);
       if (matches) sessionCount++;

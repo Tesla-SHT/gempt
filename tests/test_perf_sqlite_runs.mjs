@@ -9,7 +9,17 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import * as runs from '../core/runs.mjs';
 import { saveRun, updateRunState } from '../core/runs-io.mjs';
-import { listIndexedRuns, openRunStoreSync, readIndexedRun } from '../core/run-store.mjs';
+import { scopedRunRecords } from '../core/live-service.mjs';
+import {
+  closeRunStoreCache,
+  listIndexedRunEntries,
+  listIndexedRuns,
+  openRunStoreSync,
+  readIndexedRun,
+  readIndexedRunEntry,
+  syncRunIndexWithDisk,
+  withRunStoreSync,
+} from '../core/run-store.mjs';
 import { readRunReceiptSnapshot, readRunReceiptSnapshotAsync } from '../core/host-fresh.mjs';
 
 const originalDisableIndex = process.env.GEMPT_DISABLE_RUN_INDEX;
@@ -172,4 +182,141 @@ test('runs.mjs stays below the decomposition target and preserves exports', () =
     'tryDelegateDispatch', 'validateExecTimeoutSec', 'waitForRun', 'waitForRuns',
   ];
   for (const name of expected) assert.ok(name in runs, `missing export ${name}`);
+});
+
+test('lightweight run-store queries use covering indexes, SQL pushdown, and connection pooling', (t) => {
+  const sessionsDir = tempSessions(t);
+  t.after(() => closeRunStoreCache(sessionsDir));
+  const idA = 'a'.repeat(32);
+  const idB = 'b'.repeat(32);
+  const idNull = 'c'.repeat(32);
+  writeLegacyRun(sessionsDir, idA, {
+    host_conversation_id: 'host-alpha',
+    state: 'running',
+    session_id: 'sess-1',
+    progress: { updated_at: '2026-01-01T00:00:05.000Z' },
+  });
+  writeLegacyRun(sessionsDir, idB, {
+    host_conversation_id: 'host-beta',
+    state: 'finished',
+    session_id: 'sess-2',
+    progress: { updated_at: '2026-01-01T00:00:10.000Z' },
+  });
+  writeLegacyRun(sessionsDir, idNull, {
+    host_conversation_id: null,
+    state: 'finished',
+    session_id: 'sess-3',
+    progress: { updated_at: '2026-01-01T00:00:08.000Z' },
+  });
+
+  const db = openRunStoreSync(sessionsDir);
+  t.after(() => db.close());
+  const metaCols = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms';
+  const planAll = db.all(`EXPLAIN QUERY PLAN SELECT ${metaCols} FROM runs ORDER BY updated_at DESC, run_id DESC`).map((r) => r.detail).join(' | ');
+  const planHost = db.all(`EXPLAIN QUERY PLAN SELECT ${metaCols} FROM runs WHERE host_conversation_id=? ORDER BY updated_at DESC, run_id DESC`, 'host-alpha').map((r) => r.detail).join(' | ');
+  assert.match(planAll, /COVERING INDEX idx_runs_meta_updated/);
+  assert.match(planHost, /COVERING INDEX idx_runs_meta_host_updated/);
+
+  const hostEntries = listIndexedRunEntries({ sessionsDir, includeState: false, hostConversationId: 'host-alpha' });
+  assert.equal(hostEntries.length, 1);
+  assert.equal(hostEntries[0].id, idA);
+  assert.equal(hostEntries[0].record, null);
+  assert.equal(hostEntries[0].host_conversation_id, 'host-alpha');
+  assert.equal(hostEntries[0].state, 'running');
+  assert.equal(hostEntries[0].session_id, 'sess-1');
+
+  const metaSingle = readIndexedRunEntry(idB, { sessionsDir, includeState: false });
+  assert.equal(metaSingle.record, null);
+  assert.equal(metaSingle.host_conversation_id, 'host-beta');
+  assert.equal(metaSingle.state, 'finished');
+
+  const withNullHost = listIndexedRunEntries({
+    sessionsDir,
+    includeState: false,
+    hostConversationIds: ['host-alpha'],
+    includeNullHost: true,
+    orderActiveFirst: true,
+  });
+  assert.deepEqual(withNullHost.map((entry) => entry.id), [idA, idNull]);
+
+  const limited = listIndexedRunEntries({ sessionsDir, includeState: false, limit: 2 });
+  assert.equal(limited.length, 2);
+
+  if (process.platform !== 'win32') {
+    const conn1 = withRunStoreSync(sessionsDir, (conn) => conn);
+    const conn2 = withRunStoreSync(sessionsDir, (conn) => conn);
+    assert.equal(conn1, conn2, 'expected pooled SQLite connection reuse');
+    closeRunStoreCache(sessionsDir);
+    const conn3 = withRunStoreSync(sessionsDir, (conn) => conn);
+    assert.notEqual(conn1, conn3, 'expected fresh connection after cache close');
+  }
+});
+
+test('syncRunIndexWithDisk self-heals orphaned DB rows and unindexed disk runs', (t) => {
+  const sessionsDir = tempSessions(t);
+  t.after(() => closeRunStoreCache(sessionsDir));
+  const idKeep = 'd'.repeat(32);
+  const idOrphan = 'e'.repeat(32);
+  const idNew = 'f'.repeat(32);
+  writeLegacyRun(sessionsDir, idKeep, { host_conversation_id: 'host-sync' });
+  writeLegacyRun(sessionsDir, idOrphan, { host_conversation_id: 'host-sync' });
+
+  assert.equal(syncRunIndexWithDisk(sessionsDir), true);
+  assert.equal(listIndexedRunEntries({ sessionsDir, includeState: false }).length, 2);
+
+  // Remove one directory directly on disk and add another without calling saveRun.
+  rmSync(join(sessionsDir, 'runs', idOrphan), { recursive: true, force: true });
+  writeLegacyRun(sessionsDir, idNew, { host_conversation_id: 'host-sync' });
+
+  assert.equal(syncRunIndexWithDisk(sessionsDir), true);
+  const ids = listIndexedRunEntries({ sessionsDir, includeState: false }).map((entry) => entry.id).sort();
+  assert.deepEqual(ids, [idKeep, idNew]);
+});
+
+test('scopedRunRecords pushes host filter to SQL and skips state_json parsing on warm polls', (t) => {
+  const sessionsDir = tempSessions(t);
+  t.after(() => closeRunStoreCache(sessionsDir));
+  const configPath = join(sessionsDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({}));
+  const root = sessionsDir;
+  const bigPayload = 'z'.repeat(256 * 1024);
+
+  for (let i = 0; i < 30; i++) {
+    const id = (i + 1).toString(16).padStart(32, '0');
+    writeLegacyRun(sessionsDir, id, {
+      host_conversation_id: i < 2 ? 'conv-hot' : `conv-other-${i}`,
+      cwd: root,
+      source_cwd: root,
+      result: { text: bigPayload },
+      progress: { updated_at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString() },
+    });
+  }
+
+  const options = { root, conversationId: 'conv-hot', configPath, sessionsDir };
+  const unbound = scopedRunRecords({ scope: 'session' }, { ...options, conversationId: null });
+  assert.equal(unbound.items.length, 0);
+  assert.equal(unbound.sessionCount, 0);
+
+  const cold = scopedRunRecords({ scope: 'session' }, options);
+  assert.equal(cold.items.length, 2);
+  assert.equal(cold.sessionCount, 2);
+
+  // Direct disk update to a scoped run must still be reflected on the next poll.
+  const targetId = (1).toString(16).padStart(32, '0');
+  const updatedFile = join(sessionsDir, 'runs', targetId, 'state.json');
+  const mutated = JSON.parse(readFileSync(updatedFile, 'utf8'));
+  mutated.title = 'updated-directly-on-disk';
+  writeFileSync(updatedFile, JSON.stringify(mutated));
+
+  const refreshed = scopedRunRecords({ scope: 'session' }, options);
+  assert.equal(refreshed.items.find((item) => item.run_id === targetId)?.title, 'updated-directly-on-disk');
+
+  const warmStart = performance.now();
+  for (let i = 0; i < 5; i++) {
+    const res = scopedRunRecords({ scope: 'session' }, options);
+    assert.equal(res.items.length, 2);
+    assert.equal(res.sessionCount, 2);
+  }
+  const warmAvgMs = (performance.now() - warmStart) / 5;
+  assert.ok(warmAvgMs < 25, `expected warm scopedRunRecords <25ms, got ${warmAvgMs.toFixed(2)}ms`);
 });

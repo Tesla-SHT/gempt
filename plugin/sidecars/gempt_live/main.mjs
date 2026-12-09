@@ -11,6 +11,7 @@ const runtime = existsSync(bundledRuntime) ? bundledRuntime : new URL('../../../
 const { startSwarmMonitor } = await import(new URL('core/swarm-monitor.mjs', runtime));
 const { routeBoardDeliveries } = await import(new URL('core/swarm-engine.mjs', runtime));
 const { resolveSessionsDir } = await import(new URL('core/config.mjs', runtime));
+const { closeRunStoreCache } = await import(new URL('core/run-store.mjs', runtime));
 const { dispatchPageApi } = await import(new URL('magpie_plugin/lib/page-api.mjs', runtime));
 const { readPageAsset } = await import(new URL('magpie_plugin/lib/page-assets.mjs', runtime));
 const { warmPageTelemetry } = await import(new URL('magpie_plugin/lib/backend.mjs', runtime));
@@ -197,6 +198,8 @@ const watchedFiles = [
   fileURLToPath(new URL('sidecar.json', import.meta.url)),
   fileURLToPath(new URL('magpie_plugin/lib/page-api.mjs', runtime)),
   fileURLToPath(new URL('core/assets/http-ui/app.js', runtime)),
+  fileURLToPath(new URL('core/live-service.mjs', runtime)),
+  fileURLToPath(new URL('core/run-store.mjs', runtime)),
 ];
 const readStamp = () => watchedFiles.map((file) => {
   try {
@@ -219,6 +222,7 @@ watchTimer.unref();
 server.once('close', () => {
   stopMonitor();
   clearInterval(watchTimer);
+  closeRunStoreCache();
   void appServer.stop();
 });
 warmPageTelemetry(options);

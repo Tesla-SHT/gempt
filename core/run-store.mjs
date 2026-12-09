@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { resolveSessionsDir } from './config.mjs';
 import { openDatabaseSync } from './sqlite.mjs';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const RUN_ID_RE = /^[a-f0-9]{32}$/;
+const META_COLUMNS = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms';
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
@@ -15,12 +16,12 @@ CREATE TABLE IF NOT EXISTS runs (
   root_run_id TEXT,
   parent_run_id TEXT,
   session_id TEXT,
-  state_json TEXT NOT NULL,
   mtime_ms REAL,
   size INTEGER,
   dev INTEGER,
   ino INTEGER,
-  ctime_ms REAL
+  ctime_ms REAL,
+  state_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_host_conversation_id ON runs(host_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
@@ -30,13 +31,29 @@ CREATE INDEX IF NOT EXISTS idx_runs_root_run_id ON runs(root_run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_parent_run_id ON runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_host_state_updated ON runs(host_conversation_id, state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_runs_meta_updated ON runs(updated_at DESC, run_id DESC, host_conversation_id, state, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms);
+CREATE INDEX IF NOT EXISTS idx_runs_meta_host_updated ON runs(host_conversation_id, updated_at DESC, run_id DESC, state, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms);
 `;
+
+const POOLED_STORES_MAX = 8;
+const POOLED_IDLE_MS = 30_000;
+const SYNC_CACHE_MAX = 32;
+const pooledRunStores = new Map();
+const syncStateCache = new Map();
+let exitHookRegistered = false;
 
 const disabled = () => {
   const disable = String(process.env.GEMPT_DISABLE_RUN_INDEX ?? '').trim().toLowerCase();
   if (disable) return ['1', 'true', 'yes', 'on'].includes(disable);
   return ['0', 'false', 'off', 'no'].includes(String(process.env.GEMPT_RUN_INDEX ?? '').trim().toLowerCase());
 };
+
+function shouldPoolRunStore() {
+  const explicit = String(process.env.GEMPT_RUN_STORE_POOL ?? '').trim().toLowerCase();
+  if (['0', 'false', 'off', 'no'].includes(explicit)) return false;
+  if (['1', 'true', 'yes', 'on'].includes(explicit)) return true;
+  return process.platform !== 'win32' || !process.execArgv.includes('--test');
+}
 
 const iso = (value, fallback) => {
   if (typeof value === 'string' && value.trim()) {
@@ -78,8 +95,15 @@ function rowEntry(row, includeState = true) {
     mtimeMs: Number(row.mtime_ms), size: Number(row.size || 0), dev: Number(row.dev || 0),
     ino: Number(row.ino || 0), ctimeMs: Number(row.ctime_ms || 0),
   };
-  return { id: row.run_id, record, stat, mtime: stat?.mtimeMs ?? Date.parse(row.updated_at),
-    updated_at: row.updated_at, created_at: row.created_at };
+  return {
+    id: row.run_id, record, stat, mtime: stat?.mtimeMs ?? Date.parse(row.updated_at),
+    updated_at: row.updated_at, created_at: row.created_at,
+    host_conversation_id: row.host_conversation_id ?? record?.host_conversation_id ?? null,
+    state: row.state ?? record?.state ?? null,
+    root_run_id: row.root_run_id ?? record?.root_run_id ?? null,
+    parent_run_id: row.parent_run_id ?? record?.parent_run_id ?? null,
+    session_id: row.session_id ?? record?.session_id ?? null,
+  };
 }
 
 function upsertRow(conn, record, stat, { onlyIfMissing = false } = /** @type {Record<string, any>} */ ({})) {
@@ -126,6 +150,64 @@ export function runStoreEnabled() {
   return !disabled();
 }
 
+function disposePooledEntry(dbPath, entry) {
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  if (pooledRunStores.get(dbPath) === entry) pooledRunStores.delete(dbPath);
+  try { entry.db.close(); } catch { /* Ignore close errors on stale handles. */ }
+}
+
+export function closeRunStoreCache(sessionsDir) {
+  if (sessionsDir !== undefined) {
+    const resolved = resolveSessionsDir(sessionsDir);
+    const dbPath = resolveRunDbPath(resolved);
+    disposePooledEntry(dbPath, pooledRunStores.get(dbPath));
+    syncStateCache.delete(resolved);
+    return;
+  }
+  for (const [dbPath, entry] of [...pooledRunStores.entries()]) disposePooledEntry(dbPath, entry);
+  syncStateCache.clear();
+}
+
+function scheduleIdleClose(dbPath, entry) {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => disposePooledEntry(dbPath, entry), POOLED_IDLE_MS);
+  entry.timer.unref?.();
+}
+
+function borrowRunStoreSync(sessionsDir) {
+  if (disabled()) return null;
+  const resolved = resolveSessionsDir(sessionsDir);
+  const dbPath = resolveRunDbPath(resolved);
+  const existing = pooledRunStores.get(dbPath);
+  if (existing) {
+    const stat = statSync(dbPath, { throwIfNoEntry: false });
+    if (stat && stat.dev === existing.dev && stat.ino === existing.ino) {
+      pooledRunStores.delete(dbPath);
+      pooledRunStores.set(dbPath, existing);
+      scheduleIdleClose(dbPath, existing);
+      return existing.db;
+    }
+    disposePooledEntry(dbPath, existing);
+    syncStateCache.delete(resolved);
+  }
+  const db = openRunStoreSync(resolved);
+  if (!db) return null;
+  const stat = statSync(dbPath, { throwIfNoEntry: false });
+  const entry = { db, dev: stat?.dev ?? null, ino: stat?.ino ?? null, timer: null };
+  if (pooledRunStores.size >= POOLED_STORES_MAX) {
+    const oldestKey = pooledRunStores.keys().next().value;
+    disposePooledEntry(oldestKey, pooledRunStores.get(oldestKey));
+  }
+  pooledRunStores.set(dbPath, entry);
+  scheduleIdleClose(dbPath, entry);
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.once('exit', () => closeRunStoreCache());
+  }
+  return db;
+}
+
 export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled()) return null;
   const resolved = resolveSessionsDir(sessionsDir);
@@ -138,7 +220,7 @@ export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true 
       const table = db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'");
       if (version >= SCHEMA_VERSION && table) return;
       db.exec(SCHEMA_SQL);
-      if (shouldBackfill && version < SCHEMA_VERSION) backfill(db, resolved);
+      if (shouldBackfill && (!table || version < 1)) backfill(db, resolved);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     };
     if (Number(db.get('PRAGMA user_version')?.user_version || 0) < SCHEMA_VERSION
@@ -156,18 +238,46 @@ export async function openRunStore(sessionsDir, options) {
   return openRunStoreSync(sessionsDir, options);
 }
 
-export function withRunStoreSync(sessionsDir, fn, existingDb) {
+export function withRunStoreSync(sessionsDir, fn, existingDb, { retryOnReset = false } = /** @type {Record<string, any>} */ ({})) {
   if (existingDb) return fn(existingDb);
-  const db = openRunStoreSync(sessionsDir);
+  if (disabled()) return null;
+  if (!shouldPoolRunStore()) {
+    const db = openRunStoreSync(sessionsDir);
+    if (!db) return null;
+    try { return fn(db); } finally { db.close(); }
+  }
+  const db = borrowRunStoreSync(sessionsDir);
   if (!db) return null;
-  try { return fn(db); } finally { db.close(); }
+  try {
+    return fn(db);
+  } catch (error) {
+    closeRunStoreCache(sessionsDir);
+    if (!retryOnReset) throw error;
+    const fresh = borrowRunStoreSync(sessionsDir);
+    if (!fresh) return null;
+    return fn(fresh);
+  }
 }
 
-export async function withRunStore(sessionsDir, fn, existingDb) {
+export async function withRunStore(sessionsDir, fn, existingDb, options = /** @type {Record<string, any>} */ ({})) {
   if (existingDb) return fn(existingDb);
-  const db = await openRunStore(sessionsDir);
+  if (disabled()) return null;
+  if (!shouldPoolRunStore()) {
+    const db = await openRunStore(sessionsDir);
+    if (!db) return null;
+    try { return await fn(db); } finally { db.close(); }
+  }
+  const db = borrowRunStoreSync(sessionsDir);
   if (!db) return null;
-  try { return await fn(db); } finally { db.close(); }
+  try {
+    return await fn(db);
+  } catch (error) {
+    closeRunStoreCache(sessionsDir);
+    if (!options?.retryOnReset) throw error;
+    const fresh = borrowRunStoreSync(sessionsDir);
+    if (!fresh) return null;
+    return await fn(fresh);
+  }
 }
 
 export function upsertRunIndex(record, { sessionsDir, db, stat } = /** @type {Record<string, any>} */ ({})) {
@@ -181,37 +291,40 @@ export function removeRunIndex(runId, { sessionsDir, db } = /** @type {Record<st
   return Boolean(withRunStoreSync(sessionsDir, (conn) => conn.run('DELETE FROM runs WHERE run_id=?', runId).changes, db));
 }
 
-export function readIndexedRunEntry(runId, { sessionsDir, db } = /** @type {Record<string, any>} */ ({})) {
+export function readIndexedRunEntry(runId, { sessionsDir, db, includeState = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled() || !RUN_ID_RE.test(runId || '')) return null;
-  return withRunStoreSync(sessionsDir, (conn) => rowEntry(conn.get('SELECT * FROM runs WHERE run_id=?', runId)), db);
+  const columns = includeState ? '*' : META_COLUMNS;
+  return withRunStoreSync(sessionsDir, (conn) => rowEntry(conn.get(`SELECT ${columns} FROM runs WHERE run_id=?`, runId), includeState), db, { retryOnReset: true });
 }
 
 export function readIndexedRun(runId, options = /** @type {Record<string, any>} */ ({})) {
   return readIndexedRunEntry(runId, options)?.record ?? null;
 }
 
-export function listIndexedRunEntries({ sessionsDir, db, includeState = true } = /** @type {Record<string, any>} */ ({})) {
-  if (disabled()) return null;
-  const columns = includeState ? '*' : `run_id, updated_at, created_at, mtime_ms, size, dev, ino, ctime_ms`;
-  return withRunStoreSync(sessionsDir, (conn) => conn
-    .all(`SELECT ${columns} FROM runs ORDER BY updated_at DESC, rowid DESC`)
-    .map((row) => rowEntry(row, includeState)).filter(Boolean), db);
-}
-
-export function listIndexedRuns(options = /** @type {Record<string, any>} */ ({})) {
-  const { sessionsDir, db, hostConversationId, hostConversationIds, state, states, rootRunId,
-    parentRunId, sessionId, updatedSince, limit } = options;
-  if (disabled()) return null;
+function buildRunQuery(options, columns) {
+  const {
+    hostConversationId, hostConversationIds, includeNullHost = false, state, states,
+    rootRunId, parentRunId, sessionId, updatedSince, limit, orderActiveFirst = false,
+  } = options;
   const where = [], params = [];
-  if (hostConversationId !== undefined) { where.push('host_conversation_id=?'); params.push(hostConversationId ?? null); }
+  if (hostConversationId !== undefined) {
+    if (hostConversationId === null) where.push('host_conversation_id IS NULL');
+    else { where.push('host_conversation_id=?'); params.push(hostConversationId); }
+  }
   if (Array.isArray(hostConversationIds)) {
-    if (!hostConversationIds.length) return [];
-    where.push(`host_conversation_id IN (${hostConversationIds.map(() => '?').join(',')})`);
-    params.push(...hostConversationIds);
+    const cleanIds = hostConversationIds.filter((value) => typeof value === 'string' && value);
+    if (!cleanIds.length) {
+      if (includeNullHost) where.push('host_conversation_id IS NULL');
+      else return { empty: true, sql: '', params: [] };
+    } else {
+      const clause = `host_conversation_id IN (${cleanIds.map(() => '?').join(',')})`;
+      where.push(includeNullHost ? `(${clause} OR host_conversation_id IS NULL)` : clause);
+      params.push(...cleanIds);
+    }
   }
   const wantedStates = states ?? (state !== undefined ? [state] : null);
   if (wantedStates) {
-    if (!wantedStates.length) return [];
+    if (!wantedStates.length) return { empty: true, sql: '', params: [] };
     where.push(`state IN (${wantedStates.map(() => '?').join(',')})`);
     params.push(...wantedStates);
   }
@@ -219,12 +332,98 @@ export function listIndexedRuns(options = /** @type {Record<string, any>} */ ({}
   if (parentRunId !== undefined) { where.push('parent_run_id=?'); params.push(parentRunId ?? null); }
   if (sessionId !== undefined) { where.push('session_id=?'); params.push(sessionId ?? null); }
   if (updatedSince !== undefined) { where.push('updated_at>=?'); params.push(iso(updatedSince, updatedSince)); }
-  let sql = 'SELECT * FROM runs';
+  let sql = `SELECT ${columns} FROM runs`;
   if (where.length) sql += ' WHERE ' + where.join(' AND ');
-  sql += ' ORDER BY updated_at DESC, rowid DESC';
-  if (limit !== undefined) { sql += ' LIMIT ?'; params.push(Math.max(0, Math.floor(Number(limit) || 0))); }
-  return withRunStoreSync(sessionsDir, (conn) => conn.all(sql, ...params)
-    .map((row) => rowEntry(row, true)?.record).filter(Boolean), db);
+  sql += orderActiveFirst
+    ? " ORDER BY CASE WHEN state IN ('queued','running','waiting_gemini') THEN 0 ELSE 1 END, updated_at DESC, run_id DESC"
+    : ' ORDER BY updated_at DESC, run_id DESC';
+  if (limit !== undefined && Number.isFinite(Number(limit))) {
+    sql += ' LIMIT ?';
+    params.push(Math.max(0, Math.floor(Number(limit) || 0)));
+  }
+  return { empty: false, sql, params };
+}
+
+export function listIndexedRunEntries(options = /** @type {Record<string, any>} */ ({})) {
+  const { sessionsDir, db, includeState = true } = options;
+  if (disabled()) return null;
+  const query = buildRunQuery(options, includeState ? '*' : META_COLUMNS);
+  if (query.empty) return [];
+  return withRunStoreSync(sessionsDir, (conn) => conn
+    .all(query.sql, ...query.params)
+    .map((row) => rowEntry(row, includeState)).filter(Boolean), db, { retryOnReset: true });
+}
+
+export function listIndexedRuns(options = /** @type {Record<string, any>} */ ({})) {
+  const entries = listIndexedRunEntries({ ...options, includeState: true });
+  return entries ? entries.map((entry) => entry.record) : null;
+}
+
+export function syncRunIndexWithDisk(sessionsDir, { db } = /** @type {Record<string, any>} */ ({})) {
+  if (disabled()) return false;
+  const resolved = resolveSessionsDir(sessionsDir);
+  const runsDir = join(resolved, 'runs');
+  const dbPath = resolveRunDbPath(resolved);
+  const dirStat = statSync(runsDir, { throwIfNoEntry: false, bigint: true });
+  const dbStat = statSync(dbPath, { throwIfNoEntry: false, bigint: true });
+  const dirStamp = dirStat?.isDirectory()
+    ? `${dirStat.dev}:${dirStat.ino}:${dirStat.mtimeNs}:${dirStat.ctimeNs}:${dirStat.nlink}`
+    : 'missing';
+  const dbStamp = dbStat ? `${dbStat.dev}:${dbStat.ino}` : 'missing';
+  const cached = syncStateCache.get(resolved);
+  if (cached && cached.dirStamp === dirStamp && cached.dbStamp === dbStamp) return true;
+
+  const diskIds = new Set();
+  if (dirStat?.isDirectory()) {
+    let entries;
+    try { entries = readdirSync(runsDir, { withFileTypes: true }); } catch { return false; }
+    for (const entry of entries) {
+      if (entry.isDirectory() && RUN_ID_RE.test(entry.name)) diskIds.add(entry.name);
+    }
+  }
+
+  let hasPendingEmptyDir = false;
+  const synced = withRunStoreSync(resolved, (conn) => {
+    const dbIds = new Set(conn.all('SELECT run_id FROM runs').map((row) => row.run_id));
+    const orphans = [];
+    for (const id of dbIds) {
+      if (!diskIds.has(id)) orphans.push(id);
+    }
+    const missing = [];
+    for (const id of diskIds) {
+      if (!dbIds.has(id)) missing.push(id);
+    }
+    if (orphans.length || missing.length) {
+      conn.transaction(() => {
+        for (const id of orphans) conn.run('DELETE FROM runs WHERE run_id=?', id);
+        for (const id of missing) {
+          const file = join(runsDir, id, 'state.json');
+          let raw, stat;
+          try {
+            stat = statSync(file);
+            raw = readFileSync(file, 'utf8');
+          } catch {
+            hasPendingEmptyDir = true;
+            continue;
+          }
+          const record = parseState(raw, id);
+          if (record) upsertRow(conn, record, stat, { onlyIfMissing: true });
+          else hasPendingEmptyDir = true;
+        }
+      });
+    }
+    return true;
+  }, db, { retryOnReset: true });
+
+  if (!synced) return false;
+  if (!hasPendingEmptyDir) {
+    const afterDbStat = statSync(dbPath, { throwIfNoEntry: false, bigint: true });
+    const afterDbStamp = afterDbStat ? `${afterDbStat.dev}:${afterDbStat.ino}` : dbStamp;
+    syncStateCache.delete(resolved);
+    if (syncStateCache.size >= SYNC_CACHE_MAX) syncStateCache.delete(syncStateCache.keys().next().value);
+    syncStateCache.set(resolved, { dirStamp, dbStamp: afterDbStamp });
+  }
+  return true;
 }
 
 export function indexedRunEntriesCurrent(sessionsDir, entries) {

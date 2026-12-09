@@ -22,9 +22,17 @@ export function openDatabaseSync(filePath) {
   const raw = runtime === 'bun' ? new Database(filePath, { create: true }) : new Database(filePath);
 
   let txDepth = 0;
+  const stmtCache = runtime === 'node' ? new Map() : null;
 
   const runStmt = (sql, method, params) => {
-    const stmt = raw.prepare(sql);
+    let stmt = stmtCache?.get(sql);
+    if (!stmt) {
+      stmt = raw.prepare(sql);
+      if (stmtCache) {
+        if (stmtCache.size >= 64) stmtCache.delete(stmtCache.keys().next().value);
+        stmtCache.set(sql, stmt);
+      }
+    }
     try {
       return stmt[method](...params);
     } finally {
@@ -46,6 +54,7 @@ export function openDatabaseSync(filePath) {
     filePath,
     runtime,
     exec(sql) {
+      stmtCache?.clear();
       raw.exec(sql);
     },
     run(sql, ...params) {
@@ -89,6 +98,7 @@ export function openDatabaseSync(filePath) {
       }
     },
     close() {
+      stmtCache?.clear();
       if (runtime === 'bun') raw.close(true);
       else raw.close();
     },
