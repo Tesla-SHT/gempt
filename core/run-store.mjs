@@ -5,7 +5,8 @@ import { openDatabaseSync } from './sqlite.mjs';
 
 const SCHEMA_VERSION = 2;
 const RUN_ID_RE = /^[a-f0-9]{32}$/;
-const META_COLUMNS = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms';
+const META_COLUMNS = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, CAST(ino AS REAL) AS ino, ctime_ms';
+const FULL_COLUMNS = `${META_COLUMNS}, state_json`;
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
@@ -52,7 +53,10 @@ function shouldPoolRunStore() {
   const explicit = String(process.env.GEMPT_RUN_STORE_POOL ?? '').trim().toLowerCase();
   if (['0', 'false', 'off', 'no'].includes(explicit)) return false;
   if (['1', 'true', 'yes', 'on'].includes(explicit)) return true;
-  return process.platform !== 'win32' || !process.execArgv.includes('--test');
+  if (process.platform !== 'win32') return true;
+  return !process.execArgv.includes('--test')
+    && !process.env.NODE_TEST_CONTEXT
+    && !process.argv.some((arg) => /(?:^|[\\/])test_[^\\/]+\.m?js$/i.test(arg));
 }
 
 const iso = (value, fallback) => {
@@ -293,7 +297,7 @@ export function removeRunIndex(runId, { sessionsDir, db } = /** @type {Record<st
 
 export function readIndexedRunEntry(runId, { sessionsDir, db, includeState = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled() || !RUN_ID_RE.test(runId || '')) return null;
-  const columns = includeState ? '*' : META_COLUMNS;
+  const columns = includeState ? FULL_COLUMNS : META_COLUMNS;
   return withRunStoreSync(sessionsDir, (conn) => rowEntry(conn.get(`SELECT ${columns} FROM runs WHERE run_id=?`, runId), includeState), db, { retryOnReset: true });
 }
 
@@ -347,7 +351,7 @@ function buildRunQuery(options, columns) {
 export function listIndexedRunEntries(options = /** @type {Record<string, any>} */ ({})) {
   const { sessionsDir, db, includeState = true } = options;
   if (disabled()) return null;
-  const query = buildRunQuery(options, includeState ? '*' : META_COLUMNS);
+  const query = buildRunQuery(options, includeState ? FULL_COLUMNS : META_COLUMNS);
   if (query.empty) return [];
   return withRunStoreSync(sessionsDir, (conn) => conn
     .all(query.sql, ...query.params)

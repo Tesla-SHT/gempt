@@ -29,7 +29,10 @@ function tempSessions(t) {
   const root = join(homedir(), '.cache');
   mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, 'gempt-sqlite-runs-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    closeRunStoreCache(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -211,7 +214,7 @@ test('lightweight run-store queries use covering indexes, SQL pushdown, and conn
 
   const db = openRunStoreSync(sessionsDir);
   t.after(() => db.close());
-  const metaCols = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms';
+  const metaCols = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, CAST(ino AS REAL) AS ino, ctime_ms';
   const planAll = db.all(`EXPLAIN QUERY PLAN SELECT ${metaCols} FROM runs ORDER BY updated_at DESC, run_id DESC`).map((r) => r.detail).join(' | ');
   const planHost = db.all(`EXPLAIN QUERY PLAN SELECT ${metaCols} FROM runs WHERE host_conversation_id=? ORDER BY updated_at DESC, run_id DESC`, 'host-alpha').map((r) => r.detail).join(' | ');
   assert.match(planAll, /COVERING INDEX idx_runs_meta_updated/);
@@ -241,6 +244,14 @@ test('lightweight run-store queries use covering indexes, SQL pushdown, and conn
 
   const limited = listIndexedRunEntries({ sessionsDir, includeState: false, limit: 2 });
   assert.equal(limited.length, 2);
+
+  // Verify 64-bit NTFS-scale inode (> Number.MAX_SAFE_INTEGER) round-trips without ERR_OUT_OF_RANGE.
+  const ntfsIno = 73183493945427680;
+  db.run('UPDATE runs SET ino = ? WHERE run_id = ?', ntfsIno, idB);
+  const ntfsMeta = readIndexedRunEntry(idB, { sessionsDir, db, includeState: false });
+  const ntfsFull = readIndexedRunEntry(idB, { sessionsDir, db, includeState: true });
+  assert.equal(ntfsMeta.stat.ino, ntfsIno);
+  assert.equal(ntfsFull.stat.ino, ntfsIno);
 
   if (process.platform !== 'win32') {
     const conn1 = withRunStoreSync(sessionsDir, (conn) => conn);
