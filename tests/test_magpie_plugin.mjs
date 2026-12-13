@@ -3528,7 +3528,8 @@ test('activity endpoints unify run reconciliation, cache ledger with write inval
   }, []);
   // Running run with dead PID and active turn_id -> must reconcile to 'outcome_unknown' + remote_turn_unconfirmed everywhere.
   f.run(deadWorkerRun, {
-    source: 'magpie_exec', state: 'running', pid: 999_999, turn_id: 'turn-dead',
+    source: 'magpie_exec', cli: 'codex', transport: 'app-server', state: 'running', pid: 999_999,
+    codex_thread_id: 'thr-dead', turn_id: 'turn-dead',
     session_id: customSessionId, created_at: nowIso, deadline: Date.now() / 1000 + 600, cwd: dir, goal: 'dead worker',
   }, []);
 

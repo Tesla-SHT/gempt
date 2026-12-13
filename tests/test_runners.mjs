@@ -1460,8 +1460,18 @@ if (id === 'gemini') {
       assert.match(forked.prompt, /GEMINI_OK:/);
       assert.equal(forked.agent, 'child');
       const { getWorker } = await import('../core/swarm-bus.mjs');
-      const parentAfterChild = await getWorker(parentSwarm.swarm_id, 'gem-parent', { sessionsDir });
-      if (parentAfterChild?.run_id) await waitForRun(parentAfterChild.run_id, { sessionsDir, timeoutSec: 15 });
+      const settleDeadline = Date.now() + 15_000;
+      let parentAfterChild;
+      while (Date.now() < settleDeadline) {
+        const childWorker = await getWorker(parentSwarm.swarm_id, 'child', { sessionsDir });
+        parentAfterChild = await getWorker(parentSwarm.swarm_id, 'gem-parent', { sessionsDir });
+        if (parentAfterChild?.run_id && existsSync(join(sessionsDir, 'runs', parentAfterChild.run_id, 'state.json'))) {
+          await waitForRun(parentAfterChild.run_id, { sessionsDir, timeoutSec: 15 });
+        }
+        if (childWorker?.state !== 'working' && parentAfterChild?.state !== 'working') break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      parentAfterChild = await getWorker(parentSwarm.swarm_id, 'gem-parent', { sessionsDir });
       const branch = await handleSwarmAction({ action: 'add', cli: 'pi', model: gemParent.model,
         fork: 'gem-parent', name: 'cross-cli', brief: 'Verify the answer', host_conversation_id, cwd }, { configPath, sessionsDir, env });
       const done = await waitForRun(branch.workers[0].run_id, { sessionsDir, timeoutSec: 15 });

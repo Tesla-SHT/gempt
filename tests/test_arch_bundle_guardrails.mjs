@@ -84,7 +84,7 @@ test('installed bundle parity verifies required files and rejects SHA-256 drift'
 
 test('sidecar transport injects workspaceUris into every API request', async () => {
   const source = readFileSync(join(ROOT, 'mcp_app/http-entry.js'), 'utf8')
-    .replace(/^import .*;\r?\n/gm, '');
+    .replace(/^(?:import|export) .*;\r?\n/gm, '');
   const requests = [];
   let sendRequest;
   let mountedSidecar;
@@ -107,7 +107,8 @@ test('sidecar transport injects workspaceUris into every API request', async () 
   runInNewContext(source, {
     window: { sidecar: bridge },
     self: { origin: 'null' },
-    location: { search: '?token=token', href: 'file:///sidecar/' },
+    location: { search: '?token=token', href: 'file:///sidecar/', hash: '' },
+    history: { replaceState() {} },
     document,
     URLSearchParams,
     AbortController,
@@ -117,6 +118,7 @@ test('sidecar transport injects workspaceUris into every API request', async () 
     console,
     fetch: fetchPage,
     tr: (key) => key,
+    syncQueryDeepLinkToHash: () => null,
     createHttpTransport(_key, fetch) {
       sendRequest = fetch;
       return {};
