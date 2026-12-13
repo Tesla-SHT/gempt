@@ -58,6 +58,9 @@ export function createHttpTransport(apiKey, fetchPage = fetch, conversation = ()
     getMagpieStatus: (force) => request(`magpie-status${force ? '?force=1' : ''}`),
     getRunState: (options) => request('active-runs', options),
     getRatio: (range, options) => readPolicy('token-ratio', options, { range }),
+    getEconomics: (range = '7d', options, limit) => readPolicy('economics', options, {
+      range, ...(limit != null ? { limit: String(limit) } : {}),
+    }),
     live(operation, args, options) {
       if (operation === 'runs' || operation === 'stream') {
         return request(`live/${operation}?${new URLSearchParams(args)}`, options);

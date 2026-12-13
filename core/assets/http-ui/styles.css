@@ -3352,3 +3352,93 @@ button.recent-text:hover { text-decoration: underline; }
   color: var(--gp-muted);
   line-height: 1.45;
 }
+.advanced-checkbox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.advanced-checkbox .control-hint {
+  flex-basis: 100%;
+}
+.economist-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.economist-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.economist-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 8px;
+}
+.economist-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--gp-border);
+  background: var(--gp-subtle);
+  min-width: 0;
+}
+.economist-kpi-label {
+  font-size: 11px;
+  color: var(--gp-muted);
+}
+.economist-kpi-value {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--gp-fg);
+}
+.economist-kpi-sub {
+  font-size: 11px;
+  color: var(--gp-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.economist-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.economist-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+.economist-action-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--gp-border);
+  background: var(--gp-card);
+  font-size: 11.5px;
+}
+.economist-action-name {
+  color: var(--gp-muted);
+}
+.economist-action-count {
+  font-variant-numeric: tabular-nums;
+}
+.economist-recent-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.economist-recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

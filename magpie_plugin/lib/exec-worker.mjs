@@ -56,96 +56,151 @@ function fatal(error, origin) {
 process.on('uncaughtException', fatal);
 process.on('unhandledRejection', (reason) => fatal(reason, 'unhandledRejection'));
 
-const packetPath = process.argv[2] === '--packet' && process.argv[3];
-if (packetPath) {
-  diagnosticFd = openSync(join(dirname(packetPath), 'worker.stderr.log'), 'a', 0o600);
-  packet = JSON.parse(readFileSync(packetPath, 'utf8'));
-  unlinkSync(packetPath);
-} else {
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  packet = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-}
-const { file, record, args, host, agent } = packet;
-diagnosticFd ??= openSync(join(dirname(file), 'worker.stderr.log'), 'a', 0o600);
-const running = { ...record, state: 'running', pid: process.pid, started_at: new Date().toISOString() };
-let watchParent;
-if (record.parent_run_id) {
-  const parentFile = join(runDirectory(record.parent_run_id, host.sessionsDir), 'state.json');
-  let reclaiming = false;
-  watchParent = setInterval(async () => {
-    if (reclaiming) return;
-    let parent;
-    try { parent = readRun(record.parent_run_id, host.sessionsDir); }
-    catch (error) { if (error.status !== 404) return; }
-    if (parent && ACTIVE_STATES.has(parent.state) && !runCancelRequested(parentFile)) return;
-    reclaiming = true;
-    try { await interruptRun(record.run_id, host); }
-    catch (error) { diagnose(`Parent watchdog failed to interrupt helper: ${error.message}`); }
-    finally { reclaiming = false; }
-  }, 1000);
-  watchParent.unref();
-}
-try {
-  const started = await withLock(join(host.sessionsDir, `${record.session_id}.dispatch.lock`), () => {
-    if (readRun(record.run_id, host.sessionsDir).state !== 'queued') return false;
-    saveRun(file, running);
-    return true;
-  }, { attempts: 80, delayMs: 25 });
-  if (started) {
-    if (runCancelRequested(file)) throw new TurnInterrupted();
-    const tools = createExecutionTools({ ...host, projection: record.implicit_swarm_worker ? record : null, execRunFile: file, newExecSession: record.session_id });
-    const result = await withLock(join(host.sessionsDir, `${record.session_id}.node.lock`),
-      () => tools.exec.execute({ ...args, run_id: record.run_id }, { agent }),
-      { attempts: 240, delayMs: 25, staleMs: lockStaleMsForBudget(record.execution_timeout_sec) });
-    outcome = { state: 'finished', result };
+function syncProcessEnv(nextEnv) {
+  if (!nextEnv || typeof nextEnv !== 'object') return;
+  for (const key of Object.keys(process.env)) {
+    if (!Object.hasOwn(nextEnv, key)) delete process.env[key];
   }
-} catch (err) {
-  const interrupted = isInterruptedError(err);
-  if (!interrupted || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
-  outcome = { state: interrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
-    ...(err?.code === 'RUN_STALLED' ? { code: err.code } : {}),
-    ...(err?.budget_guard ? { budget_guard: err.budget_guard } : {}),
-    ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
-} finally { clearInterval(watchParent); }
+  for (const [key, value] of Object.entries(nextEnv)) {
+    if (value === undefined || value === null) delete process.env[key];
+    else process.env[key] = String(value);
+  }
+}
 
-if (outcome) {
-  const latest = readRun(record.run_id, host.sessionsDir);
-  const finished = terminalRecord(latest, outcome);
-  saveCompletedRun(file, finished, host.sessionsDir);
-  saved = true;
-  try { await cascadeChildRuns(finished, host); }
-  catch (error) { diagnose(`Failed to reclaim helpers: ${error.message}`); }
-  if (record.swarm_id || host.swarmId) {
+function registerExitCleanup(file) {
+  process.once('exit', (code) => {
+    if (diagnosticFd !== undefined) {
+      try { closeSync(diagnosticFd); } catch { /* ignore */ }
+    }
+    if (code !== 0 || !file) return;
+    const log = join(dirname(file), 'worker.stderr.log');
     try {
-      const { onWorkerTurnFinished } = await import('../../core/swarm-engine.mjs');
-      await onWorkerTurnFinished({
-        swarmId: record.swarm_id || host.swarmId,
-        swarmAgent: record.swarm_agent || host.swarmAgent,
-        runId: record.run_id,
-        sessionId: finished.result?.session_id || record.session_id,
-        startedAt: running.started_at,
-        outcome: finished,
-        result: finished.result,
-        error: finished.error,
-        sessionsDir: host.sessionsDir,
-        configPath: host.configPath,
+      if (statSync(log, { throwIfNoEntry: false })?.size === 0) unlinkSync(log);
+    } catch { /* Best-effort cleanup on exit. */ }
+  });
+}
+
+async function runWorkerPacket(activePacket) {
+  const { file, record, args, host, agent } = activePacket;
+  diagnosticFd ??= openSync(join(dirname(file), 'worker.stderr.log'), 'a', 0o600);
+  registerExitCleanup(file);
+  const running = { ...record, state: 'running', pid: process.pid, started_at: new Date().toISOString() };
+  let watchParent;
+  if (record.parent_run_id) {
+    const parentFile = join(runDirectory(record.parent_run_id, host.sessionsDir), 'state.json');
+    let reclaiming = false;
+    watchParent = setInterval(async () => {
+      if (reclaiming) return;
+      let parent;
+      try { parent = readRun(record.parent_run_id, host.sessionsDir); }
+      catch (error) { if (error.status !== 404) return; }
+      if (parent && ACTIVE_STATES.has(parent.state) && !runCancelRequested(parentFile)) return;
+      reclaiming = true;
+      try { await interruptRun(record.run_id, host); }
+      catch (error) { diagnose(`Parent watchdog failed to interrupt helper: ${error.message}`); }
+      finally { reclaiming = false; }
+    }, 1000);
+    watchParent.unref();
+  }
+  const isSwarm = Boolean(record.swarm_id || host.swarmId);
+  try {
+    const started = await withLock(join(host.sessionsDir, `${record.session_id}.dispatch.lock`), () => {
+      if (readRun(record.run_id, host.sessionsDir).state !== 'queued') return false;
+      saveRun(file, running);
+      return true;
+    }, { attempts: 80, delayMs: 25 });
+    if (started) {
+      if (runCancelRequested(file)) throw new TurnInterrupted();
+      const tools = createExecutionTools({
+        ...host,
         env: process.env,
-        beforeDelivery(boardStats) {
-          Object.assign(finished, boardStats);
-          if (finished.result) Object.assign(finished.result, boardStats);
-          saveRun(file, finished);
-        },
+        projection: isSwarm && record.implicit_swarm_worker ? record : null,
+        execRunFile: file,
+        newExecSession: record.session_id,
       });
-    } catch (error) { diagnose(`Failed to sync completed run: ${error.message}`); }
+      const result = await withLock(join(host.sessionsDir, `${record.session_id}.node.lock`),
+        () => tools.exec.execute({ ...args, run_id: record.run_id }, { agent }),
+        { attempts: 240, delayMs: 25, staleMs: lockStaleMsForBudget(record.execution_timeout_sec) });
+      outcome = { state: 'finished', result };
+    }
+  } catch (err) {
+    const interrupted = isInterruptedError(err);
+    if (!interrupted || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
+    outcome = { state: interrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
+      ...(err?.code === 'RUN_STALLED' ? { code: err.code } : {}),
+      ...(err?.budget_guard ? { budget_guard: err.budget_guard } : {}),
+      ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
+  } finally { clearInterval(watchParent); }
+
+  if (outcome) {
+    const latest = readRun(record.run_id, host.sessionsDir);
+    const finished = terminalRecord(latest, outcome);
+    saveCompletedRun(file, finished, host.sessionsDir);
+    saved = true;
+    try { await cascadeChildRuns(finished, host); }
+    catch (error) { diagnose(`Failed to reclaim helpers: ${error.message}`); }
+    if (isSwarm) {
+      try {
+        const { onWorkerTurnFinished } = await import('../../core/swarm-engine.mjs');
+        await onWorkerTurnFinished({
+          swarmId: record.swarm_id || host.swarmId,
+          swarmAgent: record.swarm_agent || host.swarmAgent,
+          runId: record.run_id,
+          sessionId: finished.result?.session_id || record.session_id,
+          startedAt: running.started_at,
+          outcome: finished,
+          result: finished.result,
+          error: finished.error,
+          sessionsDir: host.sessionsDir,
+          configPath: host.configPath,
+          env: process.env,
+          beforeDelivery(boardStats) {
+            Object.assign(finished, boardStats);
+            if (finished.result) Object.assign(finished.result, boardStats);
+            saveRun(file, finished);
+          },
+        });
+      } catch (error) { diagnose(`Failed to sync completed run: ${error.message}`); }
+    }
   }
 }
 
-process.once('exit', (code) => {
-  closeSync(diagnosticFd);
-  if (code !== 0) return;
-  const log = join(dirname(file), 'worker.stderr.log');
-  try {
-    if (statSync(log, { throwIfNoEntry: false })?.size === 0) unlinkSync(log);
-  } catch { /* Best-effort cleanup on exit. */ }
-});
+if (process.argv.includes('--pool-worker')) {
+  let jobStarted = false;
+  const idleTtlMs = Math.max(1000, Number(process.env.GEMPT_EXEC_POOL_IDLE_TTL_MS) || 120_000);
+  const idleTimer = setTimeout(() => {
+    if (!jobStarted) process.exit(0);
+  }, idleTtlMs);
+  process.on('disconnect', () => {
+    if (!jobStarted) process.exit(0);
+  });
+  const runMsg = await new Promise((resolveRun) => {
+    const onMessage = (msg) => {
+      if (msg?.type === 'run' && msg.packet && !jobStarted) {
+        jobStarted = true;
+        clearTimeout(idleTimer);
+        process.off('message', onMessage);
+        resolveRun(msg);
+      }
+    };
+    process.on('message', onMessage);
+    process.send?.({ type: 'ready', pid: process.pid });
+  });
+  syncProcessEnv(runMsg.env || {});
+  packet = runMsg.packet;
+  process.send?.({ type: 'accepted', pid: process.pid });
+  await runWorkerPacket(packet);
+  process.exit(process.exitCode ?? 0);
+} else {
+  const packetPath = process.argv[2] === '--packet' && process.argv[3];
+  if (packetPath) {
+    diagnosticFd = openSync(join(dirname(packetPath), 'worker.stderr.log'), 'a', 0o600);
+    packet = JSON.parse(readFileSync(packetPath, 'utf8'));
+    unlinkSync(packetPath);
+  } else {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    packet = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }
+  await runWorkerPacket(packet);
+}

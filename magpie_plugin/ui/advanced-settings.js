@@ -54,6 +54,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       'gateway-key-env': state.magpie_api_key_env,
       'utility-model': state.utility?.model,
       'utility-effort': state.utility?.reasoning_effort,
+      'economist-mode': state.economist?.enabled === false ? 'off' : (state.economist?.mode || 'active'),
       'excluded-models': state.excluded_models?.join(', '),
       'codex-cli-path': state.codex_cli_path,
       'codex-timeout': state.codex_timeout_sec,
@@ -62,7 +63,11 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       'advanced-config-path': state.config_path,
     };
     for (const [id, value] of Object.entries(fields)) {
-      if (!dirty.has(id)) $(id).value = value ?? '';
+      if (!dirty.has(id) && $(id)) $(id).value = value ?? '';
+    }
+    const classifierEl = $('utility-use-classifier');
+    if (classifierEl && !dirty.has('utility-use-classifier')) {
+      classifierEl.checked = Boolean(state.utility?.use_as_classifier);
     }
     renderKey();
     $('codex-cli-path').placeholder = state.codex_auto_detected_path || tr('自动检测');
@@ -119,6 +124,13 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     if (Object.keys(gateway).length) settings.magpie = gateway;
     stage('utility-model', 'utility', 'model', $('utility-model').value.trim());
     stage('utility-effort', 'utility', 'reasoning_effort', $('utility-effort').value);
+    if (dirty.has('utility-use-classifier') && $('utility-use-classifier')) {
+      (settings.utility ||= {}).use_as_classifier = Boolean($('utility-use-classifier').checked);
+    }
+    if (dirty.has('economist-mode') && $('economist-mode')) {
+      const mode = $('economist-mode').value;
+      settings.economist = { mode, enabled: mode !== 'off' };
+    }
     stage('excluded-models', 'routing_policy', 'excluded_models', $('excluded-models').value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean));
     stage('codex-cli-path', 'codex', 'cli_path', $('codex-cli-path').value.trim());
     if (dirty.has('codex-timeout')) settings.codex_timeout_sec = $('codex-timeout').valueAsNumber || null;
@@ -153,7 +165,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     }
   }
 
-  form.addEventListener('input', ({ target }) => {
+  const markDirty = ({ target }) => {
     if (!target.matches('.advanced-field input:not([readonly]), .advanced-field select, .advanced-field textarea')) return;
     dirty.add(target.id);
     if (target.id.startsWith('gateway-')) {
@@ -166,7 +178,9 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       renderProbe();
     }
     updateButtons();
-  });
+  };
+  form.addEventListener('input', markDirty);
+  form.addEventListener('change', markDirty);
   $('gateway-clear').onclick = () => {
     clearing = true;
     $('gateway-key').value = '';

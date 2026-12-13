@@ -1,5 +1,6 @@
 import { startSwarmMonitor } from '../../core/swarm-monitor.mjs';
 import { routeBoardDeliveries } from '../../core/swarm-engine.mjs';
+import { shutdownExecPool, warmExecPool } from '../../core/exec-pool.mjs';
 /**
  * Local HTTP page service for the GemPT Magpie Page Plugin.
  *
@@ -504,6 +505,9 @@ export async function startServer({
         onProxyTarget: (target) => { proxyTarget = target; } });
       void appServer.ensureRunning();
     }
+    if (target !== 0 || process.env.GEMPT_ENABLE_EXEC_POOL === '1') {
+      void warmExecPool({ env: appServerOptions?.env || process.env });
+    }
   };
   const result = (listening, reused) => {
     if (listening) startManager();
@@ -531,6 +535,7 @@ export async function startServer({
           process.off('exit', clearIdentity);
         }
         clearIdentity();
+        shutdownExecPool();
         await Promise.all([
           appServer?.stop(),
           new Promise((done) => {

@@ -9,15 +9,12 @@ function tool(name, description, properties, required) {
 }
 
 export const timeoutSchema = { type: ['number', 'null'], minimum: 0,
-  description: 'Seconds excluding waiting_gemini. Omit for config. 0/null: unlimited (default).' };
-export const outputTokensSchema = { type: ['integer', 'null'], minimum: 1,
-  description: 'Null uses the model limit.' };
+  description: 'Sec excl waiting_gemini; 0/null=unlimited.' };
+export const outputTokensSchema = { type: ['integer', 'null'], minimum: 1 };
 
-const geminiFamily = { ...WORKLOAD.schema.properties.gemini_family,
-  description: 'Native or swarm coordinator family (see brief). Omit if unknown. Tier overrides.' };
-const hostConversation = { type: 'string', description: 'Antigravity chat ID.' };
-const access = { type: 'string', enum: ['change', 'inspect'], default: 'change',
-  description: 'change: edit/test. inspect: read-only.' };
+const { description: _geminiFamilyDesc, ...geminiFamily } = WORKLOAD.schema.properties.gemini_family;
+const hostConversation = { type: 'string' };
+const access = { type: 'string', enum: ['change', 'inspect'], default: 'change' };
 const qualityGateProperties = {
   verify_cmd: { type: 'string' },
   max_verify_retries: { type: 'integer', minimum: 0, maximum: 10 },
@@ -30,49 +27,48 @@ const effortProperties = {
 
 export const TOOLS = [
   tool('gpt_run',
-    "Start a paired CLI. Use run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800) for wait_command. Full: gempt-wait --full <run_id>. workspace='share' isolates edits. Autopilot starts one GPT lead.",
+    "Run CLI. wait_command: run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800). gempt-wait --full <run_id>. workspace='share' isolates. Autopilot=1 lead.",
     {
-      goal: { type: 'string', description: 'Objective, constraints and checks.' },
-      cwd: { type: 'string', description: 'Required if no host workspace root.' },
+      goal: { type: 'string' },
+      cwd: { type: 'string' },
       gemini_family: geminiFamily,
       host_conversation_id: hostConversation,
       access,
-      workspace: { type: 'string', enum: ['inherit', 'share'], default: 'inherit',
-        description: 'share creates/reuses a session-bound git worktree.' },
+      workspace: { type: 'string', enum: ['inherit', 'share'], default: 'inherit' },
       cli: { type: 'string', enum: [...CLI_CHOICES] },
       effort: { type: 'string', enum: [...VALID_EFFORTS] },
       session_id: { type: 'string' },
       title: { type: 'string' },
-      tier: { type: 'string', description: 'Codex tier.' },
+      tier: { type: 'string' },
       timeout_sec: timeoutSchema,
-      wait_sec: { type: 'number', minimum: 0, maximum: 10, description: 'Inline receipt wait, 0-10s. background skips wait.' },
+      wait_sec: { type: 'number', minimum: 0, maximum: 10 },
       background: { type: 'boolean' },
       ...qualityGateProperties,
     }, ['goal']),
   tool('gpt_ask',
-    "Consult GPT synchronously. Use tier='chore' for summaries. Autopilot permits short, attachment-free asks.",
+    "Sync consult. tier='chore' for summaries. Autopilot: short, no files.",
     {
       goal: { type: 'string' },
       max_output_tokens: outputTokensSchema,
       file_paths: { type: 'array', items: { type: 'string' } },
-      cwd: { type: 'string', description: 'Base for relative workspace paths.' },
+      cwd: { type: 'string' },
       gemini_family: geminiFamily,
       host_conversation_id: hostConversation,
-      tier: { type: 'string', enum: ['chore', 'sonnet', 'opus', 'fable'], description: 'chore: utility model. Others: legacy.' },
+      tier: { type: 'string', enum: ['chore', 'sonnet', 'opus', 'fable'] },
       effort: { type: 'string', enum: [...VALID_EFFORTS] },
-      session_id: { type: 'string', description: 'Resume consult.' },
+      session_id: { type: 'string' },
     }, ['goal']),
   tool('gpt_ctl',
-    'Inspect, steer or interrupt runs. Panel: sidecar://gempt/gempt_live/',
+    'Inspect/steer/interrupt/reply runs. Panel: sidecar://gempt/gempt_live/',
     {
       action: { type: 'string', enum: ['status', 'steer', 'interrupt', 'reply', 'restart_server'], default: 'status' },
-      force: { type: 'boolean', description: 'Force restart_server.' },
-      full: { type: 'boolean', default: false, description: 'Full run status.' },
+      force: { type: 'boolean' },
+      full: { type: 'boolean', default: false },
       run_id: { type: 'string', pattern: '^[0-9a-f]{32}$' },
-      session_id: { type: 'string', description: 'Consult session_id.' },
-      message: { type: 'string', description: 'Steer or reply text.' },
-      call_id: { type: 'string', description: 'ask_gemini call_id.' },
-      host_conversation_id: { type: 'string', description: 'Chat ID.' },
+      session_id: { type: 'string' },
+      message: { type: 'string' },
+      call_id: { type: 'string' },
+      host_conversation_id: { type: 'string' },
       scope: { type: 'string', enum: ['session', 'all'], default: 'session' },
     }),
   tool('gpt_swarm',
@@ -85,7 +81,7 @@ export const TOOLS = [
       cwd: { type: 'string' },
       gemini_family: geminiFamily,
       title: { type: 'string' },
-      name: { type: 'string', description: 'Worker name/base: [a-z0-9_-], max 24 chars.' },
+      name: { type: 'string' },
       op: { type: 'string', enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'] },
       channel: { type: 'string' },
       channels: { type: 'array', items: { type: 'string' } },
@@ -98,10 +94,9 @@ export const TOOLS = [
       model: { type: 'string' },
       tier: { type: 'string' },
       access,
-      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'], default: 'inherit',
-        description: 'share: git worktree. branch: independent clone.' },
+      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'], default: 'inherit' },
       n: { type: 'integer', minimum: 1, maximum: 32 },
-      tasks: { description: 'add: task string array for <name>-1..k. plan: object mapping worker names to summaries.' },
+      tasks: { description: 'add: string[]; plan: {worker: summary}.' },
       goal: {
         type: 'object',
         properties: {
@@ -130,23 +125,22 @@ export const TOOLS = [
       ...effortProperties,
     }),
   tool('gpt_board',
-    'Shared swarm board. Posts auto-deliver via steer/warm-wake/reply. wait returns zero-poll `gempt-wait --board`. Read exact seqs or read/wait strictly after since.',
+    'Swarm board. wait returns gempt-wait --board. Read seqs or after since.',
     {
       action: { type: 'string', enum: ['post', 'read', 'wait', 'roster'], default: 'read' },
       swarm_id: { type: 'string' },
       host_conversation_id: hostConversation,
-      cwd: { type: 'string', description: 'Workspace for swarm lookup.' },
-      channel: { type: 'string', description: 'Post/read/wait channel. Read "*" for all.' },
+      cwd: { type: 'string' },
+      channel: { type: 'string' },
       status: { type: 'boolean' },
       request_id: { type: 'string' },
-      from: { type: 'string', description: 'coordinator (default), human or worker.' },
-      kind: { type: 'string', enum: ['message', 'brief', 'question', 'summary', 'system', 'error'],
-        description: 'Default: message.' },
+      from: { type: 'string' },
+      kind: { type: 'string', enum: ['message', 'brief', 'question', 'summary', 'system', 'error'] },
       text: { type: 'string' },
       since: { type: 'integer', minimum: 0 },
       seqs: { type: 'array', items: { type: 'integer' } },
-      limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Default: 20.' },
-      mentions_only: { type: 'boolean', default: true, description: 'wait: false adds --all-messages.' },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+      mentions_only: { type: 'boolean', default: true },
       reply_to_seq: { type: 'integer' },
     }),
 ];

@@ -7,6 +7,8 @@ import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
 import { CLI_CHOICES, GEMPT_VERSION, getExecutionConfig, resolveSessionsDir } from '../core/config.mjs';
+import { compactRunsDatabase } from '../core/db-compact.mjs';
+import { queryEconomistAnalytics } from '../core/economist-telemetry.mjs';
 import { readHostContext } from '../core/host-context.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
 import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
@@ -25,6 +27,7 @@ import {
 
 const string = { type: 'string' };
 const flag = { type: 'boolean' };
+const ECONOMICS_RANGES = ['1h', '6h', 'today', '24h', '7d', '30d', 'all'];
 const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: string,
   family: string, session: string, host: string };
 const commands = {
@@ -33,6 +36,8 @@ const commands = {
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
   'restart-server': { force: flag }, version: {}, mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
     'heartbeat-sec': string, 'stale-sec': string },
+  economics: { range: string, host: string, limit: string },
+  'compact-db': { 'sessions-dir': string, 'dry-run': flag, 'no-archive': flag },
   init: { 'non-interactive': flag, failover: string, sandbox: string,
     'utility-model': string, 'dry-run': flag },
   tier: {}, sandbox: {}, effort: { tier: string }, steer: {}, interrupt: {},
@@ -53,6 +58,8 @@ const usages = {
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
   mcp: '',
   discover: '',
+  economics: '[--range 1h|6h|today|24h|7d|30d|all] [--host ID] [--limit N]',
+  'compact-db': '[--sessions-dir PATH] [--dry-run] [--no-archive]',
   'restart-server': '[--force]',
   init: '[--non-interactive] [--failover MODE] [--sandbox MODE] [--utility-model MODEL] [--dry-run]',
   tier: '[TIER]',
@@ -107,6 +114,33 @@ async function readStdin() {
   return text;
 }
 const print = (value) => console.log(JSON.stringify(value, null, 2));
+
+function formatEconomicsSummary(report) {
+  const s = report.summary || {};
+  const by = s.by_action || {};
+  const pct = (value) => value == null ? '—' : `${(value * 100).toFixed(1)}%`;
+  const lines = [
+    `GemPT Economist (${report.range}${report.host_conversation_id ? ` · host=${report.host_conversation_id}` : ''})`,
+    `Decisions: ${s.total_decisions ?? 0} (continue=${by.continue ?? 0}, fork=${by.fork ?? 0}, compact=${by.compact ?? 0}, fresh=${by.fresh ?? 0})`,
+    `Savings: ${s.total_est_savings_tokens ?? 0} est. tokens (avg ${pct(s.avg_savings_ratio)}) | Baseline=${s.total_baseline_cost ?? 0} -> Chosen=${s.total_chosen_cost ?? 0}`,
+    `Cache Hit: ${pct(s.avg_cache_hit_ratio)} (cached=${s.total_actual_cached_tokens ?? 0}, fresh=${s.total_actual_fresh_tokens ?? 0})`,
+    `Classifier: calls=${s.classifier_calls ?? 0}, fallbacks=${s.classifier_fallbacks ?? 0}`,
+  ];
+  for (const row of (report.recent || []).slice(0, 10)) {
+    lines.push(`  - ${row.created_at} [${row.mode}] ${row.chosen_action}->${row.applied_action} model=${row.selected_model || '—'} effort=${row.selected_effort || '—'} saved=${Math.round(row.est_savings_tokens || 0)} (${pct(row.est_savings_ratio)})`);
+  }
+  return lines.join('\n');
+}
+
+function formatCompactionStats(stats) {
+  const mb = (bytes) => `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return [
+    `GemPT DB Compaction (${stats.dry_run ? 'dry-run' : 'applied'})`,
+    `Database: ${stats.db_path}${stats.missing ? ' (missing)' : ''}`,
+    `Rows: ${stats.rows_compacted ?? 0} / ${stats.rows_total ?? 0} compacted`,
+    `Size: ${mb(stats.before_bytes ?? 0)} -> ${mb(stats.after_bytes ?? 0)} (saved ${mb(stats.saved_bytes ?? 0)}, ${stats.reduction_pct ?? 0}%)`,
+  ].join('\n');
+}
 
 function choose(value, allowed, label) {
   if (value !== undefined && !allowed.includes(value)) throw new Error(`Invalid ${label} '${value}'. Choose ${allowed.join(', ')}.`);
@@ -332,6 +366,34 @@ async function main([command, ...args]) {
         });
       }
       result = await readState({ configPath });
+      break;
+    }
+    case 'economics': {
+      const range = choose(values.range, ECONOMICS_RANGES, '--range') ?? '7d';
+      const limit = values.limit !== undefined ? Number(values.limit) : 25;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 200) throw new Error('Invalid --limit value.');
+      const sessionsDir = resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
+      result = queryEconomistAnalytics(sessionsDir, {
+        range,
+        hostConversationId: values.host?.trim() || null,
+        limit,
+      });
+      if (!values.json) {
+        console.log(formatEconomicsSummary(result));
+        return;
+      }
+      break;
+    }
+    case 'compact-db': {
+      const sessionsDir = resolveSessionsDir(values['sessions-dir'] || process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
+      result = compactRunsDatabase(sessionsDir, {
+        dryRun: values['dry-run'] === true,
+        archiveCommands: values['no-archive'] !== true,
+      });
+      if (!values.json) {
+        console.log(formatCompactionStats(result));
+        return;
+      }
       break;
     }
     case 'restart-server': {

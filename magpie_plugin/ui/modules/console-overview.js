@@ -2,8 +2,10 @@ import { tr, locale, localizedFormat, errorText } from '../i18n.js';
 import { EFFORT_HINTS, EFFORT_LABELS, EFFORT_NAMES, SANDBOX_HINTS, SANDBOX_NAMES } from './console-constants.js';
 import { orderRunFamily, formatRootRunTotals } from './run-family.js';
 import { consolePreference } from './console-preferences.js';
+import { createEconomicsPanel } from './console-economics.js';
 
 export function consoleOverview(ctx) {
+  const economics = createEconomicsPanel(ctx);
 function formatRunMeta(run) {
     if (run.remote_turn_unconfirmed) return tr('远端终态未确认');
     if (run.verification === 'passed') return tr('已通过');
@@ -85,6 +87,7 @@ function renderReadiness(state) {
   }
 
 function renderActivity(state) {
+    economics.render(state);
     const weekly = ctx.$('weekly-activity');
     if (weekly) {
       weekly.hidden = !state.activity_7d;

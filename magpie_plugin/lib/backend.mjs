@@ -9,10 +9,12 @@ import { GEMPT_VERSION } from '../../core/config.mjs';
 import { readRun, refreshRun } from '../../core/runs.mjs';
 import { reapDeadLocalRuns } from '../../core/reaper.mjs';
 import { resolveNodeExecutable } from '../../core/node-executable.mjs';
+import { queryEconomistAnalytics } from '../../core/economist-telemetry.mjs';
+import { resolveRunDbPath } from '../../core/run-store.mjs';
 import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
   buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
-  resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getAutoEffort, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
+  getEconomistConfig, resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getAutoEffort, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
   isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
@@ -252,6 +254,47 @@ export async function readPageMagpieStatus(options = /** @type {Record<string, a
   return { ...magpie, ui: { language: getUiLanguage(config) }, overview: overviewGatewayFields(magpie, config) };
 }
 
+export const ECONOMICS_RANGES = Object.freeze(['1h', '6h', 'today', '24h', '7d', '30d', 'all']);
+
+function emptyEconomicsReport(range, hostConversationId) {
+  return {
+    range,
+    host_conversation_id: hostConversationId ?? null,
+    summary: {
+      total_decisions: 0,
+      by_action: { continue: 0, fork: 0, compact: 0, fresh: 0 },
+      by_mode: { active: 0, shadow: 0, off: 0 },
+      total_baseline_cost: 0,
+      total_chosen_cost: 0,
+      total_est_savings_tokens: 0,
+      avg_savings_ratio: 0,
+      avg_cache_hit_ratio: null,
+      total_actual_cached_tokens: 0,
+      total_actual_fresh_tokens: 0,
+      classifier_calls: 0,
+      classifier_fallbacks: 0,
+    },
+    recent: [],
+  };
+}
+
+export function readEconomics({ range = '7d', limit = 25, configPath, sessionsDir, conversationId, scope } = /** @type {Record<string, any>} */ ({})) {
+  const { config } = gateway(configPath);
+  const policy = pagePolicy(config, conversationId, scope);
+  const hostFilter = policy.fields.scope === 'conversation' && conversationId ? conversationId : null;
+  const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
+  const analytics = existsSync(resolveRunDbPath(resolvedSessionsDir))
+    ? queryEconomistAnalytics(resolvedSessionsDir, { range, hostConversationId: hostFilter, limit })
+    : emptyEconomicsReport(range, hostFilter);
+  return {
+    ...policy.fields,
+    ...analytics,
+    economist: getEconomistConfig(policy.config),
+    classifier_enabled: Boolean(policy.config?.utility?.use_as_classifier ?? DEFAULT_UTILITY.use_as_classifier),
+    settings_scope: policy.fields.scope,
+  };
+}
+
 export async function readRatio({ range = '24h', configPath, sessionsDir, magpieConfigDir, env, conversationId, scope } = /** @type {Record<string, any>} */ ({})) {
   const { path, config } = gateway(configPath);
   const policy = pagePolicy(config, conversationId, scope);
@@ -349,7 +392,13 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
     model: String(utilRaw.model || (!configured && recommended?.utility_model ? recommended.utility_model : DEFAULT_UTILITY.model)),
     reasoning_effort: String(utilRaw.reasoning_effort ?? DEFAULT_UTILITY.reasoning_effort),
     fallback_models: Array.isArray(utilRaw.fallback_models) ? utilRaw.fallback_models.filter(Boolean).map(String) : [],
+    use_as_classifier: typeof utilRaw.use_as_classifier === 'boolean' ? utilRaw.use_as_classifier : Boolean(DEFAULT_UTILITY.use_as_classifier),
   };
+  const economist = getEconomistConfig(rawCfg);
+  const economicsHost = fields.scope === 'conversation' && conversationId ? conversationId : null;
+  const economics = existsSync(resolveRunDbPath(resolvedSessionsDir))
+    ? queryEconomistAnalytics(resolvedSessionsDir, { range: '7d', hostConversationId: economicsHost, limit: 15 })
+    : emptyEconomicsReport('7d', economicsHost);
 
   const activity = () => overview ? readOverviewActivity(resolvedSessionsDir, resolvedMagpieDir, resolvedConfigPath)
     : { ...readRecentActivity(resolvedSessionsDir, 6),
@@ -434,6 +483,8 @@ export async function readState({ configPath, conversationId, scope, sessionsDir
     magpie,
     tiers,
     utility,
+    economist,
+    economics,
     activity_totals: activityTotals,
     ...(overview ? { activity_7d: snapshot.weekly } : {}),
     recent_sessions: recentSessions,
@@ -568,7 +619,7 @@ export async function updateSettings(settings, { configPath, magpieConfigDir, sc
   if (scope != null && !['global', 'conversation'].includes(scope)) return { ok: false, status: 400, error: 'Invalid settings scope.' };
   const scoped = scope === 'conversation' || (!scope && Boolean(conversationId));
   const policySections = ['routing_policy', 'execution', 'tiers'];
-  const advancedEdits = Object.fromEntries(['magpie', 'routing_policy', 'utility', 'codex', 'execution', 'limits', 'ui'].map((section) =>
+  const advancedEdits = Object.fromEntries(['magpie', 'routing_policy', 'utility', 'economist', 'codex', 'execution', 'limits', 'ui'].map((section) =>
     [section, (loaded, value) => editAdvancedSettings(loaded, section, value, defaultGatewayFromEnv())]));
   const edits = {
     ...advancedEdits,

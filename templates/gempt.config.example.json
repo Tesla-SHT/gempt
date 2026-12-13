@@ -71,6 +71,15 @@
     "fallback_models": [],
     "use_as_classifier": false
   },
+  "economist": {
+    "enabled": true,
+    "mode": "active",
+    "warm_ttl_sec": 300,
+    "compact_threshold_tokens": 60000,
+    "hard_context_limit": 120000,
+    "cache_read_discount": 0.1,
+    "classifier_timeout_ms": 3000
+  },
   "ui": {
     "language": "auto"
   },

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hookStatePath, readJsonSafe, resolveSessionsDir } from './config.mjs';
-import { saveRun } from './run-journal.mjs';
+import { listActiveRunRecords, listRecentSourceCwds, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
+import { saveRun } from './runs-io.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
 const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
@@ -74,7 +75,7 @@ async function releaseWorkerStatus(record, options) {
     beforeDelivery(boardStats) {
       if (!record.run_id) return;
       const latest = readJsonSafe(file);
-      if (latest) saveRun(file, { ...latest, ...boardStats });
+      if (latest) saveRun(file, { ...latest, ...boardStats }, { sessionsDir: options.sessionsDir });
     },
   });
 }
@@ -131,28 +132,23 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
   const settings = { sessionsDir, nowMs, maxHeartbeatAgeMs, isAlive: options.isAlive || isPidAlive,
     configPath: options.configPath, env: options.env || process.env };
   const result = { scanned: 0, reaped: [], dead_local_runs: [], skipped_remote: 0, errors: [] };
-  let entries;
-  try { entries = readdirSync(join(sessionsDir, 'runs'), { withFileTypes: true }); }
-  catch (error) {
-    if (error.code === 'ENOENT') return result;
-    throw error;
-  }
+  const runsDir = join(sessionsDir, 'runs');
+  if (!statSync(runsDir, { throwIfNoEntry: false })) return result;
   const sources = new Set();
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
-    const directory = join(sessionsDir, 'runs', entry.name);
+  const processCandidate = async (runId) => {
+    const directory = join(runsDir, runId);
     const file = join(directory, 'state.json');
     try {
       const stat = statSync(file);
       const record = JSON.parse(readFileSync(file, 'utf8'));
       if (typeof record.source_cwd === 'string' && record.source_cwd) sources.add(record.source_cwd);
-      if (!ACTIVE_STATES.has(record.state)) continue;
+      if (!ACTIVE_STATES.has(record.state)) return;
       result.scanned++;
       if (!settings.includeRemote && isRemoteRun(record)) {
         result.skipped_remote++;
-        continue;
+        return;
       }
-      if (!deadReason(record, stat, settings)) continue;
+      if (!deadReason(record, stat, settings)) return;
       const reaped = withLockSync(join(directory, 'reconcile.lock'), () => {
         const latest = JSON.parse(readFileSync(file, 'utf8'));
         if (!ACTIVE_STATES.has(latest.state)) return null;
@@ -169,15 +165,34 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
         delete failed.remote_turn_unconfirmed;
         delete failed.unconfirmed_at;
         delete failed.worker_pid_exited;
-        saveRun(file, failed);
+        saveRun(file, failed, { sessionsDir });
         return failed;
       });
-      if (!reaped) continue;
+      if (!reaped) return;
       result.reaped.push(reaped);
       await releaseWorkerStatus(reaped, settings);
     } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      result.errors.push({ run_id: entry.name, error: error.message });
+      if (error.code === 'ENOENT') return;
+      result.errors.push({ run_id: runId, error: error.message });
+    }
+  };
+
+  if (runStoreEnabled() && syncRunIndexWithDisk(sessionsDir)) {
+    for (const cwd of listRecentSourceCwds({ sessionsDir, limit: 64 }) || []) sources.add(cwd);
+    for (const record of listActiveRunRecords({ sessionsDir }) || []) {
+      if (!/^[a-f0-9]{32}$/.test(record?.run_id || '')) continue;
+      await processCandidate(record.run_id);
+    }
+  } else {
+    let entries;
+    try { entries = readdirSync(runsDir, { withFileTypes: true }); }
+    catch (error) {
+      if (error.code === 'ENOENT') return result;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
+      await processCandidate(entry.name);
     }
   }
   await sweepWorktreeMetadata(sources, settings);

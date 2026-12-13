@@ -1,13 +1,17 @@
-import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveSessionsDir, readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
+import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
+import { resolveConfigPath, resolveSessionsDir, readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
 import { checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journal.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
-import { listIndexedRunEntries, readIndexedRunEntry, syncRunIndexWithDisk, upsertRunIndex, indexedRunEntriesCurrent } from './run-store.mjs';
+import {
+  indexedRunEntriesCurrent, listIndexedRunEntries, listRecentHostRuns,
+  readIndexedRunEntry, runStoreEnabled, syncRunIndexWithDisk, upsertRunIndex,
+} from './run-store.mjs';
 import { isValidSessionId, resolvePath, validateSessionId, withLockSync } from './state.mjs';
 import { normalizeUsage, cacheHitRatio, outputTokensPerSec } from './token-usage.mjs';
 import { recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
@@ -563,12 +567,14 @@ export function estimateSessionContextTokens(session, run, sessionsDir) {
   return Number.isFinite(latestUsage.total_tokens) && latestUsage.total_tokens > 0 ? latestUsage.total_tokens : null;
 }
 
-export function canReuseSession(session, run, target, workSplit, allowUpgrade, sessionsDir) {
-  if (!session || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
+export function canReuseSession(session, run, target, workSplit, allowUpgrade, sessionsDir, opts = /** @type {Record<string, any>} */ ({})) {
+  const ttlMs = Number.isFinite(opts?.ttlMs) ? opts.ttlMs : WARM_SESSION_TTL_MS;
+  const contextLimit = Number.isFinite(opts?.contextLimit) ? opts.contextLimit : WARM_SESSION_CONTEXT_LIMIT;
+  if (!session || !run || !target || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
       || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
       || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
       || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway
-      || Date.now() - Date.parse(run.finished_at) > WARM_SESSION_TTL_MS) return false;
+      || Date.now() - Date.parse(run.finished_at) > ttlMs) return false;
   if (workSplit === 'assist' && (session.access === 'change' || (!target.unrestrictedInspect
       && (session.sandbox !== 'read-only' || target.sandbox !== 'read-only')))) return false;
   if (!target.unrestrictedInspect && session.sandbox === 'workspace-write' && target.sandbox === 'danger-full-access') return false;
@@ -577,19 +583,24 @@ export function canReuseSession(session, run, target, workSplit, allowUpgrade, s
   const latest = turns.at(-1);
   if (latest?.run_id !== run.run_id || turns.some(turn => turn?.host_conversation_id !== run.host_conversation_id)) return false;
   const contextTokens = estimateSessionContextTokens(session, run, sessionsDir);
-  if (contextTokens != null) return contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  if (contextTokens != null) return contextTokens < contextLimit;
   return true;
 }
 
-export function canAutoForkSession(session, run, target, sessionsDir, nowMs = Date.now()) {
+export function canAutoForkSession(session, run, target, sessionsDir, nowMsOrOpts = Date.now(), maybeOpts = /** @type {Record<string, any>} */ ({})) {
+  const nowMs = typeof nowMsOrOpts === 'number' ? nowMsOrOpts : Date.now();
+  const opts = (typeof nowMsOrOpts === 'object' && nowMsOrOpts) ? nowMsOrOpts : (maybeOpts || {});
+  const ttlMs = Number.isFinite(opts?.ttlMs) ? opts.ttlMs : WARM_SESSION_TTL_MS;
+  const contextLimit = Number.isFinite(opts?.contextLimit) ? opts.contextLimit : WARM_SESSION_CONTEXT_LIMIT;
+  const allowRollbackFork = Boolean(opts?.allowRollbackFork);
   if (!session || !run || !target || session.mode !== 'exec' || session.session_id !== run.session_id
       || session.host_conversation_id !== run.host_conversation_id
       || !nativeSessionId(session) || runtimeCapabilities(session).fork !== true
       || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway) return false;
-  const finishedMs = Date.parse(run.finished_at || '');
-  if (!Number.isFinite(finishedMs) || nowMs - finishedMs > WARM_SESSION_TTL_MS || nowMs < finishedMs) return false;
+  const finishedMs = Date.parse(run.finished_at || (allowRollbackFork ? run.updated_at : '') || '');
+  if (!Number.isFinite(finishedMs) || nowMs - finishedMs > ttlMs || nowMs < finishedMs) return false;
   const contextTokens = estimateSessionContextTokens(session, run, sessionsDir);
-  return contextTokens == null || contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  return contextTokens == null || contextTokens < contextLimit;
 }
 
 export function evaluateSessionLifecycle({
@@ -689,30 +700,137 @@ export function resolveRunSessionDecision({
   return decision;
 }
 
-export function recentExecRuns(sessions, hostId, cwd, readRunFn) {
+export function recentExecRuns(sessions, hostId, cwd, readRunFn, {
+  states = ['finished'],
+  ttlMs = WARM_SESSION_TTL_MS,
+  nowMs = Date.now(),
+  limit = 40,
+} = /** @type {Record<string, any>} */ ({})) {
+  const runsDir = join(resolveSessionsDir(sessions), 'runs');
+  if (!statSync(runsDir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const allowedStates = new Set(states);
   const latest = new Map();
-  const cutoff = Date.now() - WARM_SESSION_TTL_MS;
-  for (const { id, stat } of stateEntries(sessions)) {
-    let run;
-    try { run = readRunFn(id, sessions, { stat, readonly: true }); } catch { continue; }
-    if (stat?.mtimeMs < cutoff) continue;
-    if (!isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) continue;
+  const cutoff = nowMs - ttlMs;
+  const collect = (run) => {
+    if (!run || !isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) return;
     const prior = latest.get(run.session_id);
     if (!prior || Date.parse(run.created_at) > Date.parse(prior.created_at)) latest.set(run.session_id, run);
+  };
+  let indexed = null;
+  if (runStoreEnabled() && syncRunIndexWithDisk(sessions)) {
+    indexed = listRecentHostRuns({
+      sessionsDir: sessions,
+      hostConversationId: hostId,
+      states: [...allowedStates],
+      sinceIso: new Date(cutoff).toISOString(),
+      limit,
+    });
   }
-  return [...latest.values()].filter(run => run.source === 'magpie_exec' && run.state === 'finished'
-    && !run.remote_turn_unconfirmed && !run.worktree_path && (!(run.swarm_id || run.swarm_agent) || run.implicit_swarm_worker)
-    && Date.parse(run.finished_at) >= cutoff && Date.parse(run.finished_at) <= Date.now())
-    .sort((left, right) => Date.parse(right.finished_at) - Date.parse(left.finished_at));
+  if (Array.isArray(indexed)) {
+    for (const run of indexed) collect(run);
+  } else {
+    for (const { id, stat } of stateEntries(sessions)) {
+      if (stat?.mtimeMs < cutoff) continue;
+      let run;
+      try { run = readRunFn(id, sessions, { stat, readonly: true }); } catch { continue; }
+      collect(run);
+    }
+  }
+  return [...latest.values()].filter((run) => {
+    if (run.source !== 'magpie_exec' || !allowedStates.has(run.state)) return false;
+    if (run.remote_turn_unconfirmed || run.worktree_path) return false;
+    if ((run.swarm_id || run.swarm_agent) && !run.implicit_swarm_worker) return false;
+    const ts = Date.parse(run.finished_at || run.updated_at || '');
+    return Number.isFinite(ts) && ts >= cutoff && ts <= nowMs;
+  }).sort((left, right) =>
+    Date.parse(right.finished_at || right.updated_at || right.created_at || '0')
+    - Date.parse(left.finished_at || left.updated_at || left.created_at || '0'));
 }
 
-export function warmAttemptPlan(candidates, target, workspace, cliOfFn) {
+export function warmAttemptPlan(candidates, target, workspace, cliOfFn, economistDecision = null) {
+  if (economistDecision?.mode === 'active') {
+    const ckpt = economistDecision.checkpoint_run_id
+      ? candidates.find((c) => c.run_id === economistDecision.checkpoint_run_id) || null : null;
+    if (economistDecision.applied_action === 'continue' && ckpt) return [{ run: ckpt, forkOnly: false }, { run: null, forkOnly: false }];
+    if (economistDecision.applied_action === 'fork' && ckpt) return [{ run: ckpt, forkOnly: true }, { run: null, forkOnly: false }];
+    return [{ run: null, forkOnly: false }];
+  }
   const matching = target ? candidates.filter(run => cliOfFn(run) === target.cli && run.model === target.model) : [];
   return [
     ...(workspace === 'inherit' ? matching.map(run => ({ run, forkOnly: false })) : []),
     ...matching.map(run => ({ run, forkOnly: true })),
     { run: null, forkOnly: false },
   ];
+}
+
+export async function tryDelegateDispatch(args, {
+  env = process.env, configPath = args?.config_path, sessionsDir, magpieConfigDir, agent, waitSec = args?.wait_sec,
+} = /** @type {Record<string, any>} */ ({})) {
+  if (String(env?.GEMPT_DISABLE_IPC_DISPATCH || '').trim() === '1') return null;
+  const resolvedConfig = resolveConfigPath(configPath || env?.GEMPT_CONFIG);
+  const configDir = dirname(resolvedConfig);
+  if (!existsSync(configDir)) return null;
+  let candidates = [];
+  try {
+    candidates = readdirSync(configDir)
+      .filter((name) => /^page-server-\d+\.ipc$/.test(name))
+      .map((name) => {
+        const full = join(configDir, name);
+        const st = statSync(full, { throwIfNoEntry: false });
+        return { full, mtimeMs: st?.mtimeMs || 0 };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  } catch {
+    return null;
+  }
+  const timeoutMs = Math.max(5000, ((Number(waitSec) || 0) + 15) * 1000);
+  const resolvedSessions = sessionsDir || env?.GEMPT_SESSIONS_DIR
+    ? resolveSessionsDir(sessionsDir || env?.GEMPT_SESSIONS_DIR) : undefined;
+  for (const { full } of candidates) {
+    const rec = readJsonSafe(full);
+    if (!rec || rec.service !== 'gempt-magpie-plugin'
+        || !Number.isInteger(rec.port) || rec.port < 1 || rec.port > 65535
+        || typeof rec.token !== 'string' || !rec.token
+        || !pidAlive(rec.pid)) {
+      continue;
+    }
+    try {
+      const response = await fetch(`http://127.0.0.1:${rec.port}/api/internal/dispatch`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-gempt-ipc-token': rec.token,
+        },
+        body: JSON.stringify({
+          args,
+          options: {
+            configPath: resolvedConfig,
+            ...(resolvedSessions ? { sessionsDir: resolvedSessions } : {}),
+            ...(magpieConfigDir ? { magpieConfigDir } : {}),
+            ...(agent ? { agent } : {}),
+            ...(waitSec !== undefined ? { waitSec } : {}),
+          },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload?.ok && payload.run) return payload.run;
+        continue;
+      }
+      if ([400, 409, 422].includes(response.status)) {
+        let message = `Resident dispatch failed with HTTP ${response.status}`;
+        try {
+          const errBody = await response.json();
+          if (errBody?.error) message = String(errBody.error);
+        } catch { /* ignore */ }
+        throw runError(message, response.status);
+      }
+    } catch (error) {
+      if (error?.status && [400, 409, 422].includes(error.status)) throw error;
+    }
+  }
+  return null;
 }
 
 export { dispatchHostContext, dispatchPolicyHost };

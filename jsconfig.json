@@ -20,7 +20,11 @@
     "core/runs-gates.mjs",
     "core/run-store.mjs",
     "core/state.mjs",
-    "core/sqlite.mjs"
+    "core/sqlite.mjs",
+    "core/economist.mjs",
+    "core/economist-telemetry.mjs",
+    "core/db-compact.mjs",
+    "core/exec-pool.mjs"
   ],
   "exclude": ["node_modules"]
 }

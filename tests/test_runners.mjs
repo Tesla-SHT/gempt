@@ -595,16 +595,21 @@ console.log(JSON.stringify({
       assert.ok(!invocation.args.includes('--effort'));
     }
   }
-  const solo = await runSwarmOperation('overview', { swarm_id: r2.swarm_id }, { sessionsDir, configPath });
-  assert.equal(solo.head, 0);
-  assert.equal(solo.counts.visible, 1);
-  assert.equal(solo.roster[0].session_id, r2.session_id);
-  assert.equal(solo.roster[0].cli, 'claude');
-  assert.equal(solo.roster[0].telemetry.cache_hit_ratio, 30 / 160);
-  assert.equal(solo.roster[0].telemetry.usage.input_tokens, 160);
+  assert.equal(r2.swarm_id, undefined, 'solo resume must not project implicit swarm');
+  const swarmParent = await handleSwarmAction({ action: 'add', name: 'analyst-2', brief: 'Inspect the repo',
+    cli: 'claude', model: 'claude/claude-sonnet-4', host_conversation_id: 'claude-solo', cwd }, { configPath, sessionsDir, env });
+  const parentDone = await waitForRun(swarmParent.workers[0].run_id, { sessionsDir, timeoutSec: 15 });
+  assert.equal(parentDone.state, 'finished', parentDone.error);
+  const overview = await runSwarmOperation('overview', { swarm_id: swarmParent.swarm_id }, { sessionsDir, configPath });
+  assert.ok(overview.head >= 1);
+  assert.equal(overview.counts.visible, 1);
+  assert.equal(overview.roster[0].session_id, parentDone.session_id);
+  assert.equal(overview.roster[0].cli, 'claude');
+  assert.equal(overview.roster[0].telemetry.cache_hit_ratio, 30 / 160);
+  assert.equal(overview.roster[0].telemetry.usage.input_tokens, 160);
   const added = await handleSwarmAction({ action: 'add', name: 'claude-child', brief: 'Check the findings',
-    host_conversation_id: 'claude-solo', fork: solo.roster[0].name }, { configPath, sessionsDir, env });
-  assert.equal(added.swarm_id, r2.swarm_id);
+    host_conversation_id: 'claude-solo', fork: overview.roster[0].name }, { configPath, sessionsDir, env });
+  assert.equal(added.swarm_id, swarmParent.swarm_id);
   const escalated = await waitForRun(added.workers[0].run_id, { sessionsDir, timeoutSec: 15 });
   assert.equal(escalated.fork_mode, 'native', escalated.error);
   const childCall = JSON.parse(readFileSync(captureFile, 'utf8').trim().split('\n').at(-1));
@@ -827,8 +832,9 @@ if (sub === 'serve') {
   await dispatchRun({ ...resumeArgs, goal: 'Another new session' }, { configPath, sessionsDir,
     env: { ...env, MOCK_LOOKUP_STATUS: '404' } });
   const replay = readFileSync(logFile, 'utf8').trim().split('\n').map(JSON.parse).findLast((e) => e.action === 'message').text;
-  for (const goal of ['HOLD_FOR_STEER test opencode serve', priorGoal, resumeArgs.goal]) {
-    assert.equal(replay.split(goal).length, 2, 'each prior goal occurs exactly once');
+  assert.equal(replay.includes('HOLD_FOR_STEER test opencode serve'), false, 'oldest turn trimmed by slice(-4) bounded carryover');
+  for (const goal of [priorGoal, resumeArgs.goal]) {
+    assert.equal(replay.split(goal).length, 2, 'each kept prior goal occurs exactly once');
   }
 
   // 2. Serve mode + interrupt/abort
@@ -870,9 +876,10 @@ if (sub === 'serve') {
     assert.match(readFileSync(join(runDirectory(done.run_id, sessionsDir), 'events.jsonl'), 'utf8'),
       /"type":"reasoning","summary":\["(?:Serve|CLI) thought"\]/);
   }
-  const ocBoard = await getSwarmOverview(r3.swarm_id, { sessionsDir });
-  assert.equal(ocBoard.head, 0);
-  assert.equal(ocBoard.roster[0].cli, 'opencode');
+  assert.equal(r3.swarm_id, undefined, 'solo opencode run must not project implicit swarm');
+  const ocLineage = getRunLineage(r1.run_id, { sessionsDir });
+  assert.equal(ocLineage.swarm_id, 'sw-oc');
+  assert.equal(ocLineage.worker_name, 'coder');
 
   const events = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const firstSession = events.find((e) => e.mode === 'serve' && e.action === 'create_session');
@@ -1433,32 +1440,36 @@ if (id === 'gemini') {
       assert.equal(solo.runtime_capabilities.structuredOutput, false);
       assert.equal(solo.runtime_capabilities.usage, false);
     }
-    const board = await getSwarmOverview(solo.swarm_id, { sessionsDir });
-    assert.equal(board.head, 0);
-    assert.equal(board.roster.length, 1);
-    assert.equal(board.roster[0].cli, id);
-    assert.equal(board.roster[0].session_id, receipt.session_id);
+    assert.equal(solo.swarm_id, undefined, 'solo gpt_run must not project implicit swarm');
+    assert.equal(solo.implicit_swarm_worker, undefined);
     const invocation = JSON.parse(solo.result.text.match(/(?:GEMINI|PLAIN|JSON)_OK:(\{.*\})/)[1]);
     assert.equal(invocation.swarmId, '');
     assert.equal(invocation.agent, '');
     if (id === 'gemini') {
       assert.doesNotMatch(invocation.prompt, /board_post|Shared message board protocol/);
-      const added = await handleSwarmAction({ action: 'add', fork: board.roster[0].name, name: 'child',
+      const parentSwarm = await handleSwarmAction({ action: 'add', name: 'gem-parent', cli: 'gemini',
+        brief: 'Inspect the project', host_conversation_id, cwd }, { configPath, sessionsDir, env });
+      const gemParent = await waitForRun(parentSwarm.workers[0].run_id, { sessionsDir, timeoutSec: 15 });
+      assert.equal(gemParent.state, 'finished', gemParent.error);
+      const added = await handleSwarmAction({ action: 'add', fork: 'gem-parent', name: 'child',
         brief: 'Check the previous answer', host_conversation_id, cwd }, { configPath, sessionsDir, env });
-      assert.equal(added.swarm_id, solo.swarm_id);
+      assert.equal(added.swarm_id, parentSwarm.swarm_id);
       const child = await waitForRun(added.workers[0].run_id, { sessionsDir, timeoutSec: 15 });
       assert.equal(child.fork_mode, 'summary_fallback', child.error);
       const forked = JSON.parse(child.result.text.match(/GEMINI_OK:(\{.*\})/)[1]);
       assert.match(forked.prompt, /GEMINI_OK:/);
       assert.equal(forked.agent, 'child');
-      const branch = await handleSwarmAction({ action: 'add', cli: 'pi', model: solo.model,
-        fork: board.roster[0].name, name: 'cross-cli', brief: 'Verify the answer', host_conversation_id, cwd }, { configPath, sessionsDir, env });
+      const { getWorker } = await import('../core/swarm-bus.mjs');
+      const parentAfterChild = await getWorker(parentSwarm.swarm_id, 'gem-parent', { sessionsDir });
+      if (parentAfterChild?.run_id) await waitForRun(parentAfterChild.run_id, { sessionsDir, timeoutSec: 15 });
+      const branch = await handleSwarmAction({ action: 'add', cli: 'pi', model: gemParent.model,
+        fork: 'gem-parent', name: 'cross-cli', brief: 'Verify the answer', host_conversation_id, cwd }, { configPath, sessionsDir, env });
       const done = await waitForRun(branch.workers[0].run_id, { sessionsDir, timeoutSec: 15 });
       assert.equal(done.state, 'finished', done.error);
       const cross = getRunLineage(done.run_id, { sessionsDir });
       assert.deepEqual([cross.parent_run_id, cross.root_run_id, cross.parent_native_session_id, cross.parent_worker, cross.fork_mode],
-        [solo.run_id, solo.run_id, solo.runner_session_id, board.roster[0].name, 'summary_fallback']);
-      assert.notEqual(cross.cache_group_key, getRunLineage(solo.run_id, { sessionsDir }).cache_group_key);
+        [parentAfterChild.run_id, gemParent.run_id, gemParent.runner_session_id, 'gem-parent', 'summary_fallback']);
+      assert.notEqual(cross.cache_group_key, getRunLineage(gemParent.run_id, { sessionsDir }).cache_group_key);
     }
   }
 });

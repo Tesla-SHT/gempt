@@ -1,6 +1,7 @@
 import { changeProfile } from '../../core/config.mjs';
 import { RATIO_RANGES } from './token-ratio.mjs';
 import {
+  ECONOMICS_RANGES,
   getDispatchActivity,
   initSubscriptionConfig,
   isActivityId,
@@ -12,6 +13,7 @@ import {
   readRoutingSummary,
   readPageMagpieStatus,
   currentRunState,
+  readEconomics,
   readRatio,
   setDefaultTier,
   updateSettings,
@@ -90,7 +92,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     const data = await runSwarmOperation(swarmOp, args, options);
     return swarmOp === 'frame' && data.bytes ? reply(200, data.bytes, data.mime) : reply(200, data);
   }
-  const policyRoute = ['/api/summary', '/api/overview', '/api/state', '/api/token-ratio', '/api/settings', '/api/tier', '/api/profiles'].includes(pathname);
+  const policyRoute = ['/api/summary', '/api/overview', '/api/state', '/api/token-ratio', '/api/economics', '/api/settings', '/api/tier', '/api/profiles'].includes(pathname);
   function requestedScope(value) {
     if (value == null) return options.conversationId ? 'conversation' : 'global';
     if (value === 'global' || (value === 'conversation' && options.conversationId)) return value;
@@ -113,6 +115,17 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
       const range = url.searchParams.get('range') ?? '24h';
       if (!RATIO_RANGES.includes(range)) return reply(400, { error: 'invalid range' });
       return reply(200, await readRatio({ ...options, range }));
+    }
+    if (pathname === '/api/economics') {
+      const range = url.searchParams.get('range') ?? '7d';
+      if (!ECONOMICS_RANGES.includes(range)) return reply(400, { error: 'invalid range' });
+      const rawLimit = url.searchParams.get('limit');
+      let limit = 25;
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit) || Number(rawLimit) > 200) return reply(400, { error: 'invalid limit' });
+        limit = Number(rawLimit);
+      }
+      return reply(200, readEconomics({ ...options, range, limit }));
     }
   }
   if (method === 'POST' && pathname === '/api/install-agy') {

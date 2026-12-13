@@ -9,6 +9,7 @@ import { createBackgroundWorker, serveBackgroundWorker } from './background-work
 import { extname, join, resolve } from 'node:path';
 import { classifyRatioModel, freshShares, freshTarget, readHostFreshRatio } from '../../core/host-fresh.mjs';
 import { readJsonSafe, resolveSessionsDir } from '../../core/config.mjs';
+import { listRecentConversationIds, listUnindexedRunIds, runStoreEnabled, syncRunIndexWithDisk } from '../../core/run-store.mjs';
 export { readHostFreshRatio } from '../../core/host-fresh.mjs';
 
 export const RATIO_RANGES = Object.freeze(['1h', '6h', 'today', '24h', '7d']);
@@ -201,28 +202,46 @@ function listDirectories(dir) {
   }
 }
 
+function collectRunConversation(path, cutoffMs, nowMs, conversations) {
+  let stat;
+  try {
+    stat = statSync(path, { bigint: true });
+    if (Number(stat.mtimeMs) < cutoffMs) return;
+  } catch {
+    return;
+  }
+  const mtimeMs = Number(stat.mtimeMs);
+  const parse = () => {
+    const run = readJsonSafe(path);
+    if (typeof run?.host_conversation_id !== 'string' || !run.host_conversation_id) return null;
+    const timestamps = [run.created_at, run.started_at, run.finished_at, run.updated_at, run.progress?.updated_at]
+      .map(parseTimestampMs).filter((time) => time !== null);
+    return { id: run.host_conversation_id, timestamps: timestamps.length ? timestamps : [Math.trunc(mtimeMs)] };
+  };
+  const summary = stat.size < 4096n ? parse() : readCachedFile(path, stat, parse, 'run-conversation');
+  if (summary && summary.timestamps.some((time) => time >= cutoffMs && time <= nowMs)) conversations.add(summary.id);
+}
+
 function recentRunConversations(sessionsDir, cutoffMs, nowMs) {
   const runsDir = join(sessionsDir, 'runs');
+  if (!statSync(runsDir, { throwIfNoEntry: false })?.isDirectory()) return new Set();
+  if (runStoreEnabled() && syncRunIndexWithDisk(sessionsDir, { checkExisting: true })) {
+    const ids = listRecentConversationIds({
+      sessionsDir,
+      sinceIso: new Date(cutoffMs).toISOString(),
+      untilIso: new Date(nowMs).toISOString(),
+    });
+    if (Array.isArray(ids)) {
+      const conversations = new Set(ids);
+      for (const id of listUnindexedRunIds(sessionsDir)) {
+        collectRunConversation(join(runsDir, id, 'state.json'), cutoffMs, nowMs, conversations);
+      }
+      return conversations;
+    }
+  }
   const conversations = new Set();
   for (const entry of listDirectories(runsDir)) {
-    const path = join(runsDir, entry.name, 'state.json');
-    let stat;
-    try {
-      stat = statSync(path, { bigint: true });
-      if (Number(stat.mtimeMs) < cutoffMs) continue;
-    } catch {
-      continue;
-    }
-    const mtimeMs = Number(stat.mtimeMs);
-    const parse = () => {
-      const run = readJsonSafe(path);
-      if (typeof run?.host_conversation_id !== 'string' || !run.host_conversation_id) return null;
-      const timestamps = [run.created_at, run.started_at, run.finished_at, run.updated_at, run.progress?.updated_at]
-        .map(parseTimestampMs).filter((time) => time !== null);
-      return { id: run.host_conversation_id, timestamps: timestamps.length ? timestamps : [Math.trunc(mtimeMs)] };
-    };
-    const summary = stat.size < 4096n ? parse() : readCachedFile(path, stat, parse, 'run-conversation');
-    if (summary && summary.timestamps.some((time) => time >= cutoffMs && time <= nowMs)) conversations.add(summary.id);
+    collectRunConversation(join(runsDir, entry.name, 'state.json'), cutoffMs, nowMs, conversations);
   }
   return conversations;
 }

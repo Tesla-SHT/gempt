@@ -15,7 +15,7 @@ import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mj
 import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
 import { getSharedBreaker, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
 import {
-  CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
+  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   resolveEffectiveConfig, isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
@@ -25,7 +25,7 @@ import {
   resolveExcludedTokens, resolveMagpieApiKey, resolveMagpieConfigDir, resolveSessionsDir,
   sessionGoal,
 } from '../backend.mjs';
-import { buildEscalationSuggestion, effortTimeoutFloor, resolveExecTimeoutSec } from '../routing.mjs';
+import { buildEscalationSuggestion, effortTimeoutFloor, isAstraModel, resolveExecTimeoutSec, resolveModelEffortProfile } from '../routing.mjs';
 import {
   CONSULT_SYSTEM_PROMPT, CONSULT_TIERS, EXEC_STRIP_ENV, SANDBOX_RANK,
   VALID_API_MODES, VALID_EFFORTS_SET,
@@ -59,6 +59,7 @@ export function createExecutionTools({
   swarmWake,
   hostCwdBound,
   policyConversationId, dispatchPolicy,
+  economistDecision,
   env = process.env,
   probeTimeoutMs = 2000,
 } = /** @type {Record<string, any>} */ ({})) {
@@ -521,6 +522,58 @@ export function createExecutionTools({
           : runtime.cfg;
 
         const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
+        const rawEconomistDecision = economistDecision
+          ?? (execRunFile ? readJsonSafe(execRunFile)?.economist_decision : null)
+          ?? null;
+        const callerPinned = Boolean(
+          (typeof args.model === 'string' && args.model.trim())
+          || (typeof args.tier === 'string' && args.tier.trim())
+          || (typeof args.gemini_family === 'string' && args.gemini_family.trim())
+          || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
+        );
+        const economistDeferBaseline = new Set([
+          'fresh_baseline', 'complexity_requires_baseline', 'caller_pinned_fresh', 'economist_disabled',
+        ]);
+        const economistActive = Boolean(
+          rawEconomistDecision
+          && rawEconomistDecision.mode === 'active'
+          && !callerPinned
+          && rawEconomistDecision.applied_action === 'fresh'
+          && !economistDeferBaseline.has(rawEconomistDecision.reason),
+        );
+        let effectiveTier = resolved.tier;
+        let effort = resolved.effort;
+        let economistRouted = false;
+
+        if (economistActive) {
+          const ecoModel = typeof rawEconomistDecision.selected_model === 'string' ? rawEconomistDecision.selected_model.trim() : '';
+          if (ecoModel && ecoModel !== targetModel && isPairingModelId(ecoModel)
+              && !sharedBreaker.isOpen(modelBreakerKey(ecoModel))
+              && execRunner(requestedCli, ecoModel, args.access, effectiveSandbox, cfgForDetect, configPath, env).ok) {
+            targetModel = ecoModel;
+            economistRouted = true;
+          }
+          const ecoEffort = typeof rawEconomistDecision.selected_effort === 'string'
+            ? rawEconomistDecision.selected_effort.trim().toLowerCase() : '';
+          if (ecoEffort && VALID_EFFORTS_SET.has(ecoEffort)) {
+            const profile = resolveModelEffortProfile(targetModel, runtime.cfg?.routing_policy?.model_effort_profiles);
+            let clamped = ecoEffort;
+            if (profile?.min && EFFORT_RANK[clamped] < EFFORT_RANK[profile.min]) clamped = profile.min;
+            if (profile?.max && EFFORT_RANK[clamped] > EFFORT_RANK[profile.max]) clamped = profile.max;
+            if (isAstraModel(targetModel) && EFFORT_RANK[clamped] < EFFORT_RANK.medium) clamped = 'medium';
+            if (clamped !== effort) {
+              effort = clamped;
+              economistRouted = true;
+            }
+          }
+          const ecoTier = typeof rawEconomistDecision.selected_tier === 'string'
+            ? rawEconomistDecision.selected_tier.trim().toLowerCase() : '';
+          if (ecoTier && CONSULT_TIERS.includes(ecoTier) && ecoTier !== effectiveTier) {
+            effectiveTier = ecoTier;
+            economistRouted = true;
+          }
+        }
+
         let quotaFailover = null;
         if (!args.model && sharedBreaker.isOpen(modelBreakerKey(targetModel))) {
           const excluded = resolveExcludedTokens(runtime.cfg);
@@ -554,8 +607,6 @@ export function createExecutionTools({
         const resolvedCli = resolvedRunner.cli;
         const runner = resolvedRunner.runner;
 
-        const effort = resolved.effort;
-
         const limits = runtime.cfg?.limits || {};
         const maxFreshTokens = configuredMaxFreshTokens(limits);
         const { blocks, warnings } = readContextFiles(args?.file_paths, workdir, limits);
@@ -583,6 +634,7 @@ export function createExecutionTools({
           workerPath && `CLI fallback: use gempt board swarm add --args-json with a JSON object containing name and brief, or gempt board join. Pass --worker-context "${workerPath}". The context is valid for this turn.`].filter(Boolean).join('\n');
         const withWorkerContext = (prompt) => [prompt, workerBrief].filter(Boolean).join('\n\n');
         let turnContent;
+        let nativeFork = null;
         function promptForTurn(resume) {
           // Persist each turn's own input. Replaying a prompt that already contains the
           // transcript would duplicate the entire history on every session fallback.
@@ -591,6 +643,20 @@ export function createExecutionTools({
             : buildExecPrompt({ ...promptFields, isResume: resume });
           if (resume) return withWorkerContext(turnContent);
           const card = readWarmContext(warmScope);
+          const maskedCarryover = typeof rawEconomistDecision?.masked_carryover === 'string'
+            ? rawEconomistDecision.masked_carryover.trim()
+            : '';
+          const useMaskedCarryover = Boolean(
+            maskedCarryover
+            && (rawEconomistDecision?.applied_action === 'compact'
+              || (rawEconomistDecision?.applied_action === 'fork' && !nativeFork)),
+          );
+          if (useMaskedCarryover) {
+            return withWorkerContext(buildExecPrompt({
+              ...promptFields,
+              context: [maskedCarryover, card, args.context].filter(Boolean).join('\n\n'),
+            }));
+          }
           if (!priorTurns.length) return withWorkerContext([turnContent, card].filter(Boolean).join('\n\n'));
           const history = priorTurns.slice(-4).flatMap((entry) => {
             if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
@@ -622,7 +688,7 @@ export function createExecutionTools({
             canResumeRunner ? priorHasDynamicBoardTools : explicitWorker } : {}),
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
           host_conversation_id: hostId, policy_conversation_id: policyHost,
-          paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: resolved.tier, model: targetModel,
+          paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: effectiveTier, model: targetModel,
           work_split: getWorkSplit(runtime.cfg), access,
           reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
@@ -631,18 +697,22 @@ export function createExecutionTools({
         if (projection) {
           const { updateWorker } = await import('../../../core/swarm-bus.mjs');
           await updateWorker(projection.swarm_id, projection.swarm_agent, {
-            cli: resolvedCli, model: targetModel, tier: resolved.tier, access,
+            cli: resolvedCli, model: targetModel, tier: effectiveTier, access,
           }, { sessionsDir: resolvedSessionsDir, expectedRun: args.run_id });
         }
         const source = swarmFork?.source;
-        const recordIdentity = (patch) => upsertRunLineage({ run_id: args.run_id, session_id: sessionId,
-          cli: resolvedCli, model: targetModel, ...patch }, { sessionsDir: resolvedSessionsDir });
+        const shouldRecordLineage = Boolean(boardId || swarmFork || priorSession);
+        const recordIdentity = (patch) => {
+          if (!shouldRecordLineage) return;
+          upsertRunLineage({ run_id: args.run_id, session_id: sessionId,
+            cli: resolvedCli, model: targetModel, ...patch }, { sessionsDir: resolvedSessionsDir });
+        };
         recordIdentity({});
         const parentId = source?.native_session_id || source?.id;
         const nativeForkPrompt = swarmFork?.autoWarmFork && !swarmFork.prompt
           ? buildExecPrompt({ ...promptFields, isResume: true })
           : swarmFork?.prompt;
-        const nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
+        nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: nativeForkPrompt } : null;
@@ -651,16 +721,16 @@ export function createExecutionTools({
               ...baseEffectiveRoute,
               model: targetModel,
               effort,
-              tier: resolved.tier,
-              ...(quotaFailover ? { source: 'quota_failover' } : {}),
+              tier: effectiveTier,
+              ...(quotaFailover ? { source: 'quota_failover' } : (economistActive ? { source: 'economist' } : {})),
             }
-          : { model: targetModel, effort, tier: resolved.tier, source: quotaFailover ? 'quota_failover' : 'tier_default' };
+          : { model: targetModel, effort, tier: effectiveTier, source: quotaFailover ? 'quota_failover' : (economistActive ? 'economist' : 'tier_default') };
         const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
           effective_sandbox: effectiveSandbox, effective_effort: effort, effective_route: effectiveRoute,
           ...(quotaFailover ? { quota_failover: quotaFailover } : {}),
           ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
-          tier: resolved.tier, model: targetModel, effort, sandbox: effectiveSandbox, network_access: networkAccess });
+          tier: effectiveTier, model: targetModel, effort, sandbox: effectiveSandbox, network_access: networkAccess });
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let fellBack = false;
         function freshPrompt() {
@@ -740,7 +810,7 @@ export function createExecutionTools({
           const msg = String(err?.message || err);
           const hint = buildEscalationSuggestion({
             mode: 'exec',
-            tier: resolved.tier,
+            tier: effectiveTier,
             effort,
             timedOut: msg.toLowerCase().includes('timed out'),
             errorMessage: err,
@@ -786,7 +856,7 @@ export function createExecutionTools({
           turn_details: {
             ...priorSession?.turn_details,
             [turn]: {
-              goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: resolved.tier, model: targetModel,
+              goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: effectiveTier, model: targetModel,
               work_split: session.work_split, access: session.access,
               reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
               context_tokens: res.contextTokens,
@@ -803,7 +873,7 @@ export function createExecutionTools({
 
         const summary = formatSummaryHeader({
           mode: 'exec',
-          tier: resolved.tier,
+          tier: effectiveTier,
           model: targetModel,
           effort: runtimeMeta.applied_effort || (effort ? 'not_applied' : 'default'),
           sessionId,
@@ -841,7 +911,7 @@ export function createExecutionTools({
           codex_thread_id: res.threadId,
           ...(res.runnerSessionId ? { runner_session_id: res.runnerSessionId } : {}),
           turn_id: res.turnId,
-          tier: resolved.tier,
+          tier: effectiveTier,
           model: targetModel,
           reasoning_effort: effort,
           effective_route: effectiveRoute,

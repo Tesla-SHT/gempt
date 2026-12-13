@@ -1,12 +1,12 @@
 import { once } from 'node:events';
 import { launchDetached, pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
-import { checkWorkSplitDispatch, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, VALID_SANDBOXES, workSplitBypass } from './config.mjs';
+import { checkWorkSplitDispatch, getEconomistConfig, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, VALID_SANDBOXES, workSplitBypass } from './config.mjs';
 import { turnFreshControlAsync, turnQuotas } from './host-fresh.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
@@ -17,8 +17,11 @@ import { ensureShareWorktree, ownedPathSettings, recordSourceCwd, resolveExterna
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { recordRunOutcome } from './run-pipeline.mjs';
 import { terminateProcessTree } from './runners/detect.mjs';
-import { getWorker, retireChildWorkers, resolveImplicitSwarmId, setSwarmTitle, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
+import { getWorker, retireChildWorkers, setSwarmTitle, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
+import { acquirePooledWorker } from './exec-pool.mjs';
+import { evaluateEconomist } from './economist.mjs';
+import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
   buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
@@ -27,7 +30,7 @@ import {
   runBoardTelemetry, runDirectory, runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
   updateRunState, warmAttemptPlan,
 } from './runs-io.mjs';
-import { listIndexedRuns, removeRunIndex, upsertRunIndex } from './run-store.mjs';
+import { listActiveRunRecords, listIndexedRuns, removeRunIndex, runStoreEnabled, syncRunIndexWithDisk, upsertRunIndex } from './run-store.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id;
 const turnOf = (r) => r.turn_id || r.progress?.turn_id;
@@ -39,7 +42,7 @@ export {
   ACTIVE_STATES, UNCONFIRMED_HOLD_MS, buildBoardWaitCommand, buildReplyCommand, buildWaitCommand,
   changedFiles, checkRunPolicy, compactRunReceipt, controlReason, isRecentUnconfirmedRun, isRunOccupying,
   nextPollDelay, pendingToolCalls, replyFields, rootRunTotals, runBoardTelemetry, runDirectory,
-  runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
+  runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath, tryDelegateDispatch,
 } from './runs-io.mjs';
 export { finalizeQualityGates, runVerificationCommand } from './runs-gates.mjs';
 const STARTUP_GRACE_MS = 60_000;
@@ -83,11 +86,15 @@ export function saveCompletedRun(file, record, sessionsDir) {
       interrupted: record.state === 'interrupted',
     });
   }
-  upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
-    worker_name: record.swarm_agent, cli, model: result?.model || record.model,
-    native_session_id: nativeSessionId({ ...record, ...result }),
-    fork_mode: result?.fork_mode || record.fork_mode, source_cwd: record.source_cwd || record.cwd,
-    worktree_path: record.worktree_path }, { sessionsDir });
+  if (record.swarm_id || record.fork_mode || record.parent_run_id) {
+    upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
+      worker_name: record.swarm_agent, cli, model: result?.model || record.model,
+      native_session_id: nativeSessionId({ ...record, ...result }),
+      fork_mode: result?.fork_mode || record.fork_mode, source_cwd: record.source_cwd || record.cwd,
+      worktree_path: record.worktree_path }, { sessionsDir });
+  }
+  const usage = result?.usage ?? record.progress?.token_usage;
+  if (usage) updateEconomistActualUsage(sessionsDir ?? dirname(dirname(dirname(file))), record.run_id, usage);
   saveRun(file, record);
 }
 
@@ -533,11 +540,17 @@ export function rootRunTotalsFor(sessionsDir, predicate = /** @type {(run: Recor
 
 export function listActiveRoster({ limit = 20, root, hostConversationId, sessionId, sessionsDir, includeUnconfirmed = true } = /** @type {Record<string, any>} */ ({})) {
   const roster = [];
+  if (!statSync(join(resolveSessionsDir(sessionsDir), 'runs'), { throwIfNoEntry: false })?.isDirectory()) return roster;
   const workspace = root && resolvePath(root);
   const foldSession = (id) => process.platform === 'win32' ? id?.toLowerCase() : id;
   const sessionKey = foldSession(sessionId);
   const nowMs = Date.now();
-  for (const { id, mtime, stat } of stateEntries(sessionsDir)) {
+  const indexed = runStoreEnabled() && syncRunIndexWithDisk(sessionsDir)
+    ? listActiveRunRecords({ sessionsDir, includeUnconfirmed }) : null;
+  const entries = indexed
+    ? indexed.map((r) => ({ id: r.run_id, mtime: Date.parse(r.progress?.updated_at || r.updated_at || r.started_at || r.created_at), stat: null }))
+    : stateEntries(sessionsDir);
+  for (const { id, mtime, stat } of entries) {
     if (roster.length >= limit) break;
     let record;
     try { record = readRun(id, sessionsDir, { stat, readonly: true }); } catch { continue; }
@@ -621,6 +634,7 @@ export async function dispatchRun(args, {
   let worktreePath = null;
   let record;
   let autoWarmFork = null;
+  let economistDecision = null;
   try {
     if (args.session_id) {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
@@ -629,19 +643,51 @@ export async function dispatchRun(args, {
     let target;
     let candidates = [];
     let sessionDecision = null;
-    if (!resume && !args.fresh && !args.swarm_id && !args.swarm_agent && !swarmWake && !swarmFork
-        && !(env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME)) {
+    const isSwarmOrExplicit = Boolean(args.swarm_id || args.swarm_agent || swarmWake || swarmFork
+      || (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME));
+    if (!isSwarmOrExplicit) {
+      const rawCfg = readJsonSafe(config);
       sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
       hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
       hostId = args.host_conversation_id?.trim() || hostContext.conversation_id;
-      if (hostId) candidates = recentExecRuns(sessions, hostId, cwd, readRun);
-      if (candidates.length) {
-        const policy = policyConversationId === undefined
-          ? dispatchPolicyHost(args, null, hostContext, readJsonSafe(config)) : policyConversationId;
-        const family = args.gemini_family || (!policy || hostContext.conversation_id === policy ? hostContext.gemini_family : undefined);
+      const policyPre = policyConversationId === undefined
+        ? dispatchPolicyHost(args, null, hostContext, rawCfg) : policyConversationId;
+      const preCfg = resolveEffectiveConfig(rawCfg, policyPre);
+      const econCfg = preCfg?.economist || {};
+      const econEnabled = econCfg.enabled !== false && econCfg.mode !== 'off';
+      if (!resume && !args.fresh && hostId) {
+        const ttlMs = econEnabled ? Math.max(WARM_SESSION_TTL_MS, (econCfg.warm_ttl_sec ?? 300) * 1000, 3_600_000) : WARM_SESSION_TTL_MS;
+        candidates = recentExecRuns(sessions, hostId, cwd, readRun, {
+          states: econEnabled ? ['finished', 'failed', 'interrupted'] : ['finished'], ttlMs,
+        });
+      }
+      if (candidates.length || (econEnabled && hasRuntimeConfig(rawCfg))) {
+        const family = args.gemini_family || (!policyPre || hostContext.conversation_id === policyPre ? hostContext.gemini_family : undefined);
         target = await warmExecTarget({ ...args, gemini_family: family }, {
-          configPath: config, hostConversationId: policy, probeTimeoutMs, env,
+          configPath: config, hostConversationId: policyPre, probeTimeoutMs, env,
         }).catch(() => null);
+        if (target) {
+          const tName = args.tier || preCfg?.routing_policy?.default_tier || 'sonnet';
+          const tCfg = preCfg?.tiers?.[tName] || {};
+          target.tier ??= tName;
+          target.effort ??= args.reasoning_effort || tCfg.reasoning_effort || getMcpEffort(preCfg?.routing_policy);
+          target.fallbackModels ??= Array.isArray(tCfg.fallback_models) ? tCfg.fallback_models : [];
+        }
+      }
+      if (econEnabled) {
+        const priorsBySession = new Map();
+        for (const sid of [resume ? sessionId : null, ...candidates.map((c) => c.session_id)]) {
+          if (sid && !priorsBySession.has(sid)) { const p = readJsonSafe(join(sessions, `${sid}.json`)); if (p) priorsBySession.set(sid, p); }
+        }
+        economistDecision = await evaluateEconomist({
+          goal: args.goal, context: args.context, constraints: args.constraints,
+          access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: getWorkSplit(preCfg),
+          allowUpgrade: !legacyNative, explicitSessionId: resume, explicitFresh: Boolean(args.fresh),
+          explicitTier: args.tier || (args.gemini_family ? 'family' : undefined), explicitModel: args.model || undefined,
+          explicitEffort: args.reasoning_effort || undefined,
+          fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
+          target, candidates, priorsBySession, cfg: preCfg, sessionsDir: sessions,
+        });
       }
     }
     const claim = (candidate, { forkOnly = false } = {}) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
@@ -683,8 +729,13 @@ export async function dispatchRun(args, {
           sandboxCeiling = { sandbox, networkAccess: parent.network_access === true };
           isReadOnly ||= sandbox === 'read-only';
         }
-        if (candidate && !forkOnly && (workspace !== 'inherit' || !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions))) return false;
-        if (candidate && forkOnly && (!canAutoForkSession(prior, candidate, target, sessions) || !(autoWarmFork = buildAutoWarmFork(prior, candidate)))) return false;
+        const ecoCfg = economistDecision?.mode === 'active' ? getEconomistConfig(cfg) : null;
+        const ecoOpts = ecoCfg ? {
+          ttlMs: ecoCfg.warm_ttl_sec * 1000, contextLimit: ecoCfg.hard_context_limit,
+          allowRollbackFork: ['failure_rollback', 'interrupt_rollback'].includes(economistDecision?.checkpoint_type),
+        } : undefined;
+        if (candidate && !forkOnly && (workspace !== 'inherit' || !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions, ecoOpts))) return false;
+        if (candidate && forkOnly && (!canAutoForkSession(prior, candidate, target, sessions, Date.now(), ecoOpts) || !(autoWarmFork = buildAutoWarmFork(prior, candidate)))) return false;
         if (resume && !forkOnly) {
           const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
           if (busy) {
@@ -742,6 +793,11 @@ export async function dispatchRun(args, {
         }
         const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
         const effectiveFork = swarmFork || autoWarmFork;
+        if (economistDecision?.mode === 'active' && !candidate && !args.session_id
+            && (economistDecision.applied_action === 'continue' || (economistDecision.applied_action === 'fork' && !economistDecision.masked_carryover))) {
+          economistDecision = { ...economistDecision, fallback_from: economistDecision.applied_action,
+            applied_action: 'fresh', reason: `${economistDecision.reason || economistDecision.applied_action}_fallback_fresh` };
+        }
         record = {
           source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
           work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
@@ -750,6 +806,7 @@ export async function dispatchRun(args, {
           host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
           ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
           ...(sessionDecision ? { session_decision: sessionDecision } : {}),
+          ...(economistDecision ? { economist_decision: economistDecision } : {}),
           verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
           ...(args.verify_cmd ?? resumePrior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? resumePrior?.verify_cmd } : {}),
           ...ownedPathSettings(args, resumePrior, worktreePath || cwd, env),
@@ -773,24 +830,20 @@ export async function dispatchRun(args, {
           record.depth = parent ? 1 : 0;
           workerContext = createWorkerContext(directory);
         }
-        if (!legacyNative && hostId && !record.swarm_id && !args.swarm_agent) {
-          record.swarm_id = resolveImplicitSwarmId(hostId);
-          record.swarm_agent = soloWorkerName(sessionId);
-          record.implicit_swarm_worker = true;
+        if (record.swarm_id || effectiveFork || resume) {
+          upsertRunLineage({ run_id: id, session_id: resumePrior?.session_id || sessionId, swarm_id: record.swarm_id,
+            worker_name: record.swarm_agent, root_run_id: record.root_run_id, parent_run_id: record.parent_run_id || effectiveFork?.parentRunId,
+            parent_worker: parent?.swarm_agent || effectiveFork?.parentWorker, parent_native_session_id: effectiveFork?.source?.native_session_id || effectiveFork?.source?.id,
+            parent_cli: effectiveFork?.source?.cli,
+            cli: args.cli || resumePrior?.cli || getExecutionConfig(cfg).default_cli,
+            model: args.model || resumePrior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
+            created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions, rootTurn: lead });
         }
-        upsertRunLineage({ run_id: id, session_id: resumePrior?.session_id || sessionId, swarm_id: record.swarm_id,
-          worker_name: record.swarm_agent, root_run_id: record.root_run_id, parent_run_id: record.parent_run_id || effectiveFork?.parentRunId,
-          parent_worker: parent?.swarm_agent || effectiveFork?.parentWorker, parent_native_session_id: effectiveFork?.source?.native_session_id || effectiveFork?.source?.id,
-          parent_cli: effectiveFork?.source?.cli,
-          cli: args.cli || resumePrior?.cli || getExecutionConfig(cfg).default_cli,
-          model: args.model || resumePrior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
-          created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions, rootTurn: lead });
-        if (lead) await setSwarmTitle(record.swarm_id, record.title, { sessionsDir: sessions, hostConversationId: hostId, cwd: sourceCwd });
-        if (record.implicit_swarm_worker || lead) {
+        if (lead) {
+          await setSwarmTitle(record.swarm_id, record.title, { sessionsDir: sessions, hostConversationId: hostId, cwd: sourceCwd });
           await upsertWorker(record.swarm_id, {
-            timeout_sec: timeoutSec,
-            name: record.swarm_agent, run_id: id, session_id: sessionId, state: 'working',
-            ...(lead ? { role: 'lead', added_by: 'coordinator' } : {}),
+            timeout_sec: timeoutSec, name: record.swarm_agent, run_id: id, session_id: sessionId, state: 'working',
+            role: 'lead', added_by: 'coordinator',
             cli: args.cli || resumePrior?.cli || getExecutionConfig(cfg).default_cli,
             model: args.model || resumePrior?.model || null, tier: args.tier || resumePrior?.tier || null,
             access: isReadOnly ? 'inspect' : 'change', workspace: worktreePath ? 'share' : workspace,
@@ -804,15 +857,22 @@ export async function dispatchRun(args, {
       const reservation = parentClaimPath(lead, swarmParent, sessions);
       return reservation ? withLock(reservation, persist, { attempts: 120, delayMs: 25 }) : persist();
     }, { attempts: 80, delayMs: 25 });
-    for (const { run: candidate, forkOnly } of warmAttemptPlan(candidates, target, workspace, cliOf)) {
+    for (const { run: candidate, forkOnly } of warmAttemptPlan(candidates, target, workspace, cliOf, economistDecision)) {
       autoWarmFork = null;
       resume = Boolean((!forkOnly && candidate) || args.session_id);
       sessionId = (!forkOnly && candidate?.session_id) ? candidate.session_id : initialSessionId;
       if (await claim(candidate, { forkOnly })) break;
     }
+    if (economistDecision && economistDecision.mode !== 'off') {
+      recordEconomistDecision(sessions, {
+        run_id: id, session_id: record.session_id, host_conversation_id: hostId,
+        created_at: record.created_at, requested_model: args.model || target?.model || null,
+        requested_effort: args.reasoning_effort || target?.effort || null, ...economistDecision,
+      });
+    }
   } catch (error) {
     if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
-    if (record?.implicit_swarm_worker && existsSync(file)) {
+    if (record?.swarm_id && existsSync(file)) {
       saveRun(file, { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() });
     }
     try { rmdirSync(directory); } catch { /* The claim may already contain state. */ }
@@ -822,7 +882,8 @@ export async function dispatchRun(args, {
   const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true },
     probeTimeoutMs, swarmFork: swarmFork || autoWarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
     gptLead: record.gpt_lead,
-    ...(!record.implicit_swarm_worker && record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
+    ...(economistDecision ? { economistDecision } : {}),
+    ...(record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
   const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
@@ -834,26 +895,28 @@ export async function dispatchRun(args, {
     launchEnv.GEMPT_RUN_ID = id;
     launchEnv.GEMPT_CONFIG = config;
     launchEnv.GEMPT_SESSIONS_DIR = sessions;
-  } else if (record.implicit_swarm_worker) {
-    delete launchEnv.GEMPT_SWARM_ID;
-    delete launchEnv.GEMPT_AGENT_NAME;
-    delete launchEnv.GEMPT_RUN_ID;
-    delete launchEnv.GEMPT_WORKER_CONTEXT;
-  }
+  } else for (const k of ['GEMPT_SWARM_ID', 'GEMPT_AGENT_NAME', 'GEMPT_RUN_ID', 'GEMPT_WORKER_CONTEXT']) delete launchEnv[k];
   const packetPath = join(directory, 'dispatch.json');
   try {
-    atomicJson(packetPath, { file, record, args: request, host, agent });
-    atomicJson(join(directory, 'worker-packet.json'), { file, record, args: request, host, agent });
-    const child = await launchDetachedImpl(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
-      cwd: process.cwd(), env: launchEnv, windowsHide: true, detached: true, stdio: 'ignore',
-    });
-    if (!child.pid) await once(child, 'spawn');
-    child.unref?.();
-    record.pid = child.pid;
+    const packet = { file, record, args: request, host, agent };
+    atomicJson(packetPath, packet);
+    atomicJson(join(directory, 'worker-packet.json'), packet);
+    const pooled = launchDetachedImpl === launchDetached ? await acquirePooledWorker(packet, launchEnv) : null;
+    let childPid = pooled?.pid;
+    if (pooled) rmSync(packetPath, { force: true });
+    else {
+      const child = await launchDetachedImpl(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
+        cwd: process.cwd(), env: launchEnv, windowsHide: true, detached: true, stdio: 'ignore',
+      });
+      if (!child.pid) await once(child, 'spawn');
+      child.unref?.();
+      childPid = child.pid;
+    }
+    record.pid = childPid;
     // The worker may already have published a newer state while CIM returned its PID.
     await withLock(join(sessions, sessionId + '.dispatch.lock'), () => {
       const latest = readJsonSafe(file);
-      if (latest?.state === 'queued') saveRun(file, { ...latest, pid: child.pid });
+      if (latest?.state === 'queued') saveRun(file, { ...latest, pid: childPid });
       else if (latest) record = latest;
     }, { attempts: 80, delayMs: 25 });
   } catch (error) {
@@ -871,74 +934,4 @@ export async function dispatchRun(args, {
   if (!result.result) throw new Error(`${id}: ${result.error || result.state}`);
   return { ...result.result, run_id: id, state: 'finished', access: result.access, work_split: result.work_split,
     execution_timeout_sec: result.execution_timeout_sec, deadline: result.deadline };
-}
-
-export async function tryDelegateDispatch(args, {
-  env = process.env, configPath = args?.config_path, sessionsDir, magpieConfigDir, agent, waitSec = args?.wait_sec,
-} = /** @type {Record<string, any>} */ ({})) {
-  if (String(env?.GEMPT_DISABLE_IPC_DISPATCH || '').trim() === '1') return null;
-  const resolvedConfig = resolveConfigPath(configPath || env?.GEMPT_CONFIG);
-  const configDir = dirname(resolvedConfig);
-  if (!existsSync(configDir)) return null;
-  let candidates = [];
-  try {
-    candidates = readdirSync(configDir)
-      .filter((name) => /^page-server-\d+\.ipc$/.test(name))
-      .map((name) => {
-        const full = join(configDir, name);
-        const st = statSync(full, { throwIfNoEntry: false });
-        return { full, mtimeMs: st?.mtimeMs || 0 };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  } catch {
-    return null;
-  }
-  const timeoutMs = Math.max(5000, ((Number(waitSec) || 0) + 15) * 1000);
-  const resolvedSessions = sessionsDir || env?.GEMPT_SESSIONS_DIR
-    ? resolveSessionsDir(sessionsDir || env?.GEMPT_SESSIONS_DIR) : undefined;
-  for (const { full } of candidates) {
-    const rec = readJsonSafe(full);
-    if (!rec || rec.service !== 'gempt-magpie-plugin'
-        || !Number.isInteger(rec.port) || rec.port < 1 || rec.port > 65535
-        || typeof rec.token !== 'string' || !rec.token
-        || !pidAlive(rec.pid)) {
-      continue;
-    }
-    try {
-      const response = await fetch(`http://127.0.0.1:${rec.port}/api/internal/dispatch`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-gempt-ipc-token': rec.token,
-        },
-        body: JSON.stringify({
-          args,
-          options: {
-            configPath: resolvedConfig,
-            ...(resolvedSessions ? { sessionsDir: resolvedSessions } : {}),
-            ...(magpieConfigDir ? { magpieConfigDir } : {}),
-            ...(agent ? { agent } : {}),
-            ...(waitSec !== undefined ? { waitSec } : {}),
-          },
-        }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (response.ok) {
-        const payload = await response.json();
-        if (payload?.ok && payload.run) return payload.run;
-        continue;
-      }
-      if ([400, 409, 422].includes(response.status)) {
-        let message = `Resident dispatch failed with HTTP ${response.status}`;
-        try {
-          const errBody = await response.json();
-          if (errBody?.error) message = String(errBody.error);
-        } catch { /* ignore */ }
-        throw runError(message, response.status);
-      }
-    } catch (error) {
-      if (error?.status && [400, 409, 422].includes(error.status)) throw error;
-    }
-  }
-  return null;
 }

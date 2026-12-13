@@ -497,7 +497,8 @@ test('npm pack dry run includes the MIT license and Live bundle and excludes loc
   const roots = /^(?:LICENSE(?:\.md)?$|THIRD_PARTY_LICENSES\.txt$|README(?:\.en)?\.md$|install\.(?:sh|ps1)$|package\.json$|(?:bin|core|magpie_plugin|mcp_app|plugin|scripts|templates)\/)/;
   const localFiles = /(?:^|\/)(?:\.[^/]+|node_modules|__pycache__|sessions|runs|host-context(?:[.-][^/]*)?|state\.json|config\.json|request\.json|package-lock\.json)(?:\/|$)|\.(?:py|pyc|log|jsonl|tgz)$/i;
   assert.deepEqual(paths.filter((path) => !roots.test(path) || (path !== 'core/host-context.mjs' && localFiles.test(path))), []);
-  assert.ok(!existsSync(join(REPO_ROOT, 'node_modules')));
+  assert.equal(manifest.dependencies, undefined);
+  assert.ok(!paths.some((path) => /(?:^|\/)node_modules(?:\/|$)/.test(path)));
   assert.ok(!existsSync(join(REPO_ROOT, 'mcp_app', 'node_modules')));
 });
 
@@ -2555,6 +2556,16 @@ test('shared app-server manager launches once, authenticates, restarts and serve
   writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
     magpie: { base_url: gateway.url } }));
   const children = [];
+  const savedNoProxy = process.env.NO_PROXY;
+  const savedLowerNoProxy = process.env.no_proxy;
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
+  t.after(() => {
+    if (savedNoProxy === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = savedNoProxy;
+    if (savedLowerNoProxy === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = savedLowerNoProxy;
+  });
   const env = { ...process.env, GEMPT_APP_SERVER_STATE: statePath,
     CODEX_SESSION_ID: 'desktop-test', CODEX_WINDOWS_REGISTERED_CORE: 'desktop-test' };
   const choices = { configPath, env, backoffMs: [20, 40], spawnProcess(bin, args, opts) {

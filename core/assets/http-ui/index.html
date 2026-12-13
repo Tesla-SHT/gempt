@@ -553,6 +553,15 @@
                 <label class="advanced-field">排除模型<textarea id="excluded-models" rows="2" placeholder="用逗号或换行分隔"></textarea></label>
               </fieldset>
               <fieldset>
+                <legend>会话经济学家（Economist）</legend>
+                <label class="advanced-field">路由模式<select id="economist-mode">
+                  <option value="active">主动路由（active）</option>
+                  <option value="shadow">影子观测（shadow）</option>
+                  <option value="off">关闭（off）</option>
+                </select><span class="control-hint">按缓存粘性与上下文成本自动选择续跑、分叉、压缩或新开会话。</span></label>
+                <label class="advanced-field advanced-checkbox"><input id="utility-use-classifier" type="checkbox"> <span>启用 Chore 模型分类器（默认关闭）</span><span class="control-hint">开启后调用免费 Utility 模型辅助判断复杂度与路由，失败自动回退规则引擎。</span></label>
+              </fieldset>
+              <fieldset>
                 <legend>执行 CLI 与超时</legend>
                 <label class="advanced-field">Codex CLI 路径<input id="codex-cli-path" spellcheck="false"></label>
                 <div class="runner-catalog">
@@ -665,6 +674,27 @@
           </footer>
         </article>
       </div>
+
+      <section id="economist-section" class="section" aria-labelledby="economist-heading">
+        <article id="economist-card" class="surface economist-card">
+          <header class="card-head">
+            <div class="card-head-left">
+              <span id="economist-heading" class="section-eyebrow">Economist 路由与缓存 ROI</span>
+              <span id="economist-mode-badge" class="inline-state-badge" data-tone="ok">主动路由 · active</span>
+            </div>
+            <div id="economist-ranges" class="token-ratio-ranges" role="group" aria-label="Economist 统计时间范围">
+              <button type="button" data-econ-range="1h" aria-pressed="false">1小时内</button>
+              <button type="button" data-econ-range="6h" aria-pressed="false">6小时内</button>
+              <button type="button" data-econ-range="today" aria-pressed="false">今天</button>
+              <button type="button" data-econ-range="24h" aria-pressed="false">24小时</button>
+              <button type="button" data-econ-range="7d" aria-pressed="true">7天</button>
+              <button type="button" data-econ-range="30d" aria-pressed="false">30天</button>
+              <button type="button" data-econ-range="all" aria-pressed="false">全部</button>
+            </div>
+          </header>
+          <div id="economist-body" class="economist-body"></div>
+        </article>
+      </section>
     </main>
 
     <!-- Requests and Sessions layout adapted from Magpie (MIT). -->

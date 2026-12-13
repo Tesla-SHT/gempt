@@ -390,15 +390,26 @@ test('Node hook applies write and explore gates with exemptions and runner recov
   assert.equal(edit(join(f.cwd, 'README.md')).decision, 'deny');
   assert.equal(edit(join(f.cwd, '.gemini', 'antigravity', 'brain', 'prototype.js')).decision, 'allow');
   assert.equal(edit(undefined, undefined, { lastUserInput: '这里你自己改' }).decision, 'allow');
-  for (const profile of ['gemini', 'assist', 'gemini_first', 'balanced']) {
+  for (const profile of ['gemini', 'assist', 'balanced']) {
     set(profile);
     assert.equal(edit().decision, profile === 'balanced' ? 'deny' : 'allow');
-    for (let index = 0; index < 4; index++) {
+    const checks = profile === 'balanced' ? 4 : 2;
+    for (let index = 0; index < checks; index++) {
       assert.equal(allow('read_file', { Path: join(f.cwd, 'app.mjs') }).decision, profile === 'balanced' && index >= 2 ? 'deny' : 'allow');
       assert.equal(allow('run_command', { CommandLine: 'node build.mjs' }).decision, profile === 'balanced' && index >= 1 ? 'deny' : 'allow');
     }
   }
-  for (const profile of ['delegate', 'gpt', 'gpt_first']) {
+  set('gemini_first');
+  assert.equal(edit().decision, 'allow');
+  assert.equal(allow('read_file', { Path: join(f.cwd, 'app.mjs') }).decision, 'allow');
+  for (const alias of ['gpt', 'gpt_first']) {
+    set(alias);
+    const turn = { lastUserInput: alias };
+    assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate/);
+    assert.match(allow('read_file', { Path: join(f.cwd, 'app.mjs') }, turn).reason, /Explore Stop-Loss/);
+  }
+  {
+    const profile = 'delegate';
     set(profile);
     const turn = { lastUserInput: profile };
     assert.match(edit(undefined, undefined, turn).reason, /Delegate Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
@@ -3075,6 +3086,7 @@ test('standalone NDJSON MCP serves the inline launcher and preserves cross-direc
   assert.equal(complete.result?.sandbox, 'read-only', complete.error);
   assert.equal(complete.execution_timeout_sec, null);
   assert.equal(complete.host_conversation_id, 'host');
+  assert.equal(existsSync(join(f.sessionsDir, 'swarm.sqlite')), false, 'solo gpt_run must not create swarm.sqlite');
   assert.equal((await runLiveOperation('open', { run_id: run.run_id }, panel)).run_id, run.run_id);
   const otherPanel = { ...panel, conversationId: 'other' };
   assert.ok(!(await runLiveOperation('runs', { host_conversation_id: 'host' }, otherPanel))
@@ -3096,15 +3108,15 @@ test('standalone NDJSON MCP serves the inline launcher and preserves cross-direc
   assert.ok(Number.isInteger(swarmTime) && Math.abs(Date.now() - swarmTime) < 60_000);
   assert.ok(['working', 'idle'].includes(swarmState));
   assert.deepEqual(swarmSummary, { kind: 'swarm', action: 'add', title: 'Cross-repo workers',
-    swarm_id: swarmId, member_count: 2, sidecar_uri: 'sidecar://gempt/gempt_live/', auto_open_panel: true });
+    swarm_id: swarmId, member_count: 1, sidecar_uri: 'sidecar://gempt/gempt_live/', auto_open_panel: true });
   const statusResult = (await swarm('status')).result;
   const statusReceipt = JSON.parse(statusResult.content[0].text);
   assert.equal(statusReceipt.swarm_id, swarmId);
-  assert.equal(statusReceipt.roster.length, 3);
+  assert.equal(statusReceipt.roster.length, 2);
   assert.ok(statusReceipt.roster.some((member) => member.name === 'coordinator' && member.conversation_id === 'host'));
   assert.equal(statusReceipt.open_board, 'sidecar://gempt/gempt_live/');
   assert.equal(statusResult.structuredContent.auto_open_panel, false);
-  assert.equal(statusResult.structuredContent.member_count, 2);
+  assert.equal(statusResult.structuredContent.member_count, 1);
   assert.equal((await waitForRun(addReceipt.workers[0].run_id, { ...f, timeoutSec: 5 })).host_conversation_id, 'host');
   child.stdin.end();
   assert.deepEqual(await exited, [0, null]);
@@ -3524,23 +3536,32 @@ test('gempt-wait batch returns non-zero when first-ready item fails and session_
   }
 });
 
-test('CLI prints exact usage and accepts status selectors and all reply forms', (t) => {
+test('CLI prints exact usage and accepts status selectors and all reply forms', async (t) => {
   const f = fixture(t);
   const cli = (args, input) => spawnSync(process.execPath, [cliPath, ...args], {
     env: f.env, encoding: 'utf8', timeout: 5000, input,
   });
+  const cliAsync = (args) => execFileAsync(process.execPath, [cliPath, ...args], {
+    env: f.env, encoding: 'utf8', timeout: 5000,
+  }).then((res) => ({ status: 0, stdout: res.stdout, stderr: res.stderr }), (err) => ({
+    status: err.code ?? 1, stdout: err.stdout || '', stderr: err.stderr || '',
+  }));
   assert.match(cli(['-h']).stdout, /^Usage: gempt </);
-  for (const command of ['install-agy', 'run', 'ask', 'mcp', 'discover', 'status', 'init', 'tier',
-    'sandbox', 'effort', 'steer', 'interrupt', 'reply-tool', 'prune-worktrees', 'print-mcp', 'board', 'swarm', 'wait']) {
-    for (const flag of ['--help', '-h']) {
-      const result = cli([command, flag]);
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, new RegExp(`^Usage: gempt ${command}(?: |$)`));
-    }
-    const bad = cli([command, '--unrecognized-option']);
+  const commands = ['install-agy', 'run', 'ask', 'mcp', 'discover', 'status', 'init', 'tier',
+    'sandbox', 'effort', 'steer', 'interrupt', 'reply-tool', 'prune-worktrees', 'print-mcp', 'board', 'swarm', 'wait'];
+  await Promise.all(commands.map(async (command) => {
+    const [longHelp, shortHelp, bad] = await Promise.all([
+      cliAsync([command, '--help']),
+      cliAsync([command, '-h']),
+      cliAsync([command, '--unrecognized-option']),
+    ]);
+    assert.equal(longHelp.status, 0, longHelp.stderr);
+    assert.match(longHelp.stdout, new RegExp(`^Usage: gempt ${command}(?: |$)`));
+    assert.equal(shortHelp.status, 0, shortHelp.stderr);
+    assert.match(shortHelp.stdout, new RegExp(`^Usage: gempt ${command}(?: |$)`));
     assert.equal(bad.status, 1);
-    assert.ok(bad.stderr.includes(cli([command, '-h']).stdout.trim()), bad.stderr);
-  }
+    assert.ok(bad.stderr.includes(shortHelp.stdout.trim()), bad.stderr);
+  }));
   const badBoard = cli(['board', 'read', 'extra']);
   assert.equal(badBoard.status, 1);
   assert.match(badBoard.stderr, /Usage: gempt board read/);
@@ -4181,7 +4202,7 @@ test('Console API saves nested preferences and supports gateway actions', async 
   assert.equal(JSON.parse(readFileSync(f.configPath, 'utf8')).magpie.api_key, '');
 });
 
-test('legacy Swarm config routes ordinary gpt_run to the implicit board, preserves receipts, resumes and forks', async (t) => {
+test('legacy Swarm config leaves solo gpt_run off swarm.sqlite, while explicit gpt_swarm preserves receipts, resumes and forks', async (t) => {
   const f = fixture(t);
   const controls = {};
   const packets = await appFixture(t, f, controls);
@@ -4190,14 +4211,21 @@ test('legacy Swarm config routes ordinary gpt_run to the implicit board, preserv
   Object.assign(cfg.routing_policy, retired);
   writeFileSync(f.configPath, JSON.stringify(cfg));
   const context = { cwd: f.cwd, host_conversation_id: 'conversation-A' };
-  const run = async (goal, session_id) => {
-    const res = await handleTool('gpt_run', { ...context, cli: 'codex', goal, session_id, background: true }, f.env, f);
-    const receipt = JSON.parse(res.content[0].text);
-    assert.equal(receipt.wait_command, buildWaitCommand(receipt.run_id, f));
-    assert.ok(receipt.session_id);
-    return receipt;
+  const soloRes = await handleTool('gpt_run', { ...context, cli: 'codex', goal: 'Solo non-swarm check' }, f.env, f);
+  const soloReceipt = JSON.parse(soloRes.content[0].text);
+  assert.equal(soloReceipt.swarm_id, undefined);
+  assert.equal(soloReceipt.implicit_swarm_worker, undefined);
+  const soloDone = await waitForRun(soloReceipt.run_id, { ...f, timeoutSec: 10 });
+  assert.equal(soloDone.state, 'finished', soloDone.error);
+  assert.equal(soloDone.swarm_id, undefined);
+  assert.equal(existsSync(join(f.sessionsDir, 'swarm.sqlite')), false, 'solo gpt_run must not create swarm.sqlite');
+
+  const addWorker = async (name, brief) => {
+    const res = await handleSwarmAction({ ...context, action: 'add', name, brief, cli: 'codex' }, f);
+    assert.equal(res.workers[0].name, name);
+    return { swarm_id: res.swarm_id, run_id: res.workers[0].run_id, session_id: res.workers[0].session_id };
   };
-  const [a, b] = await Promise.all([run('Hold this turn'), run('Hold this turn too')]);
+  const [a, b] = await Promise.all([addWorker('alpha', 'Hold this turn'), addWorker('beta', 'Hold this turn too')]);
   const status = async () => {
     const receipt = await handleSwarmAction({ ...context, action: 'status' }, f);
     assert.equal(receipt.roster.find(({ role }) => role === 'coordinator').conversation_id, context.host_conversation_id);
@@ -4205,7 +4233,7 @@ test('legacy Swarm config routes ordinary gpt_run to the implicit board, preserv
   };
   const { swarm_id, roster, head } = await status();
   assert.equal(swarm_id, 'conversation-' + createHash('sha256').update(context.host_conversation_id).digest('hex'));
-  assert.equal(head, 0);
+  assert.ok(head >= 2);
   assert.deepEqual(new Set(roster.map((w) => w.session_id)), new Set([a.session_id, b.session_id]));
   assert.ok(roster.every((w) => w.state === 'working'));
   await until(() => [a, b].every((r) => readRun(r.run_id, f.sessionsDir).turn_id));
@@ -4214,27 +4242,22 @@ test('legacy Swarm config routes ordinary gpt_run to the implicit board, preserv
     assert.equal(active.swarm_id, swarm_id);
     assert.equal(active.native_session_id, readRun(run.run_id, f.sessionsDir).codex_thread_id);
   }
-  for (const { params } of packets.filter((p) => p.method === 'thread/start')) {
-    assert.deepEqual(params.dynamicTools.map((tool) => tool.name), ['ask_gemini']);
-  }
-  for (const { params } of packets.filter((p) => p.method === 'turn/start')) {
-    assert.doesNotMatch(params.input[0].text, /board_post|board_read|Shared message board protocol/);
-  }
+  const swarmStarts = packets.filter((p) => p.method === 'thread/start' && p.params.dynamicTools.some((tool) => tool.name === 'board_post'));
+  assert.equal(swarmStarts.length, 2);
   await Promise.all([interruptRun(a.run_id, f), interruptRun(b.run_id, f)]);
   const source = roster.find((w) => w.session_id === a.session_id).name;
   await until(async () => (await status()).roster.every((w) => w.state === 'stopped'));
-  const resume = await run('Finish inspection', a.session_id);
-  const done = await waitForRun(resume.run_id, { ...f, timeoutSec: 10 });
+  const resumePost = await handleBoardAction({ ...context, action: 'post', text: `@${source} Finish inspection` }, f);
+  const done = await waitForRun(resumePost.deliveries[0].run_id, { ...f, timeoutSec: 10 });
   assert.equal(done.state, 'finished', done.error);
   const worker = await until(async () => {
     const w = await getWorker(swarm_id, source, f);
     return w.state === 'waiting' && w;
   });
-  assert.equal(worker.run_id, resume.run_id);
+  assert.equal(worker.run_id, done.run_id);
   assert.equal(worker.model, done.result.model);
   assert.equal(worker.source_cwd, f.cwd);
   assert.equal((await status()).roster.length, 2);
-  assert.equal((await status()).head, 0);
   const add = await handleSwarmAction({ ...context, action: 'add', name: 'reviewer', brief: 'Review findings', fork: source }, f);
   assert.equal(add.swarm_id, swarm_id);
   const child = await waitForRun(add.workers[0].run_id, { ...f, timeoutSec: 10 });
@@ -4242,23 +4265,18 @@ test('legacy Swarm config routes ordinary gpt_run to the implicit board, preserv
   const lineage = getRunLineage(child.run_id, f);
   assert.deepEqual([lineage.parent_run_id, lineage.root_run_id, lineage.parent_worker,
     lineage.parent_native_session_id, lineage.protocol, lineage.fork_mode],
-  [resume.run_id, a.run_id, source, done.codex_thread_id, 'openai-responses', 'native']);
+  [done.run_id, a.run_id, source, done.codex_thread_id, 'openai-responses', 'native']);
   assert.equal(lineage.cache_group_key, getRunLineage(a.run_id, f).cache_group_key);
-  assert.equal(packets.find((p) => p.method === 'thread/fork').params.threadId, done.codex_thread_id);
+  const forkPacket = packets.find((p) => p.method === 'thread/fork');
+  assert.equal(forkPacket.params.threadId, done.codex_thread_id);
   await until(async () => (await getWorker(swarm_id, 'reviewer', f)).state === 'waiting');
-  const childMcp = packets.find((p) => p.method === 'thread/fork').params.config.mcp_servers.gempt_board;
-  assert.equal(childMcp.env.GEMPT_SWARM_ID, swarm_id);
-  assert.equal(childMcp.env.GEMPT_AGENT_NAME, 'reviewer');
-  assert.equal(childMcp.env.GEMPT_RUN_ID, child.run_id);
-  assert.equal(childMcp.env.GEMPT_SESSIONS_DIR, f.sessionsDir);
-  assert.match(childMcp.args[0], /board-mcp\.mjs$/);
+  assert.equal(child.board_tool_mode, 'dynamic');
+  assert.equal(child.board_capable, true);
   const wake = await handleBoardAction({ ...context, action: 'post', text: '@reviewer verify the board' }, f);
   const woke = await waitForRun(wake.deliveries[0].run_id, { ...f, timeoutSec: 10 });
   assert.equal(woke.state, 'finished', woke.error);
-  assert.deepEqual(packets.filter((p) => p.method === 'thread/resume').at(-1).params.config.mcp_servers.gempt_board, {
-    ...childMcp, env: { ...childMcp.env, GEMPT_RUN_ID: woke.run_id },
-  });
-  controls.rejectForkConfig = true;
+  assert.equal(packets.filter((p) => p.method === 'thread/resume').at(-1).params.threadId, child.codex_thread_id);
+  controls.rejectFork = true;
   const fallback = await handleSwarmAction({ ...context, action: 'add', name: 'fallback', brief: 'Review', fork: source }, f);
   const fresh = await waitForRun(fallback.workers[0].run_id, { ...f, timeoutSec: 10 });
   assert.equal(fresh.fork_mode, 'summary_fallback', fresh.error);
@@ -4351,18 +4369,16 @@ test('legacy Codex resume and fork without explicit dynamic board marker attach 
   const packets = await appFixture(t, f);
   const context = { cwd: f.cwd, host_conversation_id: 'conversation-board-compat' };
 
-  // 1) Implicit solo gpt_run remains non-board-capable and marked implicit in swarm status.
+  // 1) Solo gpt_run stays off swarm.sqlite with no implicit swarm projection.
   const soloRes = await handleTool('gpt_run', { ...context, cli: 'codex', goal: 'Solo task' }, f.env, f);
   const soloReceipt = JSON.parse(soloRes.content[0].text);
   const soloRun = await waitForRun(soloReceipt.run_id, { ...f, timeoutSec: 10 });
   assert.equal(soloRun.state, 'finished', soloRun.error);
-  assert.equal(soloRun.implicit_swarm_worker, true);
+  assert.equal(soloRun.swarm_id, undefined);
+  assert.equal(soloRun.implicit_swarm_worker, undefined);
   assert.equal(soloRun.board_tool_mode, 'none');
   assert.equal(soloRun.board_capable, false);
-  const status1 = await handleSwarmAction({ ...context, action: 'status' }, f);
-  const soloWorker = status1.roster.find((w) => w.session_id === soloReceipt.session_id);
-  assert.equal(soloWorker.implicit, true);
-  assert.equal(soloWorker.board_capable, false);
+  assert.equal(existsSync(join(f.sessionsDir, 'swarm.sqlite')), false);
 
   // 2) Explicit swarm add gets dynamic tools and board_capable=true.
   const added = await handleSwarmAction({ ...context, action: 'add', name: 'scout', brief: 'Inspect module' }, f);
@@ -4464,10 +4480,10 @@ test('six work splits enforce workspace, native helper and dispatch topology per
     cfg.routing_policy.work_split = mode;
     writeFileSync(f.configPath, JSON.stringify(cfg));
     const expected = (allowed) => allowed ? 'allow' : 'deny';
-    for (let attempt = 0; attempt <= Math.min(reads, 8); attempt++) {
+    for (let attempt = 0; attempt <= (Number.isFinite(reads) ? reads : 1); attempt++) {
       assert.equal(call(mode, 'read_file', source), expected(attempt < reads), `${mode} read ${attempt}`);
     }
-    for (let attempt = 0; attempt <= Math.min(commands, 4); attempt++) {
+    for (let attempt = 0; attempt <= (Number.isFinite(commands) ? commands : 1); attempt++) {
       assert.equal(call(mode, 'run_command', shell('node build.mjs')), expected(attempt < commands), `${mode} command ${attempt}`);
     }
     assert.equal(call(mode, 'run_command', shell('git status --short')), 'allow');

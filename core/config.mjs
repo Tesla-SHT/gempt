@@ -137,6 +137,58 @@ export const DEFAULT_UTILITY = {
   use_as_classifier: false,
 };
 
+export const ECONOMIST_MODES = ['active', 'shadow', 'off'];
+
+export const DEFAULT_ECONOMIST = {
+  enabled: true,
+  mode: 'active',
+  warm_ttl_sec: 300,
+  compact_threshold_tokens: 60_000,
+  hard_context_limit: 120_000,
+  cache_read_discount: 0.10,
+  classifier_timeout_ms: 3000,
+};
+
+export function normalizeEconomistConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rawMode = typeof src.mode === 'string' ? src.mode.trim().toLowerCase() : '';
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_ECONOMIST.enabled,
+    mode: ECONOMIST_MODES.includes(rawMode) ? rawMode : DEFAULT_ECONOMIST.mode,
+    warm_ttl_sec: Number.isFinite(src.warm_ttl_sec) && src.warm_ttl_sec >= 0 ? Number(src.warm_ttl_sec) : DEFAULT_ECONOMIST.warm_ttl_sec,
+    compact_threshold_tokens: Number.isSafeInteger(src.compact_threshold_tokens) && src.compact_threshold_tokens > 0
+      ? src.compact_threshold_tokens : DEFAULT_ECONOMIST.compact_threshold_tokens,
+    hard_context_limit: Number.isSafeInteger(src.hard_context_limit) && src.hard_context_limit > 0
+      ? src.hard_context_limit : DEFAULT_ECONOMIST.hard_context_limit,
+    cache_read_discount: Number.isFinite(src.cache_read_discount) && src.cache_read_discount >= 0 && src.cache_read_discount <= 1
+      ? Number(src.cache_read_discount) : DEFAULT_ECONOMIST.cache_read_discount,
+    classifier_timeout_ms: Number.isSafeInteger(src.classifier_timeout_ms) && src.classifier_timeout_ms > 0
+      ? src.classifier_timeout_ms : DEFAULT_ECONOMIST.classifier_timeout_ms,
+  };
+}
+
+export function getEconomistConfig(cfg) {
+  return normalizeEconomistConfig(cfg?.economist);
+}
+
+export function normalizeConfig(rawCfg) {
+  const base = rawCfg && typeof rawCfg === 'object' && !Array.isArray(rawCfg) ? rawCfg : {};
+  return {
+    ...base,
+    utility: {
+      ...DEFAULT_UTILITY,
+      ...(base.utility && typeof base.utility === 'object' && !Array.isArray(base.utility) ? base.utility : {}),
+    },
+    economist: normalizeEconomistConfig(base.economist),
+  };
+}
+
+export function loadConfig(configPath) {
+  const resolved = resolveConfigPath(configPath);
+  const raw = readJsonSafe(resolved);
+  return normalizeConfig(raw);
+}
+
 export function expandUser(p) {
   if (p === '~') return homedir();
   if (p.startsWith('~/') || p.startsWith('~\\')) return join(homedir(), p.slice(2));
@@ -826,7 +878,20 @@ const settingRules = {
     clear_api_key: (value) => typeof value === 'boolean',
   },
   routing_policy: { concurrency: isConcurrency, excluded_models: cleanArray },
-  utility: { model: (value) => cleanText(value) && /^\S{1,256}$/u.test(value.trim()), reasoning_effort: (value) => UTILITY_EFFORTS.includes(value) },
+  utility: {
+    model: (value) => cleanText(value) && /^\S{1,256}$/u.test(value.trim()),
+    reasoning_effort: (value) => UTILITY_EFFORTS.includes(value),
+    use_as_classifier: (value) => typeof value === 'boolean',
+  },
+  economist: {
+    enabled: (value) => typeof value === 'boolean',
+    mode: (value) => typeof value === 'string' && ECONOMIST_MODES.includes(value.trim().toLowerCase()),
+    warm_ttl_sec: (value) => Number.isFinite(value) && value >= 0,
+    compact_threshold_tokens: (value) => Number.isSafeInteger(value) && value > 0,
+    hard_context_limit: (value) => Number.isSafeInteger(value) && value > 0,
+    cache_read_discount: (value) => Number.isFinite(value) && value >= 0 && value <= 1,
+    classifier_timeout_ms: (value) => Number.isSafeInteger(value) && value > 0,
+  },
   codex: { cli_path: cleanText, extra_args: cleanArray },
   execution: {
     default_cli: (value) => typeof value === 'string' && CLI_CHOICES.includes(value.trim().toLowerCase()),
@@ -892,6 +957,10 @@ export function editAdvancedSettings({ data }, section, fields, fallbackUrl = DE
         execution: { ...existingExec, cli_paths: nextPaths },
       },
     };
+  }
+  if (section === 'economist') {
+    if (typeof patch.mode === 'string') patch.mode = patch.mode.toLowerCase();
+    return { next: { ...data, economist: { ...normalizeEconomistConfig(data.economist), ...patch } } };
   }
   return { next: { ...data, [section]: { ...data[section], ...patch } } };
 }
