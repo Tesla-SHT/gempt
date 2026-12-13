@@ -14,6 +14,9 @@ import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/wo
 import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
 import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
 import { getSharedBreaker, isQuotaLimitError, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
+import {
+  VALID_CONSULT_MODES, normalizeConsultMode, runMultiModelConsultation, selectConsultationModels,
+} from '../../../core/consensus.mjs';
 import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
   CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
@@ -170,12 +173,29 @@ export function createExecutionTools({
           reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
           max_output_tokens: outputTokensSchema,
           api_mode: { type: 'string', enum: ['responses', 'chat'] },
+          mode: {
+            type: 'string',
+            enum: [...VALID_CONSULT_MODES],
+            description: 'Consultation mode: consult (default single-model), consensus (parallel multi-model synthesis), challenge (adversarial devil\'s advocate), codereview (structured multi-model code audit).',
+          },
+          models: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional explicit model list for consensus, challenge, or codereview modes (2-4 heterogeneous models recommended for consensus).',
+          },
         },
         required: ['goal'],
       },
       async execute(args = /** @type {Record<string, any>} */ ({}), callCtx = /** @type {Record<string, any>} */ ({})) {
         const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
         if (!goal) throw new Error('goal is required and must be a non-empty string.');
+        const consultMode = normalizeConsultMode(args?.mode);
+        if (args?.models !== undefined && !Array.isArray(args.models)) {
+          throw new Error('Invalid models: expected an array of model IDs.');
+        }
+        const explicitModels = Array.isArray(args?.models)
+          ? args.models.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim())
+          : [];
 
         let priorSession = null;
         if (args?.session_id) {
@@ -254,6 +274,157 @@ export function createExecutionTools({
         const keyParts = blocks.length ? [validatedCwd, ...blocks.map((block) => block.path)] : sessionId;
         const cacheKey = priorSession?.prompt_cache_key || createHash('sha256').update(JSON.stringify(keyParts)).digest('hex');
         const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
+        const baseInstructions = resolved.tier === 'chore'
+          ? 'Be concise, faithful to exact facts, and omit conversational filler.'
+          : CONSULT_SYSTEM_PROMPT;
+
+        if (consultMode !== 'consult' || explicitModels.length > 0) {
+          let selected;
+          if (explicitModels.length > 0) {
+            selected = selectConsultationModels({ mode: consultMode, explicitModels });
+          } else if (consultMode === 'challenge') {
+            const rawPool = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
+            const firstHealthy = rawPool.find((cand) => !sharedBreaker.isOpen(modelBreakerKey(cand)));
+            selected = { models: [firstHealthy || rawPool[0]].filter(Boolean), warnings: [] };
+          } else {
+            selected = selectConsultationModels({
+              mode: consultMode,
+              primaryModel: resolved.model,
+              fallbackModels: resolved.fallbackModels || [],
+              availableModels: runtime.probe?.models || [],
+            });
+          }
+
+          const t0 = Date.now();
+          const multiResult = await runMultiModelConsultation({
+            mode: consultMode,
+            goal,
+            messages,
+            models: selected.models,
+            baseInstructions,
+            tier: resolved.tier,
+            breaker: sharedBreaker,
+            pricingConfig: runtime.cfg,
+            signal: callCtx?.signal || null,
+            caller: ({ model, messages: modeMessages, instructions: modeInstructions, signal }) => caller({
+              cacheKey: createHash('sha256').update(JSON.stringify([cacheKey, model])).digest('hex'),
+              baseUrl: runtime.baseUrl,
+              apiKey: runtime.apiKey,
+              model,
+              messages: modeMessages,
+              reasoningEffort: effort,
+              instructions: modeInstructions,
+              maxOutputTokens: maxTokens,
+              timeoutSec,
+              signal,
+            }),
+          });
+
+          const combinedWarnings = [...new Set([...warnings, ...(selected.warnings || []), ...(multiResult.warnings || [])])];
+          const elapsedSec = (Date.now() - t0) / 1000;
+          const tps = outputTokensPerSec(multiResult.usage, elapsedSec);
+          const adjustedTokens = maxTokens !== configuredMax ? {
+            requested_max_output_tokens: configuredMax, effective_max_output_tokens: maxTokens,
+          } : {};
+          const adjustedTimeout = timeoutSec !== configuredTimeout ? {
+            requested_timeout_sec: configuredTimeout, effective_timeout_sec: timeoutSec,
+          } : {};
+          const agent = callingAgent(callCtx) || priorSession?.agent || '';
+          const turn = priorTurns.filter((message) => message.role === 'assistant').length + 1;
+          const cwd = validatedCwd || priorSession?.cwd || '';
+          const title = normalizeTitle(args.title, goal, cwd);
+          const primaryServed = multiResult.succeeded_models[0] || resolved.model;
+          const servedLabel = multiResult.succeeded_models.join(',') || primaryServed;
+
+          saveSession(resolvedSessionsDir, {
+            ...(priorSession || {}),
+            title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), cwd) : title),
+            host_conversation_id: hostId, policy_conversation_id: policyHost,
+            host_cwd_bound: (hostCwdBound || (hostId === priorSession?.host_conversation_id
+              && cwd === priorSession?.cwd && priorSession?.host_cwd_bound)) || undefined,
+            paired_model: paired,
+            session_id: sessionId,
+            mode: 'consult',
+            consult_mode: consultMode,
+            prompt_cache_key: cacheKey,
+            work_split: workSplit, access: 'inspect',
+            tier: resolved.tier,
+            model: servedLabel,
+            reasoning_effort: effort,
+            cwd,
+            agent,
+            turns: [...messages, { role: 'assistant', content: multiResult.text }],
+            turn_details: {
+              ...priorSession?.turn_details,
+              [turn]: {
+                goal, title, host_conversation_id: hostId, timestamp: nowIso(), cwd, agent,
+                work_split: workSplit, access: 'inspect',
+                consult_mode: consultMode,
+                tier: resolved.tier, served_model: servedLabel,
+                requested_model: resolved.model, sent_model: primaryServed,
+                models: multiResult.models,
+                reasoning_effort: effort,
+                ...adjustedTokens, ...adjustedTimeout,
+                warnings: combinedWarnings,
+                attempted_models: multiResult.attempted_models,
+                succeeded_models: multiResult.succeeded_models,
+                failed_models: multiResult.failed_models,
+                skipped_models: multiResult.skipped,
+                degraded: multiResult.degraded,
+                cost_usd: multiResult.cost_usd,
+                elapsed_sec: elapsedSec,
+                ...(tps != null ? { output_tokens_per_sec: tps, tokens_per_sec: tps } : {}),
+                usage: multiResult.usage,
+              },
+            },
+          });
+
+          const summary = formatSummaryHeader({
+            mode: consultMode,
+            tier: resolved.tier,
+            model: servedLabel,
+            effort,
+            sessionId,
+            elapsedSec,
+            usage: multiResult.usage,
+            extra: {
+              escalated: resolved.escalated ? 'yes' : '',
+              auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
+              agreement: multiResult.synthesis.agreement_level,
+              degraded: multiResult.degraded ? 'yes' : '',
+            },
+          });
+          return {
+            summary,
+            text: `${summary}\n\n${multiResult.text}`,
+            session_id: sessionId,
+            mode: consultMode,
+            tier: resolved.tier,
+            model: primaryServed,
+            models: multiResult.models,
+            attempted_models: multiResult.attempted_models,
+            succeeded_models: multiResult.succeeded_models,
+            failed_models: multiResult.failed_models,
+            skipped_models: multiResult.skipped,
+            served_model: servedLabel,
+            reasoning_effort: effort,
+            ...adjustedTokens, ...adjustedTimeout,
+            escalated: resolved.escalated,
+            auto_effort: autoEffortInfo,
+            elapsed_sec: Number(elapsedSec.toFixed(2)),
+            ...(tps != null ? { tokens_per_sec: tps } : {}),
+            usage: multiResult.usage,
+            cost_usd: multiResult.cost_usd,
+            degraded: multiResult.degraded,
+            degradation_notice: multiResult.degradation_notice,
+            responses: multiResult.responses,
+            synthesis: multiResult.synthesis,
+            warnings: combinedWarnings,
+            agent,
+            config_source: runtime.configSource,
+          };
+        }
+
         const rawCandidates = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
         const candidates = [];
         const skippedCooldown = [];
