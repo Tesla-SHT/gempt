@@ -5,9 +5,12 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listConsultSessions, workspaceName } from '../magpie_plugin/lib/activity.mjs';
 import { readRoutingSummary } from '../magpie_plugin/lib/backend.mjs';
+import { resolvePendingApproval, VALID_APPROVAL_DECISIONS } from './approval-gate.mjs';
+import { diffWorkspaceCheckpoint, rollbackWorkspaceCheckpoint } from './checkpoints.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { readHostContext } from './host-context.mjs';
-import { ACTIVE_STATES, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
+import { ACTIVE_STATES, dispatchRun, interruptRun, readRun, reconcileRunState, refreshRun, replyToolCall, runDirectory, runRuntimeSummary, rootRunTotals, stateEntries, steerRun } from './runs.mjs';
+import { updateRunState } from './runs-io.mjs';
 import { listIndexedRunEntries, readIndexedRunEntry, syncRunIndexWithDisk } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
@@ -99,6 +102,49 @@ function pending(value, compact = false) {
   };
 }
 
+const isLiveActiveState = (state) => ACTIVE_STATES.has(state) || state === 'waiting_approval';
+const RETRYABLE_STATES = new Set(['failed', 'interrupted', 'cancelled', 'stopped', 'timed_out', 'outcome_unknown']);
+
+function sanitizePendingApproval(value, compact = false) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    id: text(value.id, 128),
+    kind: text(value.kind, 64),
+    summary: bounded(value.summary, compact ? 240 : 2000),
+    command: value.command ? bounded(value.command, compact ? 240 : 4000) : null,
+    path: value.path ? bounded(value.path, compact ? 240 : 2000) : null,
+    risk: text(value.risk, 32),
+    reasons: withinBudget(array(value.reasons).filter((entry) => typeof entry === 'string'), compact ? 512 : 2048),
+    suggested_pattern: value.suggested_pattern ? text(value.suggested_pattern, 256) : null,
+    created_at: timestamp(value.created_at),
+  };
+}
+
+function sanitizeLiveDiff(value, compact = false) {
+  if (!value || typeof value !== 'object') return null;
+  const files = array(value.files)
+    .filter((entry) => entry && typeof entry.path === 'string' && entry.path)
+    .slice(0, compact ? 50 : 200)
+    .map((entry) => ({
+      path: text(entry.path, 512),
+      status: text(entry.status || 'modified', 32),
+      added: Number.isFinite(Number(entry.added)) ? Math.max(0, Math.trunc(Number(entry.added))) : 0,
+      removed: Number.isFinite(Number(entry.removed)) ? Math.max(0, Math.trunc(Number(entry.removed))) : 0,
+    }));
+  const rawPreview = typeof value.raw_preview === 'string' ? value.raw_preview : '';
+  if (!files.length && !rawPreview) return null;
+  return {
+    updated_at: timestamp(value.updated_at),
+    files,
+    total_added: files.reduce((sum, entry) => sum + entry.added, 0),
+    total_removed: files.reduce((sum, entry) => sum + entry.removed, 0),
+    ...(compact ? {} : {
+      raw_preview: bounded(rawPreview, 64 * 1024),
+      truncated: Boolean(value.truncated),
+    }),
+  };
+}
+
 export function runSummary(record, compact = false) {
   const result = object(record.result);
   const progress = object(record.progress);
@@ -113,11 +159,14 @@ export function runSummary(record, compact = false) {
   const tps = outputTokensPerSec(usage, elapsed)
     ?? (Number.isFinite(rawUsage.output_tokens_per_sec) ? rawUsage.output_tokens_per_sec : null)
     ?? (Number.isFinite(result.tokens_per_sec) ? result.tokens_per_sec : null);
+  const liveDiff = sanitizeLiveDiff(progress.live_diff, compact);
   return {
     run_id: record.run_id, session_id: text(record.session_id, 128), state: text(record.state, 32),
     ...runRuntimeSummary(record), swarm_id: record.swarm_id ?? null,
     cwd: bounded(record.cwd, 8192), worktree_path: bounded(record.worktree_path, 8192) || null,
     source_cwd: bounded(record.source_cwd, 8192) || null,
+    ...(record.turn_checkpoint_oid ? { turn_checkpoint_oid: text(record.turn_checkpoint_oid, 64) } : {}),
+    ...(record.rolled_back_to ? { rolled_back_to: text(record.rolled_back_to, 64) } : {}),
     execution_timeout_sec: Number.isFinite(record.execution_timeout_sec) ? record.execution_timeout_sec : null,
     deadline: Number.isFinite(record.deadline) ? record.deadline : timestamp(record.deadline),
     title: record.title, workspace_name: bounded(workspaceName(record.source_cwd || record.cwd), 512),
@@ -129,8 +178,13 @@ export function runSummary(record, compact = false) {
     started_at: started, finished_at: finished, elapsed_sec: elapsed,
     ...(tps != null ? { tokens_per_sec: tps } : {}),
     usage,
-    progress: { phase: text(progress.phase, 64), updated_at: timestamp(progress.updated_at) },
+    progress: {
+      phase: text(progress.phase, 64),
+      updated_at: timestamp(progress.updated_at),
+      ...(liveDiff ? { live_diff: liveDiff } : {}),
+    },
     pending_tool_call: record.pending_tool_call ? pending(record.pending_tool_call, compact) : null,
+    pending_approval: record.pending_approval ? sanitizePendingApproval(record.pending_approval, compact) : null,
     error: text(record.error, compact ? 240 : 2000),
   };
 }
@@ -196,7 +250,7 @@ export function scopedRunRecords(args, options) {
       continue;
     }
   }
-  items.sort((left, right) => Number(ACTIVE_STATES.has(right.state)) - Number(ACTIVE_STATES.has(left.state)));
+  items.sort((left, right) => Number(isLiveActiveState(right.state)) - Number(isLiveActiveState(left.state)));
   return { items, active, bound, scope, workspace, sessionCount, routing, inScope };
 }
 
@@ -572,6 +626,102 @@ export async function runLiveOperation(operation, args, options) {
     if (record.pending_tool_call?.tool !== 'ask_gemini') throw Object.assign(new Error('Run has no pending ask_gemini call.'), { status: 409 });
     return replyToolCall(args.run_id, args.call_id, args.message, options);
   }
+  if (operation === 'approve') {
+    const result = resolvePendingApproval(args.run_id, args, { sessionsDir: options.sessionsDir });
+    runStateCache.delete(join(runDirectory(args.run_id, options.sessionsDir), 'state.json'));
+    return result;
+  }
+  if (operation === 'checkpoint-diff') {
+    const checkpointOid = args.checkpoint_oid || record.turn_checkpoint_oid;
+    if (!checkpointOid) throw Object.assign(new Error('Run has no recorded workspace checkpoint.'), { status: 409 });
+    const targetCwd = record.worktree_path || record.cwd;
+    if (!targetCwd) throw Object.assign(new Error('Run has no target workspace.'), { status: 409 });
+    const diffRes = diffWorkspaceCheckpoint(targetCwd, checkpointOid, { env: options.env || process.env });
+    return {
+      ok: true,
+      run_id: record.run_id,
+      checkpoint_oid: checkpointOid,
+      changed: diffRes.changed,
+      diff: diffRes.diff,
+      stat: diffRes.stat,
+      files: diffRes.files,
+      repo_root: diffRes.repo_root,
+    };
+  }
+  if (operation === 'rollback') {
+    if (['queued', 'running'].includes(record.state)) {
+      throw Object.assign(new Error('Cannot roll back while run is actively executing; interrupt it first.'), { status: 409 });
+    }
+    const checkpointOid = args.checkpoint_oid || record.turn_checkpoint_oid;
+    if (!checkpointOid) throw Object.assign(new Error('Run has no recorded workspace checkpoint.'), { status: 409 });
+    const targetCwd = record.worktree_path || record.cwd;
+    if (!targetCwd) throw Object.assign(new Error('Run has no target workspace.'), { status: 409 });
+    const rbRes = rollbackWorkspaceCheckpoint(targetCwd, checkpointOid, { env: options.env || process.env });
+    const stateFile = join(runDirectory(record.run_id, options.sessionsDir), 'state.json');
+    try {
+      updateRunState(stateFile, (latest) => ({
+        ...latest,
+        rolled_back_to: checkpointOid,
+        rolled_back_at: new Date().toISOString(),
+      }), { sessionsDir: options.sessionsDir });
+      runStateCache.delete(stateFile);
+    } catch { /* Best-effort metadata persistence after successful rollback. */ }
+    return {
+      ok: true,
+      run_id: record.run_id,
+      rolled_back_to: checkpointOid,
+      restored_files: rbRes.restored_files,
+      removed_files: rbRes.removed_files,
+    };
+  }
+  if (operation === 'retry') {
+    if (isLiveActiveState(record.state)) {
+      throw Object.assign(new Error('Run is still active; interrupt it before retrying.'), { status: 409 });
+    }
+    if (!RETRYABLE_STATES.has(record.state)) {
+      throw Object.assign(new Error(`Run in state '${record.state}' cannot be retried; only failed, interrupted, cancelled, or stopped runs can be retried.`), { status: 409 });
+    }
+    if (typeof record.goal !== 'string' || !record.goal.trim()) {
+      throw Object.assign(new Error('Run has no recorded goal to retry.'), { status: 409 });
+    }
+    const targetCwd = record.source_cwd || record.cwd;
+    if (!targetCwd) throw Object.assign(new Error('Run has no recorded workspace directory.'), { status: 409 });
+    const overrideModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+    const overrideTier = typeof args.tier === 'string' && args.tier.trim() ? args.tier.trim() : undefined;
+    const overrideEffort = typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim() ? args.reasoning_effort.trim() : undefined;
+    const retryArgs = {
+      goal: record.goal,
+      cwd: targetCwd,
+      workspace: record.worktree_path ? 'share' : 'inherit',
+      access: record.access || (record.sandbox === 'read-only' ? 'inspect' : 'change'),
+      background: true,
+      fresh: true,
+      ...(record.title ? { title: record.title } : {}),
+      ...(record.host_conversation_id || options.conversationId ? { host_conversation_id: record.host_conversation_id || options.conversationId } : {}),
+      ...(record.verify_cmd ? { verify_cmd: record.verify_cmd } : {}),
+      ...(Array.isArray(record.owned_paths) && record.owned_paths.length ? { owned_paths: record.owned_paths } : {}),
+      ...(Number.isFinite(record.execution_timeout_sec) && record.execution_timeout_sec > 0 ? { timeout_sec: record.execution_timeout_sec } : {}),
+      ...(overrideModel ? { model: overrideModel } : (record.model ? { model: record.model } : {})),
+      ...(!overrideModel && record.cli ? { cli: record.cli } : {}),
+      ...(overrideTier ? { tier: overrideTier } : (record.tier ? { tier: record.tier } : {})),
+      ...(overrideEffort ? { reasoning_effort: overrideEffort } : (record.applied_effort ? { reasoning_effort: record.applied_effort } : {})),
+    };
+    const dispatch = options.dispatchRunImpl || dispatchRun;
+    const launched = await dispatch(retryArgs, {
+      configPath: options.configPath,
+      sessionsDir: options.sessionsDir,
+      magpieConfigDir: options.magpieConfigDir,
+      probeTimeoutMs: options.probeTimeoutMs,
+      env: options.env || process.env,
+      returnRecord: true,
+    });
+    return {
+      ok: true,
+      retried_from: record.run_id,
+      run_id: launched.run_id,
+      run: runSummary(launched, true),
+    };
+  }
   if (operation === 'steer') return steerRun(args.run_id, args.message, options);
   return interruptRun(args.run_id, options);
 }
@@ -599,6 +749,27 @@ export const LIVE_OPERATIONS = {
   reply: { properties: {
     run_id: RUN_ID, call_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,200}$' }, message: STRING,
   }, required: ['run_id', 'call_id', 'message'] },
+  approve: { properties: {
+    run_id: RUN_ID,
+    approval_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+    decision: { type: 'string', enum: [...VALID_APPROVAL_DECISIONS] },
+    pattern: STRING,
+    feedback: STRING,
+  }, required: ['run_id', 'decision'] },
+  'checkpoint-diff': { properties: {
+    run_id: RUN_ID,
+    checkpoint_oid: { type: 'string', pattern: '^[0-9a-f]{7,64}$' },
+  }, required: ['run_id'] },
+  rollback: { properties: {
+    run_id: RUN_ID,
+    checkpoint_oid: { type: 'string', pattern: '^[0-9a-f]{7,64}$' },
+  }, required: ['run_id'] },
+  retry: { properties: {
+    run_id: RUN_ID,
+    model: STRING,
+    tier: STRING,
+    reasoning_effort: STRING,
+  }, required: ['run_id'] },
   open: { properties: { run_id: RUN_ID, ...SCOPE } },
 };
 

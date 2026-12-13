@@ -11,9 +11,93 @@ import {
   readAppServerState, readServerTurn, terminalTurn, SANDBOX_TYPES, SWARM_DEVELOPER_INSTRUCTIONS, TERMINAL_INTERRUPT_ERR, textInput,
 } from './app-server-client.mjs';
 import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs';
-import { configuredStallLimits, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { configuredStallLimits, getApprovalPolicy, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { evaluateApproval, readApprovalAllowlist, readApprovalDecision } from '../../core/approval-gate.mjs';
+import { parseStructuredDiff } from './worktree-api.mjs';
+import { randomUUID } from 'node:crypto';
 
 export { TurnInterrupted };
+
+const MAX_LIVE_DIFF_BYTES = 64 * 1024;
+const MAX_LIVE_DIFF_FILES = 200;
+
+function boundUtf8(text, maxBytes = MAX_LIVE_DIFF_BYTES) {
+  if (typeof text !== 'string' || !text) return { text: '', truncated: false };
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  // Back off from any UTF-8 continuation bytes so we never slice mid-character.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+function parsePlainUnifiedFiles(diffText) {
+  const files = [];
+  let current = null;
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith('--- ')) {
+      if (current) files.push(current);
+      const oldPath = line.slice(4).trim().replace(/^a\//, '').replace(/\t.*$/, '');
+      current = { path: oldPath === '/dev/null' ? '' : oldPath, status: oldPath === '/dev/null' ? 'added' : 'modified', added: 0, removed: 0 };
+    } else if (line.startsWith('+++ ') && current) {
+      const newPath = line.slice(4).trim().replace(/^b\//, '').replace(/\t.*$/, '');
+      if (newPath === '/dev/null') current.status = 'deleted';
+      else if (newPath) current.path = newPath;
+    } else if (current) {
+      if (line.startsWith('+') && !line.startsWith('+++ ')) current.added += 1;
+      else if (line.startsWith('-') && !line.startsWith('--- ')) current.removed += 1;
+    }
+  }
+  if (current) files.push(current);
+  return files.filter((entry) => entry.path);
+}
+
+/**
+ * Parse a `turn/diff/updated` payload into a bounded `progress.live_diff` snapshot
+ * capped to 64 KB raw preview and 200 file entries.
+ */
+export function parseLiveDiffSnapshot(params = /** @type {Record<string, any>} */ ({}), { maxBytes = MAX_LIVE_DIFF_BYTES, now = Date.now() } = /** @type {Record<string, any>} */ ({})) {
+  const rawDiff = typeof params?.diff === 'string'
+    ? params.diff
+    : (typeof params?.patch === 'string' ? params.patch : '');
+  let files = [];
+  if (rawDiff.trim()) {
+    const structured = parseStructuredDiff(rawDiff, { maxPatchBytes: 4096 });
+    if (structured.length) {
+      files = structured.slice(0, MAX_LIVE_DIFF_FILES).map((entry) => ({
+        path: entry.path,
+        status: entry.status || 'modified',
+        added: Number(entry.added) || 0,
+        removed: Number(entry.removed) || 0,
+      }));
+    } else {
+      files = parsePlainUnifiedFiles(rawDiff).slice(0, MAX_LIVE_DIFF_FILES);
+    }
+  } else if (Array.isArray(params?.files)) {
+    files = params.files
+      .filter((entry) => entry && typeof entry.path === 'string' && entry.path.trim())
+      .slice(0, MAX_LIVE_DIFF_FILES)
+      .map((entry) => ({
+        path: entry.path.trim(),
+        status: typeof entry.status === 'string' && entry.status ? entry.status : 'modified',
+        added: Number.isFinite(Number(entry.added)) ? Math.max(0, Math.trunc(Number(entry.added))) : 0,
+        removed: Number.isFinite(Number(entry.removed)) ? Math.max(0, Math.trunc(Number(entry.removed))) : 0,
+      }));
+  }
+
+  const bounded = boundUtf8(rawDiff, maxBytes);
+  const total_added = files.reduce((sum, entry) => sum + entry.added, 0);
+  const total_removed = files.reduce((sum, entry) => sum + entry.removed, 0);
+
+  return {
+    updated_at: new Date(now).toISOString(),
+    files,
+    raw_preview: bounded.text,
+    truncated: bounded.truncated,
+    total_added,
+    total_removed,
+  };
+}
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
   effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens = undefined, limits = undefined, sandboxUpgraded, interruptConfirmMs = 3000, platform = process.platform,
@@ -85,6 +169,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   const commands = new Map();
   const touched = new Set();
   const tools = new Map();
+  const pendingApprovals = new Map();
   let usage = {};
   let usageBaseline;
   let boardToolErrors = 0;
@@ -222,19 +307,22 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   };
   const pendingChanged = () => {
     const pending = tools.values().next().value;
-    if (pending && pausedAt === null) {
+    const pendingApproval = pendingApprovals.values().next().value;
+    const isPaused = Boolean(pending || pendingApproval);
+    if (isPaused && pausedAt === null) {
       pausedAt = Date.now();
       cancelTimeout?.();
       cancelTimeout = undefined;
       record.waiting_since = new Date(pausedAt).toISOString();
-    } else if (!pending && pausedAt !== null) {
+    } else if (!isPaused && pausedAt !== null) {
       finishPause();
       armTimeout();
     }
     record.pending_tool_call = pending || null;
+    record.pending_approval = pendingApproval || null;
     if (tools.size > 1) record.pending_tool_calls = [...tools.values()];
     else delete record.pending_tool_calls;
-    progress.phase = record.state = pending ? 'waiting_gemini' : 'running';
+    progress.phase = record.state = pendingApproval ? 'waiting_approval' : pending ? 'waiting_gemini' : 'running';
     save(true);
   };
   const item = (entry) => {
@@ -254,7 +342,24 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   };
 
   const onEvent = ({ method, params = /** @type {Record<string, any>} */ ({}), id, ...extra }) => {
-    if (method === 'turn/diff/updated' && id === undefined) return;
+    if (method === 'turn/diff/updated' && id === undefined) {
+      const diffThread = params.threadId ?? params.conversationId;
+      const diffTurn = params.turnId ?? params.turn?.id;
+      const threadMatches = !progress.thread_id || !diffThread || diffThread === progress.thread_id;
+      const turnMatches = !diffTurn || !progress.turn_id || diffTurn === progress.turn_id;
+      if (acceptTurn && threadMatches && turnMatches) {
+        const snapshot = parseLiveDiffSnapshot(params);
+        if (snapshot.files.length || snapshot.raw_preview) {
+          progress.live_diff = snapshot;
+          for (const entry of snapshot.files) touched.add(entry.path);
+          progress.touched_files = [...touched].slice(-50);
+          markProgress();
+          updateStallWarning();
+          save();
+        }
+      }
+      return;
+    }
     // Shared codex app-server broadcasts thread/started to all clients. Never overwrite
     // progress.thread_id from broadcasts — bind strictly from thread/start|resume RPC response.
     if (method === 'thread/started') {
@@ -369,6 +474,45 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
           })());
         } else client.reply(id, { success: false, contentItems: [{ type: 'inputText', text: 'Unsupported tool.' }] });
       } else {
+        const cfg = readJsonSafe(resolveConfigPath(configPath));
+        const gatePolicy = getApprovalPolicy(cfg);
+        const isApprovalMethod = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval';
+        if (isApprovalMethod && gatePolicy !== 'auto') {
+          const isCmd = method === 'item/commandExecution/requestApproval';
+          const paths = Array.isArray(params.changes)
+            ? params.changes.map((c) => c?.path).filter((p) => typeof p === 'string')
+            : (typeof params.path === 'string' ? [params.path] : []);
+          const operation = {
+            kind: isCmd ? 'command' : 'file_write',
+            command: isCmd ? String(params.command || params.parsedCmd || '') : '',
+            path: paths[0] || '',
+            paths,
+            ownedPaths: record.owned_paths,
+            cwd,
+            additionalPermissions: params.additionalPermissions,
+            networkApprovalContext: params.networkApprovalContext,
+            reason: params.reason,
+          };
+          const allowlist = readApprovalAllowlist({ sessionsDir, sessionId, cwd: record.source_cwd || cwd });
+          const evaluation = evaluateApproval({ policy: gatePolicy, operation, allowlist });
+          if (evaluation.action === 'require_approval') {
+            identity(params.threadId || progress.thread_id, params.turnId || progress.turn_id);
+            const cls = evaluation.classification;
+            pendingApprovals.set(id, {
+              id: `apr_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
+              kind: cls.kind,
+              summary: cls.summary,
+              command: cls.command || null,
+              path: cls.path || null,
+              risk: cls.risk,
+              reasons: cls.reasons,
+              suggested_pattern: cls.suggestedPattern,
+              created_at: new Date().toISOString(),
+            });
+            pendingChanged();
+            return;
+          }
+        }
         const approval = approvalReply(method, params, sandbox);
         if (approval) client.reply(id, approval);
         else client.reject(id);
@@ -398,15 +542,17 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         cancelTimeout = undefined;
         identity(params.threadId, eventTurn);
         tools.clear();
+        pendingApprovals.clear();
         record.state = 'running';
         record.pending_tool_call = null;
+        record.pending_approval = null;
         delete record.pending_tool_calls;
         progress.phase = terminal.status;
         save(true);
         complete(terminal);
         break;
       case 'serverRequest/resolved':
-        if (tools.delete(params.requestId)) pendingChanged();
+        if (tools.delete(params.requestId) || pendingApprovals.delete(params.requestId)) pendingChanged();
         break;
       case 'item/started':
       case 'item/completed':
@@ -522,6 +668,13 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         void interruptAndConfirm(client, params).finally(() => {
           if (!terminal) cancellationRequested = false;
         });
+      }
+      for (const [id, pending] of pendingApprovals) {
+        const decided = readApprovalDecision(directory, pending.id);
+        if (!decided) continue;
+        client.reply(id, { decision: decided.decision === 'deny' ? 'decline' : 'accept' });
+        pendingApprovals.delete(id);
+        pendingChanged();
       }
       for (const [id, pending] of tools) try {
         const reply = JSON.parse(readFileSync(toolReplyPath(directory, pending.call_id), 'utf8'));

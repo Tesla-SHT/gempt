@@ -71,6 +71,21 @@ export const SWARM_OPERATIONS = {
     },
     required: ['swarm_id', 'text'],
   },
+  add: {
+    properties: {
+      swarm_id: SWARM_ID_SCHEMA,
+      name: WORKER_NAME_SCHEMA,
+      brief: { type: 'string' },
+      role: { type: 'string', enum: ['worker', 'scout', 'narrator', 'integrator', 'verifier', 'monitor'] },
+      model: string,
+      tier: string,
+      cli: string,
+      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'] },
+      access: { type: 'string', enum: ['change', 'inspect'] },
+      reasoning_effort: string,
+    },
+    required: ['swarm_id', 'name', 'brief'],
+  },
   action: {
     properties: {
       swarm_id: SWARM_ID_SCHEMA,
@@ -144,7 +159,7 @@ export function deriveCanonicalWorkerStatus(member = {}, runRecord = null, hasDo
   else if (runState === 'interrupted') status = 'stopped';
   else if (hasDonePost || runState === 'finished'
       || (member?.implicit && memberState === 'waiting' && !member?.error && member?.finished_at)) status = 'finished';
-  else if (runState === 'waiting_gemini' || memberState === 'waiting_reply') status = 'waiting_reply';
+  else if (runState === 'waiting_gemini' || runState === 'waiting_approval' || memberState === 'waiting_reply') status = 'waiting_reply';
   else if (runState === 'queued' || runState === 'running' || memberState === 'working') status = 'working';
   else if (memberState === 'waiting') status = 'waiting';
   else if (runState === 'stopped' || memberState === 'stopped') status = 'stopped';
@@ -458,6 +473,34 @@ async function postHumanMessage(args, options) {
   }, { ...buildEngineOptions(options, sessionsDir), actor: 'human' });
 }
 
+async function addSwarmWorker(args, options) {
+  let swarmId;
+  try { swarmId = validateSwarmId(args.swarm_id); } catch (err) { throw badRequest(err.message); }
+  let workerName;
+  try { workerName = validateWorkerName(args.name); } catch (err) { throw badRequest(err.message); }
+  const brief = String(args.brief || '').trim();
+  if (!brief) throw badRequest('Worker brief must be non-empty.');
+  const sessionsDir = resolveSessions(options);
+  const roots = workspaceScope(options);
+  const overview = await assertExistingScopedSwarm(swarmId, sessionsDir, roots);
+  const engineOpts = buildEngineOptions(options, sessionsDir);
+  return handleSwarmAction({
+    action: 'add',
+    swarm_id: swarmId,
+    name: workerName,
+    brief,
+    ...(args.role ? { role: args.role } : {}),
+    ...(args.model ? { model: args.model } : {}),
+    ...(args.tier ? { tier: args.tier } : {}),
+    ...(args.cli ? { cli: args.cli } : {}),
+    ...(args.workspace ? { workspace: args.workspace } : {}),
+    ...(args.access ? { access: args.access } : {}),
+    ...(args.reasoning_effort ? { reasoning_effort: args.reasoning_effort } : {}),
+    ...(overview.swarm?.cwd ? { cwd: overview.swarm.cwd } : {}),
+    ...(overview.swarm?.host_conversation_id ? { host_conversation_id: overview.swarm.host_conversation_id } : {}),
+  }, engineOpts);
+}
+
 async function performSwarmAction(args, options) {
   let swarmId;
   try { swarmId = validateSwarmId(args.swarm_id); } catch (err) { throw badRequest(err.message); }
@@ -533,6 +576,7 @@ export async function runSwarmOperation(operation, args, options = {}) {
   if (operation === 'frame') return getFrame(args, options);
   if (operation === 'feedback') return relayFeedback(args, options);
   if (operation === 'post') return postHumanMessage(args, options);
+  if (operation === 'add') return addSwarmWorker(args, options);
   return performSwarmAction(args, options);
 }
 
@@ -781,7 +825,9 @@ async function hybridSnapshot(native, context, args, options, includeActiveCount
     emit('finish', record.finished_at, `${run.state}${run.error || run.last_message ? ': ' + (run.error || run.last_message) : ''}`);
     if (host && !attachment) runEdges.push({ from: name, to: host, count: 1, direct: 1, viaAll: 0 });
     const since = timeMs(record.progress?.updated_at || record.started_at || record.created_at);
-    if (run.state === 'waiting_gemini') runAttention.push({ kind: 'waiting_gemini', agent: name,
+    if (run.state === 'waiting_approval') runAttention.push({ kind: 'waiting_approval', agent: name,
+      text: run.pending_approval?.summary || 'External run is waiting for approval.', run_id: run.run_id, origin: 'gempt' });
+    else if (run.state === 'waiting_gemini') runAttention.push({ kind: 'waiting_gemini', agent: name,
       text: run.pending_tool_call?.name || 'External run is waiting for Gemini.', run_id: run.run_id, origin: 'gempt' });
     else if (['failed', 'timed_out', 'outcome_unknown'].includes(run.state)) runAttention.push({ kind: 'error',
       agent: name, text: run.error || run.state, run_id: run.run_id, origin: 'gempt' });
@@ -1014,7 +1060,7 @@ function membersFor(snapshot, env) {
     }
     const fields = runFields(run, record, worker);
     const state = worker.state === 'killed' ? 'killed'
-      : run?.state === 'waiting_gemini' ? 'waiting_reply'
+      : (run?.state === 'waiting_gemini' || run?.state === 'waiting_approval') ? 'waiting_reply'
         : run?.state === 'finished' ? 'waiting'
           : ['failed', 'timed_out', 'outcome_unknown', 'cancelled'].includes(run?.state) ? 'stopped'
             : ['queued', 'running'].includes(run?.state) ? 'working' : worker.state;

@@ -3,6 +3,7 @@ import { routeBoardDeliveries } from '../../core/swarm-engine.mjs';
 import { shutdownExecPool, warmExecPool } from '../../core/exec-pool.mjs';
 import { reapDeadLocalRuns } from '../../core/reaper.mjs';
 import { closeRunStoreCache } from '../../core/run-store.mjs';
+import { createSseHub } from '../../core/live-events.mjs';
 /**
  * Local HTTP page service for the GemPT Magpie Page Plugin.
  *
@@ -32,6 +33,24 @@ import { readPageAsset } from './page-assets.mjs';
 
 export const DEFAULT_PORT = 3498;
 const MAX_POST_BYTES = 8192;
+export const MAX_LARGE_POST_BYTES = 262144;
+
+const LARGE_POST_PATHS = new Set([
+  '/api/live/reply',
+  '/api/live/steer',
+  '/api/live/approve',
+  '/api/live/retry',
+  '/api/live/rollback',
+  '/api/swarm/post',
+  '/api/swarm/add',
+]);
+
+export function maxPostBytesForPath(pathname) {
+  if (LARGE_POST_PATHS.has(pathname)) return MAX_LARGE_POST_BYTES;
+  if (pathname.startsWith('/api/worktree/')) return MAX_LARGE_POST_BYTES;
+  if (/^\/api\/runs\/[^/]+\/worktree-(?:apply|discard)$/.test(pathname)) return MAX_LARGE_POST_BYTES;
+  return MAX_POST_BYTES;
+}
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const THIS_FILE = fileURLToPath(import.meta.url);
@@ -60,16 +79,22 @@ function readJsonBody(req, maxBytes = MAX_POST_BYTES) {
   return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        rejectBody(Object.assign(new Error('Request body too large'), { status: 413 }));
-        req.destroy();
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        rejectBody(Object.assign(new Error('Request body too large'), { status: 413, closeConnection: true }));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString('utf-8').trim();
       if (!raw) {
         resolveBody({});
@@ -81,7 +106,11 @@ function readJsonBody(req, maxBytes = MAX_POST_BYTES) {
         rejectBody(Object.assign(new Error('Invalid JSON payload'), { status: 400 }));
       }
     });
-    req.on('error', rejectBody);
+    req.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      rejectBody(error);
+    });
   });
 }
 
@@ -124,11 +153,13 @@ export async function startServer({
   manageAppServer,
   appServerOptions,
   reaperIntervalMs,
+  sseOptions,
 } = {}) {
   const KEY = randomBytes(24).toString('base64url');
   const IPC_TOKEN = randomBytes(24).toString('base64url');
   const proxyToken = loadOrCreateProxyToken(configPath);
   const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
+  const sseHub = createSseHub({ sessionsDir: resolvedSessionsDir, ...(sseOptions || {}) });
   const threadCacheKeys = createThreadCacheKeys({ sessionsDir: resolvedSessionsDir });
   let proxyTarget = resolveProxyTarget(readJsonSafe(resolveConfigPath(configPath)) || {});
   const INSTANCE_ID = randomBytes(16).toString('hex');
@@ -285,16 +316,15 @@ export async function startServer({
     res.writeHead(status, headers);
     res.end(req.method === 'HEAD' ? undefined : data);
   };
-  const keyOK = (req) => {
-    const got = Buffer.from(String(req.headers['x-gempt-key'] || ''));
-    const want = Buffer.from(KEY);
+  const tokenMatches = (candidate, expected) => {
+    const got = Buffer.from(String(candidate || ''));
+    const want = Buffer.from(expected);
     return got.length === want.length && timingSafeEqual(got, want);
   };
-  const ipcOK = (req) => {
-    const got = Buffer.from(String(req.headers['x-gempt-ipc-token'] || ''));
-    const want = Buffer.from(IPC_TOKEN);
-    return got.length === want.length && timingSafeEqual(got, want);
-  };
+  const keyOK = (req) => tokenMatches(req.headers['x-gempt-key'], KEY);
+  const sseKeyOK = (req, url) => keyOK(req)
+    || tokenMatches(url.searchParams.get('key') || url.searchParams.get('gempt_key'), KEY);
+  const ipcOK = (req) => tokenMatches(req.headers['x-gempt-ipc-token'], IPC_TOKEN);
 
   const server = createServer({ requestTimeout: 0, headersTimeout: 60_000 }, async (req, res) => {
     if (!hostAllowed(req)) {
@@ -382,12 +412,30 @@ export async function startServer({
       }
 
       const rawPath = (req.url || '/').split('?', 1)[0];
+      if (pathname === '/api/live/events' || pathname === '/api/swarm/events') {
+        if (req.method !== 'GET') return send(req, res, 405, { error: 'method not allowed' });
+        if (!sseKeyOK(req, url)) return send(req, res, 401, { error: 'unauthorized: send the x-gempt-key header' });
+        sseHub.handleRequest(req, res, {
+          channel: pathname === '/api/swarm/events' ? 'swarm' : 'live',
+          url,
+          extraHeaders: corsHeaders(req),
+        });
+        return;
+      }
       if (pathname === '/api/swarm' || pathname.startsWith('/api/') || /^\/api\/(requests|sessions)(?:\/|$)/.test(rawPath)) {
         if (!keyOK(req)) return send(req, res, 401, { error: 'unauthorized: send the x-gempt-key header' });
         const result = await dispatchPageApi({
-          method: req.method, url, rawPath, readBody: () => readJsonBody(req),
+          method: req.method, url, rawPath, readBody: () => readJsonBody(req, maxPostBytesForPath(pathname)),
           opaqueOrigin: normalizedOrigin(req) === 'null',
         }, pageOptions());
+        if (req.method === 'POST' && result.status >= 200 && result.status < 400) {
+          if (pathname.startsWith('/api/live/') || pathname.startsWith('/api/worktree/')
+              || /^\/api\/runs\/[^/]+\/(?:interrupt|worktree-apply|worktree-discard)$/.test(pathname)) {
+            sseHub.notifyLive('runs', result.body?.run_id || null);
+          } else if (pathname.startsWith('/api/swarm/')) {
+            sseHub.notifySwarm(result.body?.swarm_id || null);
+          }
+        }
         return send(req, res, result.status, result.body, result.type);
       }
 
@@ -426,7 +474,16 @@ export async function startServer({
         res.destroy();
         return;
       }
-      return send(req, res, err.status || 500, { error: String(err?.message || err) });
+      return send(
+        req,
+        res,
+        err.status || 500,
+        { error: String(err?.message || err) },
+        undefined,
+        true,
+        undefined,
+        err.closeConnection ? { connection: 'close' } : undefined,
+      );
     }
   });
   server.setTimeout(0);
@@ -544,8 +601,10 @@ export async function startServer({
       reused,
       server,
       get appServer() { return appServer; },
+      get sseHub() { return sseHub; },
       async close() {
         closed = true;
+        sseHub.close();
         stopMonitor?.();
         if (reaperTimer) {
           clearInterval(reaperTimer);

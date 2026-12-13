@@ -1,10 +1,31 @@
 import { isInterruptedError } from '../../core/run-pipeline.mjs';
+import { createWorkspaceCheckpoint } from '../../core/checkpoints.mjs';
 import { createExecutionTools } from './tools.mjs';
 import { ACTIVE_STATES, cascadeChildRuns, interruptRun, readRun, runDirectory, runCancelRequested, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
-import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { closeSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lockStaleMsForBudget, withLock } from '../../core/state.mjs';
+
+export function captureTurnCheckpoint(cwd, env = process.env) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return { ok: false, skipped: true };
+  try {
+    const checkpoint = createWorkspaceCheckpoint(cwd, { env });
+    if (checkpoint?.ok && checkpoint.oid) {
+      return {
+        ok: true,
+        oid: checkpoint.oid,
+        tree_oid: checkpoint.tree_oid,
+        created_at: checkpoint.created_at,
+      };
+    }
+    return { ok: false, skipped: true };
+  } catch (error) {
+    // Fail-open when cwd is not a Git repository or checkpointing is unavailable.
+    return { ok: false, skipped: true, reason: String(error?.message || error) };
+  }
+}
 
 let diagnosticFd;
 let packet;
@@ -18,7 +39,7 @@ function terminalRecord(latest, outcome) {
     ...(Number.isInteger(outcome.result.board_tool_errors) && outcome.result.board_tool_errors > 0
       ? { board_tool_errors: outcome.result.board_tool_errors } : {}),
   } : {};
-  const finished = { ...latest, ...outcome, ...board, pending_tool_call: null, waiting_since: null, finished_at: new Date().toISOString() };
+  const finished = { ...latest, ...outcome, ...board, pending_tool_call: null, pending_approval: null, waiting_since: null, finished_at: new Date().toISOString() };
   if (outcome.state === 'finished') delete finished.error;
   if (!outcome.remote_turn_unconfirmed) {
     delete finished.remote_turn_unconfirmed;
@@ -53,8 +74,6 @@ function fatal(error, origin) {
   }
   process.exit(1);
 }
-process.on('uncaughtException', fatal);
-process.on('unhandledRejection', (reason) => fatal(reason, 'unhandledRejection'));
 
 function syncProcessEnv(nextEnv) {
   if (!nextEnv || typeof nextEnv !== 'object') return;
@@ -111,6 +130,17 @@ async function runWorkerPacket(activePacket) {
     }, { attempts: 80, delayMs: 25 });
     if (started) {
       if (runCancelRequested(file)) throw new TurnInterrupted();
+      const effectiveAccess = args?.access || record.access;
+      const effectiveSandbox = args?.sandbox || record.sandbox;
+      if (effectiveAccess === 'change' && effectiveSandbox !== 'read-only') {
+        const checkpointCwd = args?.cwd || record.worktree_path || record.cwd;
+        const cp = captureTurnCheckpoint(checkpointCwd, process.env);
+        if (cp.ok && cp.oid) {
+          running.turn_checkpoint_oid = cp.oid;
+          running.turn_checkpoint_at = cp.created_at;
+          saveRun(file, { ...readRun(record.run_id, host.sessionsDir), turn_checkpoint_oid: cp.oid, turn_checkpoint_at: cp.created_at });
+        }
+      }
       const tools = createExecutionTools({
         ...host,
         env: process.env,
@@ -165,42 +195,55 @@ async function runWorkerPacket(activePacket) {
   }
 }
 
-if (process.argv.includes('--pool-worker')) {
-  let jobStarted = false;
-  const idleTtlMs = Math.max(1000, Number(process.env.GEMPT_EXEC_POOL_IDLE_TTL_MS) || 120_000);
-  const idleTimer = setTimeout(() => {
-    if (!jobStarted) process.exit(0);
-  }, idleTtlMs);
-  process.on('disconnect', () => {
-    if (!jobStarted) process.exit(0);
-  });
-  const runMsg = await new Promise((resolveRun) => {
-    const onMessage = (msg) => {
-      if (msg?.type === 'run' && msg.packet && !jobStarted) {
-        jobStarted = true;
-        clearTimeout(idleTimer);
-        process.off('message', onMessage);
-        resolveRun(msg);
-      }
-    };
-    process.on('message', onMessage);
-    process.send?.({ type: 'ready', pid: process.pid });
-  });
-  syncProcessEnv(runMsg.env || {});
-  packet = runMsg.packet;
-  process.send?.({ type: 'accepted', pid: process.pid });
-  await runWorkerPacket(packet);
-  process.exit(process.exitCode ?? 0);
-} else {
-  const packetPath = process.argv[2] === '--packet' && process.argv[3];
-  if (packetPath) {
-    diagnosticFd = openSync(join(dirname(packetPath), 'worker.stderr.log'), 'a', 0o600);
-    packet = JSON.parse(readFileSync(packetPath, 'utf8'));
-    unlinkSync(packetPath);
-  } else {
-    const chunks = [];
-    for await (const chunk of process.stdin) chunks.push(chunk);
-    packet = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
   }
-  await runWorkerPacket(packet);
+}
+
+if (isDirectEntry()) {
+  process.on('uncaughtException', fatal);
+  process.on('unhandledRejection', (reason) => fatal(reason, 'unhandledRejection'));
+  if (process.argv.includes('--pool-worker')) {
+    let jobStarted = false;
+    const idleTtlMs = Math.max(1000, Number(process.env.GEMPT_EXEC_POOL_IDLE_TTL_MS) || 120_000);
+    const idleTimer = setTimeout(() => {
+      if (!jobStarted) process.exit(0);
+    }, idleTtlMs);
+    process.on('disconnect', () => {
+      if (!jobStarted) process.exit(0);
+    });
+    const runMsg = await new Promise((resolveRun) => {
+      const onMessage = (msg) => {
+        if (msg?.type === 'run' && msg.packet && !jobStarted) {
+          jobStarted = true;
+          clearTimeout(idleTimer);
+          process.off('message', onMessage);
+          resolveRun(msg);
+        }
+      };
+      process.on('message', onMessage);
+      process.send?.({ type: 'ready', pid: process.pid });
+    });
+    syncProcessEnv(runMsg.env || {});
+    packet = runMsg.packet;
+    process.send?.({ type: 'accepted', pid: process.pid });
+    await runWorkerPacket(packet);
+    process.exit(process.exitCode ?? 0);
+  } else {
+    const packetPath = process.argv[2] === '--packet' && process.argv[3];
+    if (packetPath) {
+      diagnosticFd = openSync(join(dirname(packetPath), 'worker.stderr.log'), 'a', 0o600);
+      packet = JSON.parse(readFileSync(packetPath, 'utf8'));
+      unlinkSync(packetPath);
+    } else {
+      const chunks = [];
+      for await (const chunk of process.stdin) chunks.push(chunk);
+      packet = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    }
+    await runWorkerPacket(packet);
+  }
 }

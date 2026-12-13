@@ -19,11 +19,65 @@ import {
   updateSettings,
 } from './backend.mjs';
 
-import { LIVE_OPERATIONS, runLiveOperation } from '../../core/live-service.mjs';
-import { interruptRun } from '../../core/runs.mjs';
+import { LIVE_OPERATIONS, readRunCached, runLiveOperation } from '../../core/live-service.mjs';
+import { interruptRun, stateEntries } from '../../core/runs.mjs';
+import { resolvePath, withinPath } from '../../core/state.mjs';
 import { SWARM_OPERATIONS, runSwarmOperation } from '../../core/swarm-service.mjs';
 import { installAgy } from '../../core/agy-install.mjs';
 import { loadWorktreeHandlers } from './worktree-api.mjs';
+
+function parseScopeList(value) {
+  if (Array.isArray(value)) {
+    const cleaned = value.filter((item) => typeof item === 'string' && item.trim()).map((item) => resolvePath(item.trim()));
+    return cleaned.length ? cleaned : null;
+  }
+  if (typeof value === 'string' && value.trim()) return [resolvePath(value.trim())];
+  return null;
+}
+
+function effectiveWorktreeScope(requestedScope, options) {
+  const serverRoots = parseScopeList(options.workspaceScope ?? options.workspaceRoots ?? (options.root ? [options.root] : null));
+  const reqRoots = parseScopeList(requestedScope);
+  if (!serverRoots) return reqRoots;
+  if (!reqRoots) return serverRoots;
+  // Never allow client-supplied workspaceScope to widen beyond server workspace roots.
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const narrowed = reqRoots.filter((cand) => serverRoots.some((root) => withinPath(fold(cand), fold(root))));
+  return narrowed.length ? narrowed : serverRoots;
+}
+
+function resolveWorktreeRunId({ run_id, worktree_path }, sessionsDir) {
+  if (typeof run_id === 'string' && run_id.trim()) return { id: run_id.trim(), missing: false };
+  if (typeof worktree_path === 'string' && worktree_path.trim()) {
+    const target = resolvePath(worktree_path.trim());
+    const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    for (const entry of stateEntries(sessionsDir)) {
+      try {
+        const record = readRunCached(entry.id, sessionsDir, { stat: entry.stat, readonly: true });
+        if (record?.worktree_path && fold(resolvePath(record.worktree_path)) === fold(target)) {
+          return { id: record.run_id, missing: false };
+        }
+      } catch { /* Skip unreadable entries. */ }
+    }
+    return { id: null, missing: true };
+  }
+  return { id: null, missing: false };
+}
+
+function parseWorktreeDiffQuery(searchParams) {
+  const opts = /** @type {Record<string, any>} */ ({});
+  const file = searchParams.get('file');
+  if (file) opts.file = file;
+  const files = searchParams.getAll('files').flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean);
+  if (files.length) opts.files = files;
+  const offset = searchParams.get('offset');
+  if (offset !== null && offset !== '') opts.offset = Number(offset);
+  const limit = searchParams.get('limit');
+  if (limit !== null && limit !== '') opts.limit = Number(limit);
+  const maxPatchBytes = searchParams.get('maxPatchBytes');
+  if (maxPatchBytes !== null && maxPatchBytes !== '') opts.maxPatchBytes = Number(maxPatchBytes);
+  return opts;
+}
 
 export async function dispatchPageApi({ method, url, rawPath = url.pathname, readBody, opaqueOrigin, sidecarWriteAuthorized }, options) {
   const pathname = url.pathname;
@@ -48,19 +102,84 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     const result = await getDispatchActivity(kind, id, sessionsDir, magpieConfigDir, configPath);
     return result ? reply(200, result) : reply(404, { error: 'not found' });
   }
-  const worktreeRoute = /^\/api\/runs\/([^/]+)\/(worktree-diff|worktree-apply)$/.exec(rawPath);
+  const worktreeRoute = /^\/api\/runs\/([^/]+)\/(worktree-diff|worktree-apply|worktree-discard)$/.exec(rawPath);
   if (worktreeRoute) {
     const [, id, action] = worktreeRoute;
     const expectedMethod = action === 'worktree-diff' ? 'GET' : 'POST';
     if (method !== expectedMethod) return reply(405, { error: 'method not allowed' });
     if (method === 'POST' && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
-    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env });
-    const result = action === 'worktree-diff' ? await handlers.diff(id) : await handlers.apply(id, await readBody());
+    const body = method === 'POST' ? await readBody() : null;
+    const scope = effectiveWorktreeScope(
+      method === 'POST' ? body?.workspaceScope : url.searchParams.get('workspaceScope'),
+      options,
+    );
+    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
+    let result;
+    if (action === 'worktree-diff') {
+      result = await handlers.diff(id, parseWorktreeDiffQuery(url.searchParams));
+    } else if (action === 'worktree-apply') {
+      result = await handlers.apply(id, {
+        ...(body && typeof body === 'object' ? body : {}),
+        check: body?.check === true,
+        files: body?.files,
+        threeWay: body?.threeWay === true,
+        exportBranch: body?.exportBranch,
+      });
+    } else {
+      result = await handlers.discard(id, {
+        ...(body && typeof body === 'object' ? body : {}),
+        allowActive: body?.allowActive === true || body?.force === true,
+      });
+    }
     return reply(result.status, result.body);
   }
-  const live = /^\/api\/live\/(runs|stream|steer|interrupt|reply)$/.exec(pathname)?.[1];
+  const unifiedWorktree = /^\/api\/worktree\/(diff|apply|discard)$/.exec(pathname)?.[1];
+  if (unifiedWorktree) {
+    const expectedMethod = unifiedWorktree === 'diff' ? 'GET' : 'POST';
+    if (method !== expectedMethod) return reply(405, { error: 'method not allowed' });
+    if (method === 'POST' && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
+    const body = method === 'POST' ? await readBody() : null;
+    const lookup = method === 'GET'
+      ? { run_id: url.searchParams.get('run_id'), worktree_path: url.searchParams.get('worktree_path') }
+      : { run_id: body?.run_id, worktree_path: body?.worktree_path };
+    const resolved = resolveWorktreeRunId(lookup, sessionsDir);
+    if (!resolved.id) {
+      return reply(
+        resolved.missing ? 404 : 400,
+        { ok: false, error: resolved.missing ? 'No run found for worktree_path.' : 'run_id or worktree_path is required.', code: resolved.missing ? 'worktree_not_found' : 'invalid_run_id' },
+      );
+    }
+    const scope = effectiveWorktreeScope(
+      method === 'POST' ? body?.workspaceScope : url.searchParams.get('workspaceScope'),
+      options,
+    );
+    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
+    let result;
+    if (unifiedWorktree === 'diff') {
+      result = await handlers.diff(resolved.id, parseWorktreeDiffQuery(url.searchParams));
+    } else if (unifiedWorktree === 'apply') {
+      result = await handlers.apply(resolved.id, {
+        ...(body && typeof body === 'object' ? body : {}),
+        check: body?.check === true,
+        files: body?.files,
+        threeWay: body?.threeWay === true,
+        exportBranch: body?.exportBranch,
+      });
+    } else {
+      result = await handlers.discard(resolved.id, {
+        ...(body && typeof body === 'object' ? body : {}),
+        allowActive: body?.allowActive === true || body?.force === true,
+      });
+    }
+    return reply(result.status, result.body);
+  }
+  if (pathname === '/api/live/events' || pathname === '/api/swarm/events') {
+    if (method !== 'GET') return reply(405, { error: 'method not allowed' });
+    return reply(200, { ok: true, sse: false, channel: pathname === '/api/swarm/events' ? 'swarm' : 'live', ts: Date.now() });
+  }
+  const live = /^\/api\/live\/(runs|stream|checkpoint-diff|steer|interrupt|reply|approve|rollback|retry)$/.exec(pathname)?.[1];
   if (live) {
-    const read = live === 'runs' || live === 'stream';
+    const read = live === 'runs' || live === 'stream' || live === 'checkpoint-diff';
     if (method !== (read ? 'GET' : 'POST')) return reply(405, { error: 'method not allowed' });
     if (!read && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     const args = read ? Object.fromEntries([...url.searchParams].map(([key, value]) => {
@@ -76,9 +195,9 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     return reply(200, data);
   }
   const swarmOp = pathname === '/api/swarm' ? 'snapshot' : pathname === '/api/frame' ? 'frame'
-    : /^\/api\/swarm\/(list|overview|board|post|action|raw|snapshot|messages|frame|feedback)$/.exec(pathname)?.[1];
+    : /^\/api\/swarm\/(list|overview|board|post|add|action|raw|snapshot|messages|frame|feedback)$/.exec(pathname)?.[1];
   if (swarmOp) {
-    const read = !['post', 'action', 'feedback'].includes(swarmOp);
+    const read = !['post', 'add', 'action', 'feedback'].includes(swarmOp);
     if (method !== (read ? 'GET' : 'POST')) return reply(405, { error: 'method not allowed' });
     if (!read && opaqueWriteBlocked) return reply(403, { error: 'invalid origin' });
     const args = read ? Object.fromEntries([...url.searchParams].map(([key, value]) => {
@@ -108,6 +227,16 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
     if (pathname === '/api/summary') return reply(200, readRoutingSummary(options));
     if (pathname === '/api/magpie-status') {
       return reply(200, await readPageMagpieStatus({ ...options, force: url.searchParams.get('force') === '1' }));
+    }
+    if (pathname === '/api/models') {
+      const status = await readPageMagpieStatus({ ...options, force: url.searchParams.get('force') === '1' });
+      return reply(200, {
+        ok: true,
+        reachable: Boolean(status.reachable),
+        models: Array.isArray(status.models) ? status.models : [],
+        codex_models: Array.isArray(status.codex_models) ? status.codex_models : [],
+        openai_models: Array.isArray(status.openai_models) ? status.openai_models : [],
+      });
     }
     if (pathname === '/api/active-runs') return reply(200, await currentRunState(options));
     if (pathname === '/api/overview') return reply(200, await readOverview(options));

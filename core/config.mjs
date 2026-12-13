@@ -15,6 +15,8 @@ export const VALID_SANDBOXES = ['read-only', 'workspace-write', 'danger-full-acc
 export const VALID_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const EFFORT_RANK = Object.freeze(Object.fromEntries(VALID_EFFORTS.map((name, idx) => [name, idx])));
 export const VALID_FAILOVER_MODES = ['subscription_only', 'api_fallback'];
+export const VALID_APPROVAL_POLICIES = Object.freeze(['auto', 'gate_destructive', 'strict']);
+export const DEFAULT_APPROVAL_POLICY = 'auto';
 export const FEATURES = Object.freeze({ api_fallback: true });
 export const DEFAULT_MAGPIE_URL = 'http://127.0.0.1:3425';
 export const DEFAULT_MCP_EFFORT = 'medium';
@@ -171,10 +173,54 @@ export function getEconomistConfig(cfg) {
   return normalizeEconomistConfig(cfg?.economist);
 }
 
+export function normalizeApprovalPolicy(value) {
+  if (typeof value !== 'string') return null;
+  const clean = value.trim().toLowerCase();
+  return VALID_APPROVAL_POLICIES.includes(clean) ? clean : null;
+}
+
+export function getApprovalPolicy(cfg) {
+  return normalizeApprovalPolicy(cfg?.routing_policy?.approval_policy)
+    ?? normalizeApprovalPolicy(cfg?.execution?.approval_policy)
+    ?? normalizeApprovalPolicy(cfg?.approval_policy)
+    ?? DEFAULT_APPROVAL_POLICY;
+}
+
+export function editApprovalPolicy(loaded, value) {
+  const normalized = normalizeApprovalPolicy(value);
+  if (!normalized) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Invalid approval_policy. Expected one of: ${VALID_APPROVAL_POLICIES.join(', ')}.`,
+    };
+  }
+  return {
+    next: {
+      ...loaded.data,
+      routing_policy: {
+        ...(loaded.data.routing_policy && typeof loaded.data.routing_policy === 'object' ? loaded.data.routing_policy : {}),
+        approval_policy: normalized,
+      },
+    },
+    response: {
+      ok: true,
+      status: 200,
+      approval_policy: normalized,
+      config_path: loaded.path,
+    },
+  };
+}
+
+export function setApprovalPolicy(value, { configPath } = /** @type {Record<string, any>} */ ({})) {
+  return withConfigTransaction(configPath, (loaded) => editApprovalPolicy(loaded, value));
+}
+
 export function normalizeConfig(rawCfg) {
   const base = rawCfg && typeof rawCfg === 'object' && !Array.isArray(rawCfg) ? rawCfg : {};
   return {
     ...base,
+    approval_policy: getApprovalPolicy(base),
     utility: {
       ...DEFAULT_UTILITY,
       ...(base.utility && typeof base.utility === 'object' && !Array.isArray(base.utility) ? base.utility : {}),
@@ -877,7 +923,11 @@ const settingRules = {
     api_key_env: (value) => cleanText(value) && /^(?:[A-Za-z_][A-Za-z0-9_]*)?$/.test(value),
     clear_api_key: (value) => typeof value === 'boolean',
   },
-  routing_policy: { concurrency: isConcurrency, excluded_models: cleanArray },
+  routing_policy: {
+    concurrency: isConcurrency,
+    approval_policy: (value) => normalizeApprovalPolicy(value) !== null,
+    excluded_models: cleanArray,
+  },
   utility: {
     model: (value) => cleanText(value) && /^\S{1,256}$/u.test(value.trim()),
     reasoning_effort: (value) => UTILITY_EFFORTS.includes(value),
