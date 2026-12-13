@@ -101,7 +101,8 @@ export function finalizeQualityGates(record, { env = process.env, file, retryTur
   if (Array.isArray(current.owned_paths) && current.owned_paths.length) {
     let owned;
     try {
-      owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env);
+      owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env,
+        { baseline: current.owned_paths_baseline });
     } catch (error) {
       return markQualityFailure(current, 'owned_paths_violation', `Owned-path check failed: ${error.message}`);
     }

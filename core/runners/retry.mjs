@@ -1,6 +1,7 @@
 const TRANSIENT_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED']);
 const TRANSIENT_MESSAGES = [
-  /unexpected\s+eof/i,
+  /\b(?:502|503|EOF|overloaded)\b/i,
+  /concurrency(?:[ _-]+limit)?[ _-]+reached/i,
   /connection\s+lost\s+mid-reply/i,
   /socket\s+hang\s+up/i,
 ];
@@ -29,11 +30,21 @@ function statusOf(error) {
   return Number.isInteger(number) ? number : null;
 }
 
+export function authErrorStatus(error) {
+  for (const entry of errorChain(error)) {
+    const status = statusOf(entry);
+    if (status === 401 || status === 403) return status;
+    const match = /\b(401|403)\b/.exec(String(entry?.message || entry));
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
 export function isTransientTransportError(error) {
   if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return false;
   const chain = errorChain(error);
   if (chain.some((entry) => entry?.name === 'AbortError' || entry?.code === 'ABORT_ERR')) return false;
-  if (chain.some((entry) => [400, 401, 403].includes(statusOf(entry)))) return false;
+  if (authErrorStatus(error) || chain.some((entry) => statusOf(entry) === 400)) return false;
   if (chain.some((entry) => TRANSIENT_CODES.has(entry?.code))) return true;
   if (chain.some((entry) => {
     const text = `${entry?.code || ''} ${entry?.type || ''} ${entry?.message || entry || ''}`;

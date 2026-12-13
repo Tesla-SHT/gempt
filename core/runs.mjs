@@ -12,7 +12,7 @@ import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
-import { ensureShareWorktree, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
+import { ensureShareWorktree, ownedPathSettings, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
 
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { recordRunOutcome } from './run-pipeline.mjs';
@@ -752,8 +752,7 @@ export async function dispatchRun(args, {
           ...(sessionDecision ? { session_decision: sessionDecision } : {}),
           verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
           ...(args.verify_cmd ?? resumePrior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? resumePrior?.verify_cmd } : {}),
-          ...(args.owned_paths ?? resumePrior?.owned_paths ? { owned_paths: args.owned_paths ?? resumePrior?.owned_paths } : {}),
-          ...(args.owned_base_ref ?? resumePrior?.owned_base_ref ? { owned_base_ref: args.owned_base_ref ?? resumePrior?.owned_base_ref } : {}),
+          ...ownedPathSettings(args, resumePrior, worktreePath || cwd, env),
           max_verify_retries: args.max_verify_retries ?? resumePrior?.max_verify_retries ?? 1,
           verify_attempts: 0,
           ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),

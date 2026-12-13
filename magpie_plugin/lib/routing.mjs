@@ -2,6 +2,8 @@
  * Deterministic, auditable effort routing, timeout floors, and escalation hints.
  */
 
+import { authErrorStatus } from '../../core/runners/retry.mjs';
+
 export const DEFAULT_EXEC_TIMEOUT_SEC = null;
 export const EXEC_TIMEOUT_MIN_SEC = 0;
 export const EXEC_TIMEOUT_MAX_SEC = Infinity;
@@ -288,6 +290,10 @@ export function buildEscalationSuggestion({
     timedOut || errorMessage || (mode === 'exec' && (verificationStatus === 'failed' || verificationStatus === 'unverified')),
   );
   if (!needsHelp || /CODEX_(?:CONFIG_SCHEMA_MISMATCH|CONFIG_LOAD_FAILED|WINDOWS_SANDBOX_ACL_LOCKED)/.test(String(errorMessage))) return '';
+
+  const status = authErrorStatus(errorMessage);
+  if (status === 401) return 'Sign in again to Codex or your provider and check the configured API key in Magpie.';
+  if (status === 403) return 'Enable the selected model in Magpie and verify your provider account has access to it.';
 
   if (errorMessage && TRANSPORT_ERROR_RE.test(String(errorMessage))) {
     return (

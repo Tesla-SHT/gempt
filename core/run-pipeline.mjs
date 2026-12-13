@@ -1,4 +1,5 @@
 import { getSharedBreaker, isQuotaLimitError, modelBreakerKey, recordFailure, recordSuccess } from './runners/circuit-breaker.mjs';
+import { authErrorStatus } from './runners/retry.mjs';
 import { TurnInterrupted } from './runners/journal.mjs';
 
 const recordedOutcomes = new Set();
@@ -28,7 +29,8 @@ export function recordRunOutcome(runnerId, {
     }
   }
   const healthyInterruption = interrupted || isInterruptedError(error);
-  const quotaHit = Boolean(error && !healthyInterruption && isQuotaLimitError(error));
+  const runnerError = error && !healthyInterruption && !authErrorStatus(error);
+  const quotaHit = runnerError && isQuotaLimitError(error);
   const shared = sessionsDir ? getSharedBreaker(sessionsDir) : null;
   let quotaTripped = false;
   if (shared && model) {
@@ -40,10 +42,9 @@ export function recordRunOutcome(runnerId, {
       shared.recordSuccess(mKey);
     }
   }
-  // Cancellation and upstream model quota limits confirm the CLI responded; do not blame runner health on quota errors.
-  const state = error && !healthyInterruption && !quotaHit ? recordFailure(key, error) : recordSuccess(key);
+  const state = runnerError && !quotaHit ? recordFailure(key, error) : recordSuccess(key);
   if (shared) {
-    if (error && !healthyInterruption && !quotaHit) shared.recordFailure(key, error);
+    if (runnerError && !quotaHit) shared.recordFailure(key, error);
     else if (!error && shared.getState(key) !== 'closed') shared.recordSuccess(key);
   }
   return {

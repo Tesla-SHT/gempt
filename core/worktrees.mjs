@@ -196,22 +196,54 @@ function ownedPathMatches(file, pattern) {
   return value === rule || value.startsWith(`${rule}/`);
 }
 
-export function checkOwnedPaths(worktreeDir, ownedPaths, baseRef, env = process.env) {
-  const patterns = Array.isArray(ownedPaths) ? ownedPaths.filter((path) => typeof path === 'string' && path.trim()) : [];
-  if (!patterns.length) return { ok: true, violations: [] };
-  const root = gitPath(worktreeDir, '--show-toplevel', env);
-  if (!root) throw new Error(`Owned-path check requires a Git worktree: ${worktreeDir}`);
-  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], env);
-  if (changed.status !== 0) throw new Error(`Failed to inspect changed paths: ${(changed.stderr || changed.stdout).trim()}`);
+function dirtyPaths(root, env) {
   const untracked = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], env);
   if (untracked.status !== 0) throw new Error(`Failed to inspect worktree status: ${(untracked.stderr || untracked.stdout).trim()}`);
-  const files = new Set(changed.stdout.split('\0').filter(Boolean));
+  const files = new Set();
   const entries = untracked.stdout.split('\0').filter(Boolean);
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
     const status = entry.slice(0, 2), file = entry.slice(3);
     if (status.includes('R') || status.includes('C')) index++;
     if (status !== '!!') files.add(file);
+  }
+  return files;
+}
+
+function dirtyFingerprint(root, file) {
+  const stat = lstatSync(join(root, file), { throwIfNoEntry: false });
+  return stat ? `${stat.mtimeMs}:${stat.size}` : 'missing';
+}
+
+export function captureDirtyBaseline(cwd, env = process.env) {
+  const root = gitPath(cwd, '--show-toplevel', env);
+  if (!root) throw new Error(`Owned-path check requires a Git worktree: ${cwd}`);
+  return Object.fromEntries([...dirtyPaths(root, env)].map((file) => [file, dirtyFingerprint(root, file)]));
+}
+
+export function ownedPathSettings(args, prior, cwd, env) {
+  const paths = args.owned_paths ?? prior?.owned_paths;
+  const baseRef = args.owned_base_ref ?? prior?.owned_base_ref;
+  return {
+    ...(paths ? { owned_paths: paths } : {}),
+    ...(baseRef ? { owned_base_ref: baseRef } : {}),
+    ...(paths?.length ? { owned_paths_baseline: captureDirtyBaseline(cwd, env) } : {}),
+  };
+}
+
+export function checkOwnedPaths(worktreeDir, ownedPaths, baseRef, env = process.env, { baseline = null } = {}) {
+  const patterns = Array.isArray(ownedPaths) ? ownedPaths.filter((path) => typeof path === 'string' && path.trim()) : [];
+  if (!patterns.length) return { ok: true, violations: [] };
+  const root = gitPath(worktreeDir, '--show-toplevel', env);
+  if (!root) throw new Error(`Owned-path check requires a Git worktree: ${worktreeDir}`);
+  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], env);
+  if (changed.status !== 0) throw new Error(`Failed to inspect changed paths: ${(changed.stderr || changed.stdout).trim()}`);
+  const files = dirtyPaths(root, env);
+  for (const file of changed.stdout.split('\0')) if (file) files.add(file);
+  if (baseline) {
+    for (const file of files) {
+      if (Object.hasOwn(baseline, file) && baseline[file] === dirtyFingerprint(root, file)) files.delete(file);
+    }
   }
   const violations = [...files].filter((file) => !patterns.some((pattern) => ownedPathMatches(file, pattern))).sort();
   return { ok: violations.length === 0, violations };

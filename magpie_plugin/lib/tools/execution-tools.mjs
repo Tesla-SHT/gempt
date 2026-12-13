@@ -281,7 +281,7 @@ export function createExecutionTools({
                 mode: 'consult',
                 tier: resolved.tier,
                 effort,
-                errorMessage: String(err?.message || err),
+                errorMessage: err,
               });
               throw new Error(hint ? `${err.message} | ${hint}` : err.message);
             }
@@ -589,17 +589,16 @@ export function createExecutionTools({
           if (resume) return withWorkerContext(turnContent);
           const card = readWarmContext(warmScope);
           if (!priorTurns.length) return withWorkerContext([turnContent, card].filter(Boolean).join('\n\n'));
-          const history = priorTurns.flatMap((entry) => {
+          const history = priorTurns.slice(-4).flatMap((entry) => {
             if (typeof entry?.content === 'string') return [`${entry.role || 'Prior turn'}: ${entry.content}`];
             return [entry?.goal, entry?.reply ?? entry?.text].filter((text) => typeof text === 'string');
-          });
+          }).join('\n').slice(-12_000);
           const heading = sandboxUpgraded && priorSession.sandbox === 'read-only'
             ? 'Carryover from the prior read-only Codex thread (for context):'
             : 'Carryover from the prior execution thread (for context):';
-          return withWorkerContext(buildExecPrompt({ ...promptFields, context: [[heading, ...history].join('\n'), card, args.context]
+          return withWorkerContext(buildExecPrompt({ ...promptFields, context: [heading + '\n' + history, card, args.context]
             .filter(Boolean).join('\n\n') }));
         }
-        const prompt = promptForTurn(canResumeRunner);
 
         const timeoutSec = resolveExecTimeoutSec({ codex: runtime.cfg?.codex, timeoutSec: args.timeout_sec, effort });
 
@@ -651,13 +650,20 @@ export function createExecutionTools({
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
           model: targetModel, sandbox: effectiveSandbox, network_access: networkAccess });
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
-        let res;
-        try {
-          res = await executeRunPipeline(resolvedCli, () => runner.runTurn({
+        let fellBack = false;
+        function freshPrompt() {
+          if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
+          fellBack = true;
+          if (resolvedCli === 'codex') session.codex_dynamic_board_tools = explicitWorker;
+          saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), resume_fallback_fresh: true });
+          return promptForTurn(false);
+        }
+        function runTurn(resume, prompt) {
+          return runner.runTurn({
             nativeFork: nativeFork && { ...nativeFork, prompt: withWorkerContext(nativeFork.prompt) },
             useBoardMcp: Boolean(resolvedCli === 'codex' && explicitWorker && (nativeFork
-              ? !forkSourceHasDynamicBoardTools : (canResumeRunner && !priorHasDynamicBoardTools))),
-            onSessionMissing: () => promptForTurn(false),
+              ? !forkSourceHasDynamicBoardTools : (resume && !priorHasDynamicBoardTools))),
+            onSessionMissing: resume ? freshPrompt : undefined,
             async onForkMode(mode) {
               recordIdentity({ fork_mode: mode });
               if (resolvedCli === 'codex') session.codex_dynamic_board_tools = mode === 'native'
@@ -671,7 +677,7 @@ export function createExecutionTools({
             env,
             runFile: execRunFile,
             runDir: dirname(execRunFile),
-            previousRunDir: /^[a-f0-9]{32}$/.test(previousRunId) ? runDirectory(previousRunId, resolvedSessionsDir) : undefined,
+            previousRunDir: resume && /^[a-f0-9]{32}$/.test(previousRunId) ? runDirectory(previousRunId, resolvedSessionsDir) : undefined,
             sessionId,
             prompt,
             cwd: workdir,
@@ -680,8 +686,8 @@ export function createExecutionTools({
             sandbox: effectiveSandbox,
             networkAccess,
             requireExactSandbox: unrestrictedInspect || sandboxUpgraded,
-            threadId: canResumeRunner ? resumeId : undefined,
-            runnerSessionId: canResumeRunner ? resumeId : undefined,
+            threadId: resume ? resumeId : undefined,
+            runnerSessionId: resume ? resumeId : undefined,
             sandboxUpgraded,
             gatewayUrl: runtime.baseUrl,
             apiKey: runtime.apiKey,
@@ -701,7 +707,19 @@ export function createExecutionTools({
               session.sandbox = observedSandbox;
               saveSession(resolvedSessionsDir, session);
             },
-          }), { runId: args.run_id, turnId: () => session.turn_id, model: targetModel, sessionsDir: resolvedSessionsDir });
+          });
+        }
+        let res;
+        try {
+          res = await executeRunPipeline(resolvedCli, async () => {
+            try {
+              return await runTurn(canResumeRunner, promptForTurn(canResumeRunner));
+            } catch (error) {
+              if (!canResumeRunner || fellBack || error instanceof TurnInterrupted || error?.remoteTurnUnconfirmed
+                || !/no session found|session not found|thread not found/i.test(error?.message || error)) throw error;
+              return runTurn(false, freshPrompt());
+            }
+          }, { runId: args.run_id, turnId: () => session.turn_id, model: targetModel, sessionsDir: resolvedSessionsDir });
         } catch (err) {
           if (!priorSession && !session.codex_thread_id) {
             try { rmSync(sessionPath(resolvedSessionsDir, sessionId), { force: true }); } catch { /* Best effort. */ }
@@ -713,7 +731,7 @@ export function createExecutionTools({
             tier: resolved.tier,
             effort,
             timedOut: msg.toLowerCase().includes('timed out'),
-            errorMessage: msg,
+            errorMessage: err,
           });
           throw new Error(hint && !msg.includes(hint) ? `${msg} | ${hint}` : msg);
         }
@@ -791,6 +809,7 @@ export function createExecutionTools({
             auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
             route: record.session_decision ? `${record.session_decision.action}(${record.session_decision.reason})` : '',
             cold_resume: record.session_decision?.cold_resume_warning ? 'warn' : '',
+            resume_fallback: fellBack ? 'fresh' : '',
             quota_failover: quotaFailover ? `${quotaFailover.from}->${quotaFailover.to}` : '',
           },
         });
