@@ -103,9 +103,9 @@ function renderRequestAnalytics(data) {
         });
         if (pts.length) {
           const d = pts.map(([x, y], idx) => `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-          svg.append(ctx.svgEl('path', { d, fill: 'none', stroke: '#818cf8', 'stroke-width': 2.2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+          svg.append(ctx.svgEl('path', { d, fill: 'none', stroke: 'var(--chart-line, #4338ca)', 'stroke-width': 2.2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
           for (const [x, y, b, v] of pts) {
-            const c = ctx.svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 3.5, fill: '#a5b4fc', class: 'trend-bar-seg' });
+            const c = ctx.svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 3.5, fill: 'var(--chart-dot, #312e81)', class: 'trend-bar-seg' });
             const title = ctx.svgEl('title');
             title.textContent = `${b.label} · ${formatMetric(v)}`;
             c.append(title);

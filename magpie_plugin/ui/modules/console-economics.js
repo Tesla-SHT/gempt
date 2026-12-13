@@ -35,6 +35,17 @@ function fmtPct(ctx, ratio) {
   return `${(Number(ratio) * 100).toFixed(1)}%`;
 }
 
+export function fmtUsd(ctx, value) {
+  if (value == null || value === '') return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '—';
+  if (typeof ctx?.shortCost === 'function') return ctx.shortCost(num);
+  if (num === 0) return '$0.00';
+  if (Math.abs(num) >= 0.01) return `$${num.toFixed(2)}`;
+  if (Math.abs(num) >= 0.0001) return `$${num.toFixed(4)}`;
+  return num > 0 ? '<$0.0001' : `-$${Math.abs(num).toFixed(4)}`;
+}
+
 function effectiveMode(state, report) {
   const econ = report?.economist || state?.economist;
   if (econ?.enabled === false || econ?.mode === 'off') return 'off';
@@ -69,17 +80,27 @@ export function renderEconomistTelemetry(ctx, report, state) {
   const classifierFallbacks = Number(summary.classifier_fallbacks || 0);
 
   const kpiGrid = el('div', 'economist-kpis');
+  const estCostUsd = summary.est_cost_usd;
+  const estSavingsUsd = summary.est_savings_usd;
+  const baselineCostUsd = summary.total_baseline_cost_usd;
+  const hasUsd = estCostUsd != null || estSavingsUsd != null || baselineCostUsd != null;
   const kpis = [
-    [tr('路由决策数'), fmtCount(ctx, total), mode === 'shadow' ? tr('影子模式未改写执行') : tr('含 Active 与 Shadow 记录')],
-    [tr('估算节省 Token'), fmtTokens(ctx, summary.total_est_savings_tokens || 0), tr('平均节省率 {0}', fmtPct(ctx, summary.avg_savings_ratio || 0))],
-    [tr('实际缓存命中率'), fmtPct(ctx, summary.avg_cache_hit_ratio), tr('缓存 {0} · 未缓存 {1}', fmtTokens(ctx, summary.total_actual_cached_tokens || 0), fmtTokens(ctx, summary.total_actual_fresh_tokens || 0))],
-    [tr('加权成本对比'), `${fmtTokens(ctx, summary.total_chosen_cost || 0)} / ${fmtTokens(ctx, summary.total_baseline_cost || 0)}`, tr('选中成本 / 全新基线成本')],
+    [tr('路由决策数'), fmtCount(ctx, total), mode === 'shadow' ? tr('影子模式未改写执行') : tr('含 Active 与 Shadow 记录'), ''],
+    [tr('估算节省 Token'), fmtTokens(ctx, summary.total_est_savings_tokens || 0), tr('平均节省率 {0}', fmtPct(ctx, summary.avg_savings_ratio || 0)), ''],
+    [tr('实际缓存命中率'), fmtPct(ctx, summary.avg_cache_hit_ratio), tr('缓存 {0} · 未缓存 {1}', fmtTokens(ctx, summary.total_actual_cached_tokens || 0), fmtTokens(ctx, summary.total_actual_fresh_tokens || 0)), ''],
+    [
+      tr('估算节省 (USD)'),
+      hasUsd ? fmtUsd(ctx, estSavingsUsd ?? 0) : '—',
+      hasUsd ? tr('实耗 {0} / 基线 {1}', fmtUsd(ctx, estCostUsd ?? 0), fmtUsd(ctx, baselineCostUsd ?? 0)) : tr('选中成本 / 全新基线成本'),
+      hasUsd && Number(estSavingsUsd) > 0 ? 'is-savings' : '',
+    ],
+    [tr('加权成本对比'), `${fmtTokens(ctx, summary.total_chosen_cost || 0)} / ${fmtTokens(ctx, summary.total_baseline_cost || 0)}`, tr('选中成本 / 全新基线成本'), ''],
   ];
-  for (const [label, value, sub] of kpis) {
+  for (const [label, value, sub, valueMod] of kpis) {
     const tile = el('div', 'economist-kpi');
     tile.append(
       el('span', 'economist-kpi-label', label),
-      el('strong', 'economist-kpi-value', value),
+      el('strong', valueMod ? `economist-kpi-value ${valueMod}` : 'economist-kpi-value', value),
       el('span', 'economist-kpi-sub', sub),
     );
     kpiGrid.append(tile);
@@ -133,6 +154,8 @@ export function renderEconomistTelemetry(ctx, report, state) {
       ].filter(Boolean);
       left.append(dot, el('span', 'recent-text', routeParts.join(' · ')));
       const rightParts = [
+        row.est_cost_usd != null ? tr('耗 {0}', fmtUsd(ctx, row.est_cost_usd)) : '',
+        row.est_savings_usd != null && Number(row.est_savings_usd) > 0 ? tr('省 {0}', fmtUsd(ctx, row.est_savings_usd)) : '',
         tr('省 {0} ({1})', fmtTokens(ctx, row.est_savings_tokens || 0), fmtPct(ctx, row.est_savings_ratio || 0)),
         row.actual_cache_hit_ratio != null ? tr('命中 {0}', fmtPct(ctx, row.actual_cache_hit_ratio)) : '',
       ].filter(Boolean);

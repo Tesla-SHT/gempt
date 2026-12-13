@@ -25,6 +25,21 @@ export const english = {
   "确认将 worktree 变更应用到源工作区？": "Apply this worktree's changes to the source workspace?",
   "{0} 秒前": "{0}s ago", "{0} 分钟前": "{0}m ago", "{0} 小时前": "{0}h ago", "{0} 天前": "{0}d ago",
   "{0} 个文件": "{0} files", "{0} 个未跟踪文件": "{0} untracked files", "缓存命中率": "Cache hit rate",
+  "正在加载…": "Loading…",
+  "文件冲突警告": "File collision warning",
+  "检测到 {0} 个重叠文件": "{0} overlapping files detected",
+  "添加工位": "Add worker",
+  "工位名称": "Worker name",
+  "任务说明": "Task brief",
+  "试运行检查": "Dry-run check",
+  "应用变更": "Apply changes",
+  "3-way 合并": "3-way merge",
+  "导出分支": "Export branch",
+  "丢弃 Worktree": "Discard worktree",
+  "确认丢弃": "Confirm discard",
+  "冲突文件": "Conflicting files",
+  "唤醒 @{0}": "Wake @{0}",
+  "立即审批": "Review approval",
 };
 export const tr = (value, ...args) => locale() === "en" && Object.hasOwn(english, value)
   ? english[value].replace(/\{(\d+)\}/g, (_, index) => args[index] ?? "")

@@ -1289,7 +1289,7 @@ test('page server preserves custom tier model IDs through failover and forwards 
       assert.equal(unauth.status, 401);
       assert.equal(unauth.headers.get('access-control-allow-origin'), null);
     }
-    for (const path of ['/http.js', '/app.js']) {
+    for (const path of ['/app.js']) {
       const publicModule = await fetch(`${origin}${path}`, { headers: opaque });
       assert.equal(publicModule.status, 200);
       assert.equal(publicModule.headers.get('access-control-allow-origin'), 'null');

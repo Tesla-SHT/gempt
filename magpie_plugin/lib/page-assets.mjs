@@ -6,7 +6,6 @@ const assets = new Map([
   ['/index.html', [new URL('index.html', root), 'text/html; charset=utf-8']],
   ['/styles.css', [new URL('styles.css', root), 'text/css; charset=utf-8']],
   ['/app.js', [new URL('app.js', root), 'text/javascript; charset=utf-8']],
-  ['/http.js', [new URL('../ui/http.js', import.meta.url), 'text/javascript; charset=utf-8']],
 ]);
 const pending = new Map();
 

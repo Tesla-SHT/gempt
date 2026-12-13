@@ -1,9 +1,8 @@
 import { createScopeSelection, mountProfileBar } from '../form.js';
 import { mountAdvancedSettings } from '../advanced-settings.js';
 import { tr, locale, localizedFormat, errorText } from '../i18n.js';
-import {
-  EFFORT_HINTS, EFFORT_LABELS, EFFORT_NAMES, SANDBOX_HINTS, SANDBOX_NAMES,
-} from './console-constants.js';
+import { EFFORT_HINTS, EFFORT_LABELS, EFFORT_NAMES, SANDBOX_HINTS, SANDBOX_NAMES } from './console-constants.js';
+import { mountThemeControls } from '../../../mcp_app/theme.js';
 import { consolePreference } from './console-preferences.js';
 import { consoleRatio } from './console-ratio.js';
 import { consolePolicy } from './console-policy.js';
@@ -32,6 +31,7 @@ export function mountConsole(root, transport, {
     $('settings-standalone').href = transport.installPage;
     $('settings-copy-link').onclick = () => copyText(transport.installPage);
   }
+  const themeControls = mountThemeControls({ navigate });
   const scrollTarget = root;
   let visible = false;
   const pendingSettings = new Set();
@@ -263,7 +263,7 @@ export function mountConsole(root, transport, {
   const compactDollar = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const microDollar = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4 });
   const percent2 = localizedFormat(Intl.NumberFormat, { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const CHART_PALETTE = ['#a5b4fc', '#67e8f9', '#6ee7b7', '#fde047', '#f9a8d4', '#c4b5fd', '#fdba74', '#5eead4'];
+  const CHART_PALETTE = ['var(--chart-c1, #4338ca)', 'var(--chart-c2, #0e7490)', 'var(--chart-c3, #047857)', 'var(--chart-c4, #b45309)', 'var(--chart-c5, #be185d)', 'var(--chart-c6, #6d28d9)', 'var(--chart-c7, #c2410c)', 'var(--chart-c8, #0f766e)'];
   const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
   const reqUi = { metric: 'tokens', chartType: 'bar', dim: 'model', speedDim: 'model', heatmapMetric: 'tokens' };
   const sessUi = { topMetric: 'tokens', shapeMetric: 'turns' };
@@ -662,7 +662,7 @@ export function mountConsole(root, transport, {
         if (view.open.data) renderActivityDetail(view, view.open.data);
       }
     }
-    renderSyncStatus();
+    themeControls.updateLabels(); renderSyncStatus();
   }
 
   return { setTab, refresh, patchGatewayStatus, renderLanguage,

@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const skipDirs = new Set(['.git', 'node_modules', 'coverage', 'dist', 'http-ui']);
@@ -177,6 +177,58 @@ function addedLines(file, source) {
   }
 }
 
+function unescapeJsString(raw) {
+  return raw.replace(/\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([nrtbfv0'"\\])|(\r?\n))/g, (_, u, x, esc, nl) => {
+    if (u) return String.fromCharCode(parseInt(u, 16));
+    if (x) return String.fromCharCode(parseInt(x, 16));
+    if (nl) return '';
+    return { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0', "'": "'", '"': '"', '\\': '\\' }[esc] ?? esc;
+  });
+}
+
+function staticTrKeys(source) {
+  const found = [];
+  const code = maskCommentsAndTemplates(source);
+  const codeMask = maskCommentsAndTemplates(source, true);
+  const pattern = /\btr\(\s*(['"])((?:\\.|(?!\1)[^\\\r\n])*)\1/g;
+  for (let match; (match = pattern.exec(code));) {
+    if (codeMask[match.index] === ' ') continue;
+    const prev = codeMask[match.index - 1] || '';
+    if (prev === '.' || prev === '$') continue;
+    found.push(unescapeJsString(match[2]));
+  }
+  return found;
+}
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+async function checkI18nParity(sourcesMap) {
+  const parityFailures = [];
+  const uiI18nPath = join(root, 'magpie_plugin/ui/i18n.js');
+  const swarmI18nPath = join(root, 'mcp_app/swarm/i18n.js');
+  if (!existsSync(uiI18nPath)) return parityFailures;
+  const uiMod = await import(pathToFileURL(uiI18nPath).href);
+  const swarmMod = existsSync(swarmI18nPath) ? await import(pathToFileURL(swarmI18nPath).href) : {};
+  const uiKeys = new Set(Object.keys(uiMod.english || {}));
+  const swarmKeys = new Set(Object.keys(swarmMod.english || {}));
+
+  for (const [file, source] of sourcesMap) {
+    const rel = relative(root, file).replaceAll('\\', '/');
+    if (rel.startsWith('tests/') || rel.startsWith('scripts/') || rel.endsWith('/i18n.js')) continue;
+    const isSwarm = rel.startsWith('mcp_app/swarm/');
+    const missing = new Set();
+    for (const key of staticTrKeys(source)) {
+      if (!CJK_RE.test(key)) continue;
+      if (uiKeys.has(key) || (isSwarm && swarmKeys.has(key))) continue;
+      missing.add(key);
+    }
+    for (const key of missing) {
+      parityFailures.push(`${rel}: missing EN i18n translation for tr(${JSON.stringify(key)})`);
+    }
+  }
+  return parityFailures;
+}
+
 collectSources(root);
 sourceFiles.sort();
 const failures = await checkSyntax(sourceFiles);
@@ -209,9 +261,11 @@ for (const [file, fallbackLines] of refactoredModules) {
   if (current > baseline) failures.push(`${file}: line-count regression (${current} > ${baseline})`);
 }
 
+failures.push(...await checkI18nParity(sources));
+
 if (failures.length) {
   for (const failure of failures) console.error(`[lint-check] ${failure}`);
   process.exitCode = 1;
 } else {
-  console.log(`[lint-check] OK: ${sourceFiles.length} source files passed syntax, import, boundary, innerHTML, and size guards.`);
+  console.log(`[lint-check] OK: ${sourceFiles.length} source files passed syntax, import, boundary, innerHTML, i18n parity, and size guards.`);
 }

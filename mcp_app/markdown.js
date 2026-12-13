@@ -1,5 +1,6 @@
 import { decodeHTML } from "entities";
 import { lexer } from "marked";
+import { tr } from "../magpie_plugin/ui/i18n.js";
 import { icon } from "./icons.js";
 import { linkTarget } from "./live-state.js";
 
@@ -23,13 +24,13 @@ function tableRow(cells, header, options) {
 }
 
 function codeBlock({ lang, text }, { copy }) {
-  const language = lang?.trim().split(/\s+/, 1)[0] || "纯文本";
+  const language = lang?.trim().split(/\s+/, 1)[0] || tr("纯文本");
   const box = element("div", "", "code-block");
   const header = element("div", "", "code-head");
   const button = element("button", "", "copy-btn");
   button.type = "button";
-  button.append(icon("copy"), "复制");
-  button.setAttribute("aria-label", "复制代码");
+  button.append(icon("copy"), tr("复制"));
+  button.setAttribute("aria-label", tr("复制代码"));
   button.addEventListener("click", () => void copy(text));
   header.append(element("span", language), button);
   const pre = element("pre");
@@ -63,7 +64,7 @@ function appendTokens(parent, tokens, options) {
       const wrap = element("div", "", "md-table");
       wrap.tabIndex = 0;
       wrap.setAttribute("role", "region");
-      wrap.setAttribute("aria-label", "表格");
+      wrap.setAttribute("aria-label", tr("表格"));
       const table = element("table");
       table.createTHead().append(tableRow(token.header, true, options));
       table.createTBody().append(...token.rows.map((row) => tableRow(row, false, options)));
@@ -87,7 +88,7 @@ function appendTokens(parent, tokens, options) {
       check.type = "checkbox";
       check.checked = token.checked;
       check.disabled = true;
-      check.setAttribute("aria-label", token.checked ? "已完成" : "未完成");
+      check.setAttribute("aria-label", token.checked ? tr("已完成") : tr("未完成"));
       parent.append(check, " ");
       continue;
     }

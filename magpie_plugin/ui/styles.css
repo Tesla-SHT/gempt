@@ -31,6 +31,16 @@
   --gp-control-item-radius: 6px;
   --gp-active-border: color-mix(in srgb, var(--gp-fg) 78%, transparent);
   --gp-active-bg: color-mix(in srgb, var(--gp-fg) 2.6%, var(--gp-card));
+  --chart-c1: light-dark(#4338ca, #818cf8);
+  --chart-c2: light-dark(#0e7490, #38bdf8);
+  --chart-c3: light-dark(#047857, #34d399);
+  --chart-c4: light-dark(#b45309, #fbbf24);
+  --chart-c5: light-dark(#be185d, #f472b6);
+  --chart-c6: light-dark(#6d28d9, #a78bfa);
+  --chart-c7: light-dark(#c2410c, #fb923c);
+  --chart-c8: light-dark(#0f766e, #2dd4bf);
+  --chart-line: var(--chart-c1);
+  --chart-dot: light-dark(#312e81, #a5b4fc);
   accent-color: var(--gp-focus);
 }
 
@@ -1245,7 +1255,7 @@ select:focus-visible, .sync-retry:focus-visible {
 .speed-fill {
   height: 100%;
   border-radius: 999px;
-  background: #818cf8;
+  background: var(--chart-c1);
 }
 .speed-num { text-align: right; color: var(--gp-fg); font-weight: 550; white-space: nowrap; }
 .speed-muted { text-align: right; color: var(--gp-muted); font-size: 11px; white-space: nowrap; }
@@ -1291,10 +1301,10 @@ select:focus-visible, .sync-retry:focus-visible {
   border-radius: 3px;
   background: var(--gp-pill);
 }
-.hm-cell[data-lv="1"] { background: color-mix(in srgb, #818cf8 32%, var(--gp-pill)); }
-.hm-cell[data-lv="2"] { background: color-mix(in srgb, #818cf8 56%, var(--gp-pill)); }
-.hm-cell[data-lv="3"] { background: color-mix(in srgb, #818cf8 78%, var(--gp-pill)); }
-.hm-cell[data-lv="4"] { background: #a5b4fc; }
+.hm-cell[data-lv="1"] { background: color-mix(in srgb, var(--chart-c1) 28%, var(--gp-pill)); }
+.hm-cell[data-lv="2"] { background: color-mix(in srgb, var(--chart-c1) 52%, var(--gp-pill)); }
+.hm-cell[data-lv="3"] { background: color-mix(in srgb, var(--chart-c1) 76%, var(--gp-pill)); }
+.hm-cell[data-lv="4"] { background: var(--chart-c1); }
 
 .heatmap-foot {
   display: flex;
@@ -1345,7 +1355,7 @@ select:focus-visible, .sync-retry:focus-visible {
 .rank-fill {
   height: 100%;
   border-radius: 999px;
-  background: #818cf8;
+  background: var(--chart-c1);
 }
 .rank-tok { text-align: right; color: var(--gp-fg); font-weight: 550; white-space: nowrap; }
 .rank-cost { text-align: right; color: var(--activity-green); font-weight: 550; white-space: nowrap; min-width: 56px; }
@@ -1371,10 +1381,10 @@ select:focus-visible, .sync-retry:focus-visible {
   border-radius: 3px;
   background: var(--gp-pill);
 }
-.hour-cell[data-lv="1"] { background: color-mix(in srgb, #818cf8 32%, var(--gp-pill)); }
-.hour-cell[data-lv="2"] { background: color-mix(in srgb, #818cf8 56%, var(--gp-pill)); }
-.hour-cell[data-lv="3"] { background: color-mix(in srgb, #818cf8 78%, var(--gp-pill)); }
-.hour-cell[data-lv="4"] { background: #a5b4fc; }
+.hour-cell[data-lv="1"] { background: color-mix(in srgb, var(--chart-c1) 28%, var(--gp-pill)); }
+.hour-cell[data-lv="2"] { background: color-mix(in srgb, var(--chart-c1) 52%, var(--gp-pill)); }
+.hour-cell[data-lv="3"] { background: color-mix(in srgb, var(--chart-c1) 76%, var(--gp-pill)); }
+.hour-cell[data-lv="4"] { background: var(--chart-c1); }
 .hour-ticks {
   display: grid;
   grid-template-columns: 28px repeat(4, minmax(0, 1fr));
@@ -1459,7 +1469,7 @@ select:focus-visible, .sync-retry:focus-visible {
   width: 100%;
   min-height: 3px;
   border-radius: 5px 5px 2px 2px;
-  background: #818cf8;
+  background: var(--chart-c1);
   transition: height 160ms ease;
 }
 .hist-label {
@@ -1965,8 +1975,6 @@ button.recent-text:hover { text-decoration: underline; }
   }
 }
 
-}
-
 .advanced-settings input:not([type="checkbox"]), .advanced-settings select,
 .advanced-settings textarea {
   font: inherit;
@@ -2097,6 +2105,9 @@ button.recent-text:hover { text-decoration: underline; }
   font-variant-numeric: tabular-nums;
   color: var(--gp-fg);
 }
+.economist-kpi-value.is-savings {
+  color: var(--gp-ok);
+}
 .economist-kpi-sub {
   font-size: 11px;
   color: var(--gp-muted);
@@ -2142,4 +2153,6 @@ button.recent-text:hover { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
 }

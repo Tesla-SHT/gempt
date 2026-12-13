@@ -143,7 +143,7 @@ app.api('/api', async ({ path, body, conversationId, workspaceUris, settingsKey:
     }
     const url = new URL(path, 'http://localhost/');
     const rawPath = path.slice(1).split('?', 1)[0];
-    const policyRoute = /^\/api\/(overview|summary|token-ratio|state|settings|tier|profiles)$/.test(url.pathname);
+    const policyRoute = /^\/api\/(overview|summary|token-ratio|state|settings|tier|profiles|economics|live\/(events|approve|retry|rollback|checkpoint-diff)|swarm\/(events|add)|worktree\/discard)$/.test(url.pathname);
     const activeConversation = policyRoute ? resolvePolicyConversation(app, conversationId) : typeof conversationId === 'string' && conversationId
       ? conversationId : app.config.conversationId || undefined;
     // The SDK has checked its token. A gateway can supply that token itself,
@@ -197,6 +197,8 @@ const watchedFiles = [
   fileURLToPath(new URL('policy-conversation.mjs', import.meta.url)),
   fileURLToPath(new URL('sidecar.json', import.meta.url)),
   fileURLToPath(new URL('magpie_plugin/lib/page-api.mjs', runtime)),
+  fileURLToPath(new URL('core/assets/http-ui/index.html', runtime)),
+  fileURLToPath(new URL('core/assets/http-ui/styles.css', runtime)),
   fileURLToPath(new URL('core/assets/http-ui/app.js', runtime)),
   fileURLToPath(new URL('core/live-service.mjs', runtime)),
   fileURLToPath(new URL('core/run-store.mjs', runtime)),
