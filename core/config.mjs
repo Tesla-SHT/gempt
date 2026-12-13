@@ -275,6 +275,31 @@ export function readExistingConfigObject(configPath) {
   return { ok: true, status: 200, path: resolvedConfigPath, data: current };
 }
 
+export const DEFAULT_CONVERSATION_BINDING_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+export function pruneStaleConversationBindings(cfg, {
+  maxAgeMs = DEFAULT_CONVERSATION_BINDING_MAX_AGE_MS, nowMs = Date.now(),
+} = /** @type {Record<string, any>} */ ({})) {
+  const bindings = cfg?.conversation_bindings;
+  if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings) || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) {
+    return { next: cfg, pruned: [], remaining: 0 };
+  }
+  const cutoff = nowMs - maxAgeMs;
+  const kept = {};
+  const pruned = [];
+  for (const [id, entry] of Object.entries(bindings)) {
+    const rawTs = entry?.updated_at ?? entry?.recorded_at ?? entry?.bound_at ?? entry?.created_at;
+    const ts = typeof rawTs === 'number' ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : Date.parse(String(rawTs || ''));
+    if (Number.isFinite(ts) && ts < cutoff) {
+      pruned.push(id);
+      continue;
+    }
+    kept[id] = entry;
+  }
+  const next = pruned.length ? { ...cfg, conversation_bindings: kept } : cfg;
+  return { next, pruned, remaining: Object.keys(kept).length };
+}
+
 export function writeConfigAtomic(resolvedConfigPath, nextObj) {
   const parentDir = dirname(resolvedConfigPath);
   mkdirSync(parentDir, { recursive: true });
@@ -286,6 +311,7 @@ export function writeConfigAtomic(resolvedConfigPath, nextObj) {
       for (const key of ['native_swarm', 'swarm_shell_model', 'swarm_shell_models', 'swarm_split']) delete policy[key];
       nextObj = { ...nextObj, routing_policy: policy };
     }
+    nextObj = pruneStaleConversationBindings(nextObj).next;
     writeFileSync(tmpFile, JSON.stringify(nextObj, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
     renameSync(tmpFile, resolvedConfigPath);
     return { ok: true, status: 200, path: resolvedConfigPath };

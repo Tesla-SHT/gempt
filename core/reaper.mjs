@@ -80,7 +80,21 @@ async function releaseWorkerStatus(record, options) {
 }
 
 const lastSweep = new Map();
+const lastRosterSweep = new Map();
 const sweepInterval = 3_600_000;
+
+async function sweepStaleWaitingRoster({ sessionsDir, nowMs }) {
+  const prev = lastRosterSweep.get(sessionsDir);
+  if (prev != null && nowMs - prev < sweepInterval) return 0;
+  lastRosterSweep.set(sessionsDir, nowMs);
+  try {
+    const { reapStaleWaitingRoster } = await import('./swarm-bus.mjs');
+    const res = await reapStaleWaitingRoster({ sessionsDir, nowMs });
+    return res?.count || 0;
+  } catch {
+    return 0;
+  }
+}
 
 async function sweepWorktreeMetadata(sources, { sessionsDir, nowMs, env }) {
   if (!sources.size) return;
@@ -167,6 +181,8 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     }
   }
   await sweepWorktreeMetadata(sources, settings);
+  const staleWaitingReaped = await sweepStaleWaitingRoster(settings);
+  if (staleWaitingReaped > 0) result.stale_waiting_reaped = staleWaitingReaped;
   result.dead_local_runs = result.reaped.map(({ run_id, state, error, finished_at }) =>
     ({ run_id, state, error, finished_at }));
   return result;

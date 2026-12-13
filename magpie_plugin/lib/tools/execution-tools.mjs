@@ -498,7 +498,10 @@ export function createExecutionTools({
           effectiveSandbox = sandboxCeiling.sandbox;
         }
 
-        const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, { probeTimeoutMs });
+        const allowChoreExec = args.access === 'inspect' || effectiveSandbox === 'read-only';
+        const { resolved, autoEffortInfo, paired, effectiveRoute: baseEffectiveRoute } = await resolveGptTarget(
+          runtime, args, priorSession, { allowChore: allowChoreExec, probeTimeoutMs },
+        );
 
         let targetModel = resolved.execModel || resolved.model;
         if (!isPairingModelId(targetModel)) {
@@ -643,12 +646,21 @@ export function createExecutionTools({
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: nativeForkPrompt } : null;
+        const effectiveRoute = baseEffectiveRoute
+          ? {
+              ...baseEffectiveRoute,
+              model: targetModel,
+              effort,
+              tier: resolved.tier,
+              ...(quotaFailover ? { source: 'quota_failover' } : {}),
+            }
+          : { model: targetModel, effort, tier: resolved.tier, source: quotaFailover ? 'quota_failover' : 'tier_default' };
         const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
-          effective_sandbox: effectiveSandbox, effective_effort: effort,
+          effective_sandbox: effectiveSandbox, effective_effort: effort, effective_route: effectiveRoute,
           ...(quotaFailover ? { quota_failover: quotaFailover } : {}),
           ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
-          model: targetModel, sandbox: effectiveSandbox, network_access: networkAccess });
+          tier: resolved.tier, model: targetModel, effort, sandbox: effectiveSandbox, network_access: networkAccess });
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let fellBack = false;
         function freshPrompt() {
@@ -808,6 +820,7 @@ export function createExecutionTools({
             escalated: resolved.escalated ? 'yes' : '',
             auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
             route: record.session_decision ? `${record.session_decision.action}(${record.session_decision.reason})` : '',
+            effective: `${targetModel}@${runtimeMeta.applied_effort || effort}(${effectiveRoute.source})`,
             cold_resume: record.session_decision?.cold_resume_warning ? 'warn' : '',
             resume_fallback: fellBack ? 'fresh' : '',
             quota_failover: quotaFailover ? `${quotaFailover.from}->${quotaFailover.to}` : '',
@@ -831,6 +844,7 @@ export function createExecutionTools({
           tier: resolved.tier,
           model: targetModel,
           reasoning_effort: effort,
+          effective_route: effectiveRoute,
           escalated: resolved.escalated,
           auto_effort: autoEffortInfo,
           sandbox: res.sandbox,

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
@@ -15,14 +15,34 @@ function tailOutput(value) {
   return text.replace(/[\uD800-\uDBFF]$/u, '');
 }
 
+export function inferVerifyCommand(cwd) {
+  if (!cwd || typeof cwd !== 'string') return null;
+  const pkg = readJsonSafe(join(cwd, 'package.json'));
+  const npmTest = typeof pkg?.scripts?.test === 'string' ? pkg.scripts.test.trim() : '';
+  if (npmTest && !/no test specified/i.test(npmTest)) return 'npm test';
+  if (existsSync(join(cwd, 'pytest.ini')) || existsSync(join(cwd, 'conftest.py'))) return 'pytest';
+  if (existsSync(join(cwd, 'pyproject.toml'))) {
+    try {
+      const py = readFileSync(join(cwd, 'pyproject.toml'), 'utf8');
+      if (/\[tool\.pytest|\bpytest\b/i.test(py)) return 'pytest';
+    } catch { /* ignore */ }
+  }
+  if (existsSync(join(cwd, 'Cargo.toml'))) return 'cargo test';
+  if (existsSync(join(cwd, 'go.mod'))) return 'go test ./...';
+  return null;
+}
+
 function verificationSpec(record) {
-  const command = typeof record.verify_cmd === 'string' ? record.verify_cmd.trim() : '';
+  const raw = typeof record.verify_cmd === 'string' ? record.verify_cmd.trim() : '';
+  const auto = raw.toLowerCase() === 'auto';
+  const command = auto ? (inferVerifyCommand(record.worktree_path || record.cwd) || '') : raw;
   const requested = Number(record.max_verify_retries ?? 1);
-  return { command, retries: Number.isInteger(requested) ? Math.max(0, Math.min(10, requested)) : 1 };
+  return { command, auto, retries: Number.isInteger(requested) ? Math.max(0, Math.min(10, requested)) : 1 };
 }
 
 export function hasQualityGates(record) {
-  return Boolean(verificationSpec(record).command || (Array.isArray(record.owned_paths) && record.owned_paths.length));
+  const spec = verificationSpec(record);
+  return Boolean(spec.command || spec.auto || (Array.isArray(record.owned_paths) && record.owned_paths.length));
 }
 
 function markQualityFailure(record, reason, message) {
@@ -76,7 +96,9 @@ function retryVerificationWorker(record, file, failure, env) {
 export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = /** @type {Record<string, any>} */ ({})) {
   const spec = verificationSpec(record);
   let current = record;
-  if (spec.command) {
+  if (spec.auto && !spec.command) {
+    current.verify_status = 'skipped_no_runner';
+  } else if (spec.command) {
     for (;;) {
       const check = runVerificationCommand(current, { env });
       const attempts = (current.verify_attempts || 0) + 1;

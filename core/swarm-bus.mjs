@@ -1322,3 +1322,34 @@ export function commitMonitorTick(db, swarmId, decide) {
       meta: { monitor_stall: kind } }, { skipRateLimit: true });
   });
 }
+
+export const DEFAULT_STALE_WAITING_MS = 24 * 60 * 60 * 1000;
+
+export async function reapStaleWaitingRoster({
+  sessionsDir, maxIdleMs = DEFAULT_STALE_WAITING_MS, nowMs = Date.now(), db,
+} = /** @type {Record<string, any>} */ ({})) {
+  if (!Number.isFinite(maxIdleMs) || maxIdleMs < 0) return { reaped: [], count: 0 };
+  return withDb(sessionsDir, (conn) => conn.transaction(() => {
+    const rows = conn.all(`
+      SELECT r.swarm_id, r.name, r.updated_at FROM roster r
+      WHERE r.state = 'waiting' AND r.name != 'coordinator'
+        AND NOT EXISTS (
+          SELECT 1 FROM roster a
+          WHERE a.swarm_id = r.swarm_id AND a.state IN ('working', 'waiting_reply')
+        )
+    `);
+    const cutoff = nowMs - maxIdleMs;
+    const nowIso = new Date(nowMs).toISOString();
+    const reaped = [];
+    for (const row of rows) {
+      const updatedMs = Date.parse(row.updated_at || '');
+      if (!Number.isFinite(updatedMs) || updatedMs > cutoff) continue;
+      conn.run(
+        "UPDATE roster SET state = 'stopped', parked_on = NULL, updated_at = ? WHERE swarm_id = ? AND name = ? AND state = 'waiting'",
+        nowIso, row.swarm_id, row.name,
+      );
+      reaped.push({ swarm_id: row.swarm_id, name: row.name, updated_at: row.updated_at });
+    }
+    return { reaped, count: reaped.length };
+  }), db);
+}

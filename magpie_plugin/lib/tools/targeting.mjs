@@ -191,11 +191,17 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
     const effort = explicitEffort || String(priorSession?.reasoning_effort || '').trim() || getMcpEffort(cfg.routing_policy);
     const profile = resolveModelEffortProfile(explicitModel, cfg.routing_policy?.model_effort_profiles);
     const minEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
+    const effectiveRoute = {
+      model: explicitModel,
+      effort: minEffort,
+      tier: args.tier || priorSession?.tier || 'paired',
+      source: 'explicit_model',
+    };
     return {
       resolved: {
         model: explicitModel,
         execModel: explicitModel,
-        tier: args.tier || priorSession?.tier || 'paired',
+        tier: effectiveRoute.tier,
         failoverMode: 'paired',
         fallbackModels: [],
         effort: minEffort,
@@ -205,6 +211,7 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
       },
       autoEffortInfo: null,
       paired: explicitModel,
+      effectiveRoute,
     };
   }
   const paired = await pairedModel(runtime, args, priorSession, probeTimeoutMs);
@@ -234,7 +241,20 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
     });
     resolved = resolveTarget(autoEffortInfo.effort);
   }
-  return { resolved, autoEffortInfo, paired: paired?.model || '' };
+  const routeSource = explicitEffort
+    ? 'explicit_effort'
+    : (autoEffortInfo
+      ? 'auto_effort'
+      : ((cfg?.scope_meta?.has_overrides || cfg?.scope_meta?.profile)
+        ? 'conversation_binding'
+        : (paired ? 'pairing' : 'tier_default')));
+  const effectiveRoute = {
+    model: resolved.execModel || resolved.model,
+    effort: resolved.effort,
+    tier: resolved.tier,
+    source: routeSource,
+  };
+  return { resolved, autoEffortInfo, paired: paired?.model || '', effectiveRoute };
 }
 
 export function execRunner(requested, model, access, sandbox, cfg, configPath, env) {
@@ -251,7 +271,7 @@ export function execRunner(requested, model, access, sandbox, cfg, configPath, e
 
 export async function warmExecTarget(args, options) {
   const runtime = await resolveRuntimeConfig(options);
-  const { resolved } = await resolveGptTarget(runtime, args, null, options);
+  const { resolved } = await resolveGptTarget(runtime, args, null, { ...options, allowChore: args.access === 'inspect' });
   const model = resolved.execModel || resolved.model;
   const settings = getExecSandboxConfig(runtime.cfg, args);
   const sandbox = settings.sandbox || settings.defaultSandbox;

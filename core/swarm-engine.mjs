@@ -733,23 +733,31 @@ export async function onWorkerTurnFinished({
     runId, startedAt, sessionsDir: resolvedSessions,
   });
   const authored = posts.filter((msg) => !msg.meta?.auto_summary);
-  const lastReport = authored.findLast((msg) => ['message', 'summary', 'handoff'].includes(msg.kind)
+  const lastReport = authored.findLast((msg) => ['message', 'summary', 'handoff', 'done'].includes(msg.kind)
     && !/\[progress\]/i.test(msg.text));
-  const reported = lastReport && (/\[done\]/i.test(lastReport.text) || lastReport.kind === 'summary'
+  const reported = lastReport && (lastReport.kind === 'done' || /\[done\]/i.test(lastReport.text) || lastReport.kind === 'summary'
     || (lastReport.mentions.length > 0 && (lastReport.kind === 'handoff' || /\[handoff\]/i.test(lastReport.text))));
 
   let autoPost = null;
   if (!implicit && !['monitor', 'narrator'].includes(worker.role) && !reported && !(finishedOk && worker.parked_on?.startsWith('board_wait'))
-      && !posts.some((msg) => msg.meta?.auto_summary && msg.kind === (finishedOk ? 'summary' : 'error'))) {
+      && !posts.some((msg) => msg.meta?.auto_summary && (msg.kind === (finishedOk ? 'done' : 'error') || msg.kind === 'summary'))) {
+    const verifyTag = outcome?.verify_status ? ` · verify=${outcome.verify_status}` : '';
+    const touchedCount = Array.isArray(outcome?.progress?.touched_files) ? outcome.progress.touched_files.length : 0;
+    const filesTag = touchedCount ? ` · files=${touchedCount}` : '';
     const summaryText = finishedOk
-      ? `@${worker.added_by} [done] ${stripSummaryHeader(result?.text) || 'Turn finished.'}`
+      ? `@${worker.added_by} [done]${verifyTag}${filesTag} ${stripSummaryHeader(result?.text) || 'Turn finished.'}`
       : `@${worker.added_by} [${outcome?.state || 'failed'}] ${errText}`;
     autoPost = await postBoardMessage(swarmId, {
       from: swarmAgent,
-      kind: finishedOk ? 'summary' : 'error',
+      kind: finishedOk ? 'done' : 'error',
       text: summaryText,
       requestId: runId ? 'turn-finished/' + runId + '/' + nextState : null,
-      meta: { run_id: runId || worker.run_id, auto_summary: true },
+      meta: {
+        run_id: runId || worker.run_id,
+        auto_summary: true,
+        ...(outcome?.verify_status ? { verify_status: outcome.verify_status } : {}),
+        ...(touchedCount ? { touched_files: touchedCount } : {}),
+      },
     }, { sessionsDir: resolvedSessions, skipRateLimit: true });
   }
 
