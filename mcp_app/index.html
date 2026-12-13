@@ -45,6 +45,7 @@
           </div>
         </div>
       </header>
+      <div id="live-filter-bar" class="live-filter-bar" aria-label="筛选"></div>
       <p id="list-error" class="notice" role="status" hidden></p>
       <div id="list-wrap" class="list-wrap" aria-busy="true">
         <div id="list-loading" class="skeleton-list" role="status" aria-label="正在加载任务">
@@ -72,8 +73,9 @@
           <span id="dot" class="status-glyph" aria-hidden="true"></span>
           <h2 id="detail-title" class="detail-title" tabindex="-1">任务详情</h2>
           <span id="detail-status" class="detail-status"></span>
-          <span id="detail-worktree" class="run-kind" hidden>独立 worktree</span>
+          <button id="detail-worktree" class="run-kind worktree-trigger" type="button" hidden>独立 worktree</button>
           <div class="top-actions">
+            <button id="checkpoint-rollback-btn" class="btn-ghost" type="button" hidden>Checkpoint rollback</button>
             <button id="open-run-swarm" class="btn-ghost" type="button" hidden>查看协作</button>
             <button id="info-toggle" class="icon-btn" type="button" aria-expanded="false" aria-controls="meta-drawer" title="任务信息" aria-label="任务信息" data-icon="info"></button>
           </div>
@@ -123,6 +125,36 @@
           </div>
         </section>
 
+        <section id="checkpoint-panel" class="checkpoint-panel" aria-label="Checkpoint rollback" hidden></section>
+        <section id="live-diff-strip" class="live-diff-strip" aria-label="Live changed files" hidden></section>
+        <section id="approval-bar" class="approval-bar warn-banner" role="alert" hidden>
+          <div class="reading-column approval-bar-inner">
+            <div class="approval-head">
+              <strong id="approval-title">Approval required</strong>
+              <span id="approval-risk" class="run-kind"></span>
+            </div>
+            <p id="approval-summary" class="approval-summary"></p>
+            <pre id="approval-command" class="step-body mono" hidden></pre>
+            <div class="approval-inputs">
+              <input id="approval-pattern" class="steer-input" type="text" aria-label="Allow pattern" placeholder="Allow pattern…">
+              <input id="approval-feedback" class="steer-input" type="text" aria-label="Deny feedback" placeholder="Optional deny feedback…">
+            </div>
+            <div class="approval-actions">
+              <button id="approval-once" class="btn-primary" type="button">Approve once</button>
+              <button id="approval-allow" class="btn-ghost" type="button">Allow pattern</button>
+              <button id="approval-deny" class="btn-danger" type="button">Deny</button>
+              <span id="approval-status" class="ctrl-status" role="status" hidden></span>
+            </div>
+          </div>
+        </section>
+        <section id="retry-bar" class="retry-bar" hidden>
+          <div class="reading-column retry-bar-row">
+            <select id="retry-model" class="steer-input retry-model-select" aria-label="模型"></select>
+            <button id="retry-run-btn" class="btn-primary" type="button">重试</button>
+            <span id="retry-status" class="ctrl-status" role="status" hidden></span>
+          </div>
+        </section>
+
         <section id="feed-wrap" class="feed-wrap" aria-label="任务执行流">
           <div class="reading-column">
             <ol id="stream" class="stream"></ol>
@@ -132,7 +164,7 @@
               <p id="ask-context" class="ask-ctx" hidden></p>
               <ul id="ask-media" class="file-chips" hidden></ul>
               <div class="ask-reply">
-                <input id="reply-message" class="steer-input" type="text" aria-label="回复提问" placeholder="回复提问…" required>
+                <textarea id="reply-message" class="steer-input composer-textarea" rows="1" aria-label="回复提问" placeholder="回复提问…" required></textarea>
                 <button id="send-reply" class="btn-primary" type="button">发送回复</button>
               </div>
               <p id="reply-status" class="ask-hint" role="status" hidden></p>
@@ -142,13 +174,14 @@
 
         <footer id="controls" class="composer" aria-label="控制当前轮次" hidden>
           <div class="reading-column composer-row">
-            <input id="steer" class="steer-input" type="text" aria-label="补充执行指令" placeholder="补充执行指令…" autocomplete="off">
+            <textarea id="steer" class="steer-input composer-textarea" rows="1" aria-label="补充执行指令" placeholder="补充执行指令…" autocomplete="off"></textarea>
             <button id="send-steer" class="btn-primary" type="button">发送指令</button>
             <button id="cancel-interrupt" class="btn-ghost" type="button" hidden>取消</button>
             <button id="interrupt" class="btn-danger" type="button">中止</button>
             <span id="control-status" class="ctrl-status" role="status" hidden></span>
           </div>
         </footer>
+        <aside id="worktree-drawer" class="worktree-drawer" role="dialog" aria-modal="true" aria-label="独立 worktree" hidden></aside>
       </div>
     </section>
   </main>

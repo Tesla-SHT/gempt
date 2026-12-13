@@ -4,16 +4,29 @@ import { icon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { linkTarget, listArguments, streamRenderKey, timelineMessages } from "./live-state.js";
 import { mountSwarm } from "./swarm-ui.js";
+import { enhanceComposerInput } from "./composer-input.js";
+import {
+  ACTIVE_RUN_STATES,
+  computeDetailPollDelay,
+  computeListPollDelay,
+  filterLiveSessions,
+  isRetryableRunState,
+  isTerminalRunState,
+  mountLiveFilters,
+} from "./live-filters.js";
+import { createCheckpointPanel, createWorktreeDrawer, renderLiveDiffStrip } from "./worktree-drawer.js";
+import { mountShortcuts } from "./shortcuts.js";
 
-export function mountLive({ transport, sidecar }) {
+export function mountLive({ transport, sidecar, initialRoute = null }) {
   const applyLanguage = bindLanguage(document.body);
   const controlsReadOnly = Boolean(transport.controlsReadOnly);
   const params = new URLSearchParams(location.search);
   const tabs = ["live", "swarm", "overview", "requests", "sessions"];
-  const active = new Set(["queued", "running", "waiting_gemini"]);
+  const active = ACTIVE_RUN_STATES;
   const statuses = {
-    queued: "排队中", running: "运行中", waiting_gemini: "等待回复", finished: "已完成",
-    failed: "失败", interrupted: "已中止", outcome_unknown: "状态未确认",
+    queued: "排队中", running: "运行中", waiting_gemini: "等待回复", waiting_approval: "Approval required",
+    finished: "已完成", failed: "失败", interrupted: "已中止", cancelled: "已取消", canceled: "已取消",
+    stopped: "已停止", outcome_unknown: "状态未确认",
   };
   const systemTheme = matchMedia("(prefers-color-scheme: dark)");
   const number = localizedFormat(Intl.NumberFormat);
@@ -71,8 +84,26 @@ export function mountLive({ transport, sidecar }) {
   let confirming = false;
   let toastTimer;
   let toastPath = "";
+  let sseState = "idle";
+  let sseSub = null;
+  let sseDebounceTimer;
+  let idleListStreak = 0;
+  let lastRunsSignature = "";
+  let visibleSessions = [];
+  let keyboardRunId = null;
+  let approvalKey = "";
+  let approvalBusy = false;
+  let retryBusy = false;
+  let retryModelsLoaded = false;
+  let retryModels = [];
+  let swarmPaletteCache = [];
   const hostStyleKeys = new Set();
   const openSteps = new Set();
+  let steerComposer = null;
+  let replyComposer = null;
+  let liveFilters = null;
+  let worktreeDrawer = null;
+  let checkpointPanel = null;
 
   function applyHost(context) {
     const theme = context?.theme ?? (systemTheme.matches ? "dark" : "light");
@@ -113,10 +144,19 @@ export function mountLive({ transport, sidecar }) {
   }
 
   function hashLocation() {
-    const [tab, raw] = location.hash.slice(1).split("/");
-    let id;
-    try { if (raw) id = decodeURIComponent(raw); } catch { /* Ignore invalid fragments. */ }
-    return { tab: tabs.includes(tab) ? tab : sidecar ? "live" : "overview", id };
+    const rawHash = location.hash.slice(1);
+    if (rawHash) {
+      const [tab, raw] = rawHash.split("/");
+      let id;
+      try { if (raw) id = decodeURIComponent(raw); } catch { /* Ignore invalid fragments. */ }
+      return { tab: tabs.includes(tab) ? tab : sidecar ? "live" : "overview", id };
+    }
+    const q = new URLSearchParams(location.search);
+    const runParam = q.get("run");
+    if (runParam) return { tab: "live", id: runParam };
+    const swarmParam = q.get("swarm");
+    if (swarmParam) return { tab: "swarm", id: swarmParam };
+    return { tab: sidecar ? "live" : "overview", id: undefined };
   }
 
   function navigate(tab, { id, sessionId, focus = false, fromHash = false } = {}) {
@@ -215,6 +255,8 @@ export function mountLive({ transport, sidecar }) {
     if (locale() === previous) return;
     if (latestMagpieStatus) renderMagpieStatus(latestMagpieStatus);
     delete $("stream").dataset.key;
+    liveFilters?.renderLanguage();
+    if (worktreeDrawer?.isOpen()) worktreeDrawer.render();
     render();
     sharedConsole?.renderLanguage();
     swarmController?.renderLanguage();
@@ -321,7 +363,13 @@ export function mountLive({ transport, sidecar }) {
     goalLoading = null;
     confirming = false;
     openSteps.clear();
-    $("steer").value = "";
+    approvalKey = "";
+    approvalBusy = false;
+    retryBusy = false;
+    worktreeDrawer?.close();
+    checkpointPanel?.close();
+    if (steerComposer) steerComposer.clear();
+    else $("steer").value = "";
     $("feed-wrap").scrollTop = 0;
     $("meta-drawer").hidden = true;
     $("goal-details").open = false;
@@ -383,8 +431,12 @@ export function mountLive({ transport, sidecar }) {
   }
 
   function renderList() {
-    const sessions = orderRunFamily(groupSessions(runs), (session) => session.latest);
-    const loading = !listLoaded && !sessions.length;
+    const allSessions = orderRunFamily(groupSessions(runs), (session) => session.latest);
+    liveFilters?.updateFacets(allSessions, runs);
+    const filterState = liveFilters?.getState() || { query: "", state: "all", runner: "" };
+    const sessions = filterLiveSessions(allSessions, filterState);
+    visibleSessions = sessions;
+    const loading = !listLoaded && !allSessions.length;
     $("list-loading").hidden = !loading;
     $("list-wrap").setAttribute("aria-busy", String(loading));
     $("empty").hidden = loading || sessions.length > 0;
@@ -394,12 +446,17 @@ export function mountLive({ transport, sidecar }) {
     $("scope-all").setAttribute("aria-pressed", String(scope === "all" && !linkedSession));
     $("clear-live-session").hidden = !linkedSession;
     if (!sessions.length && !loading) {
-      put("empty-title", scope === "all" ? tr("暂无任务") : tr("当前会话暂无任务"));
-      put("empty-message", scope === "all" ? tr("发起任务后，执行进度会显示在这里。") : tr("可发起任务，或切换到「全部」查看记录。"));
+      if (allSessions.length > 0) {
+        put("empty-title", tr("No matching tasks"));
+        put("empty-message", tr("Try adjusting your search or filter pills."));
+      } else {
+        put("empty-title", scope === "all" ? tr("暂无任务") : tr("当前会话暂无任务"));
+        put("empty-message", scope === "all" ? tr("发起任务后，执行进度会显示在这里。") : tr("可发起任务，或切换到「全部」查看记录。"));
+      }
     }
 
     const list = $("session-cards");
-    const key = JSON.stringify([scope, selected, sessions.map(({ key, latest, runs }) => [key, latest, runs.length])]);
+    const key = JSON.stringify([scope, selected, keyboardRunId, filterState, sessions.map(({ key, latest, runs }) => [key, latest, runs.length])]);
     if (list.dataset.key === key) return;
     list.dataset.key = key;
     const focused = list.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
@@ -412,6 +469,7 @@ export function mountLive({ transport, sidecar }) {
       card.type = "button";
       card.dataset.runId = run.run_id;
       if (session.runs.some((item) => item.run_id === selected)) card.setAttribute("aria-current", "true");
+      if (keyboardRunId === run.run_id) card.dataset.kbSelected = "true";
       const title = runTitle(run);
       const label = node("span", title, "sc-title");
       label.title = title;
@@ -419,6 +477,7 @@ export function mountLive({ transport, sidecar }) {
       meta.append(node("span", statusLabel(run)));
       if (run.root_totals) meta.append(node("span", formatRootRunTotals(run.root_totals)));
       if (run.worktree_path) meta.append(node("span", "Worktree", "run-kind"));
+      if (run.state === "waiting_approval" || run.pending_approval) meta.append(node("span", tr("Approval required"), "unconfirmed-badge"));
       if (run.remote_turn_unconfirmed) meta.append(node("span", tr("远端终态未确认"), "unconfirmed-badge"));
       const elapsed = formatElapsed(run.elapsed_sec);
       if (elapsed) meta.append(node("span", elapsed));
@@ -614,7 +673,8 @@ export function mountLive({ transport, sidecar }) {
     const keyForCall = `${run.run_id}:${run.pending_tool_call.call_id}`;
     if (replyKey !== keyForCall) {
       replyKey = keyForCall;
-      $("reply-message").value = "";
+      if (replyComposer) replyComposer.clear();
+      else $("reply-message").value = "";
       notice("reply-status");
     }
     $("reply-message").disabled = controlsReadOnly || replyBusy || submittedReply === replyKey;
@@ -666,6 +726,162 @@ export function mountLive({ transport, sidecar }) {
     }
   }
 
+  function renderApprovalBar(run) {
+    const bar = $("approval-bar");
+    if (!bar) return;
+    const pendingApproval = run?.pending_approval || (run?.state === "waiting_approval" ? {} : null);
+    bar.hidden = !pendingApproval;
+    if (!pendingApproval) return;
+    const key = `${run.run_id}:${pendingApproval.id || ""}`;
+    if (approvalKey !== key) {
+      approvalKey = key;
+      $("approval-pattern").value = pendingApproval.pattern || pendingApproval.command || pendingApproval.path || "";
+      $("approval-feedback").value = "";
+      put("approval-status", "");
+      $("approval-status").hidden = true;
+    }
+    put("approval-title", tr("Approval required"));
+    const risk = String(pendingApproval.risk || pendingApproval.kind || "review");
+    put("approval-risk", risk);
+    $("approval-risk").hidden = !risk;
+    put("approval-summary", pendingApproval.summary || pendingApproval.kind || tr("Action requires approval before continuing."));
+    const cmdText = [pendingApproval.command, pendingApproval.path].filter(Boolean).join("\n");
+    $("approval-command").hidden = !cmdText;
+    put("approval-command", cmdText);
+    const disabled = controlsReadOnly || approvalBusy;
+    $("approval-once").disabled = disabled;
+    $("approval-allow").disabled = disabled;
+    $("approval-deny").disabled = disabled;
+    $("approval-pattern").disabled = disabled;
+    $("approval-feedback").disabled = disabled;
+    if (controlsReadOnly) {
+      put("approval-status", tr("嵌入式只读视图"));
+      $("approval-status").hidden = false;
+    }
+  }
+
+  async function submitApproval(decision) {
+    const run = currentRun();
+    if (controlsReadOnly || approvalBusy || !run?.run_id) return;
+    const pendingApproval = run.pending_approval || {};
+    const generation = selection;
+    approvalBusy = true;
+    renderApprovalBar(run);
+    put("approval-status", tr("发送中…"));
+    $("approval-status").hidden = false;
+    try {
+      const payload = {
+        run_id: run.run_id,
+        ...(pendingApproval.id ? { approval_id: pendingApproval.id } : {}),
+        decision,
+        ...(decision === "allow_pattern" && $("approval-pattern").value.trim()
+          ? { pattern: $("approval-pattern").value.trim() } : {}),
+        ...(decision === "deny" && $("approval-feedback").value.trim()
+          ? { feedback: $("approval-feedback").value.trim() } : {}),
+      };
+      await transport.live("approve", payload);
+      if (generation !== selection) return;
+      put("approval-status", decision === "deny" ? tr("Denied.") : tr("Approved."));
+      void refreshStream();
+      void refreshRuns();
+    } catch (error) {
+      if (generation === selection) {
+        put("approval-status", errorText(error.message));
+        $("approval-status").dataset.error = "true";
+      }
+    } finally {
+      approvalBusy = false;
+      if (currentRun()) renderApprovalBar(currentRun());
+    }
+  }
+
+  function populateRetryModels(run) {
+    const select = $("retry-model");
+    if (!select) return;
+    const current = select.value;
+    const options = [{ value: "", label: run?.model ? `${tr("Keep model")} (${run.model})` : tr("Keep model") }];
+    const seen = new Set([""]);
+    for (const model of retryModels) {
+      const id = typeof model === "string" ? model : model?.id || model?.model || "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      options.push({ value: id, label: id });
+    }
+    const key = JSON.stringify(options);
+    if (select.dataset.key === key) return;
+    select.dataset.key = key;
+    select.replaceChildren(...options.map((opt) => {
+      const o = node("option", opt.label);
+      o.value = opt.value;
+      return o;
+    }));
+    if (seen.has(current)) select.value = current;
+  }
+
+  async function ensureRetryModels() {
+    if (retryModelsLoaded || !transport.getModels) return;
+    retryModelsLoaded = true;
+    try {
+      const data = await transport.getModels();
+      const list = Array.isArray(data) ? data : (data?.models || data?.items || data?.data || []);
+      if (Array.isArray(list)) {
+        retryModels = list;
+        if (currentRun()) populateRetryModels(currentRun());
+      }
+    } catch { /* Keep default model option if /api/models is unavailable. */ }
+  }
+
+  function renderRetryBar(run) {
+    const bar = $("retry-bar");
+    if (!bar) return;
+    const show = Boolean(run && isRetryableRunState(run.state));
+    bar.hidden = !show;
+    if (!show) return;
+    void ensureRetryModels();
+    populateRetryModels(run);
+    $("retry-model").disabled = controlsReadOnly || retryBusy;
+    $("retry-run-btn").disabled = controlsReadOnly || retryBusy;
+    put("retry-run-btn", retryBusy ? tr("发送中…") : tr("重试"));
+  }
+
+  async function retryCurrentRun() {
+    const run = currentRun();
+    if (controlsReadOnly || retryBusy || !run?.run_id) return;
+    const generation = selection;
+    retryBusy = true;
+    renderRetryBar(run);
+    put("retry-status", tr("Retrying task…"));
+    $("retry-status").hidden = false;
+    try {
+      const chosenModel = $("retry-model")?.value || "";
+      const result = await transport.live("retry", {
+        run_id: run.run_id,
+        ...(chosenModel ? { model: chosenModel } : {}),
+      });
+      if (generation !== selection) return;
+      const nextId = result?.run_id || result?.run?.run_id;
+      toast(tr("Task retried."));
+      if (nextId && nextId !== run.run_id) {
+        resetSelection(nextId);
+        updateHash("live", nextId);
+        render();
+        void refreshRuns();
+        void refreshStream();
+      } else {
+        void refreshRuns();
+        void refreshStream();
+      }
+    } catch (error) {
+      if (generation === selection) {
+        put("retry-status", errorText(error.message));
+        $("retry-status").dataset.error = "true";
+      }
+    } finally {
+      retryBusy = false;
+      if (currentRun()) renderRetryBar(currentRun());
+    }
+  }
+
   function renderDetail(run) {
     const title = runTitle(run);
     put("detail-title", title);
@@ -707,6 +923,15 @@ export function mountLive({ transport, sidecar }) {
     put("session-id", run.session_id || "—");
     $("session-id").disabled = !run.session_id;
     notice("run-error", errorText(run.error || ""));
+    checkpointPanel?.syncTrigger(run);
+    renderLiveDiffStrip($("live-diff-strip"), run, {
+      onOpenWorktree: (targetRun) => worktreeDrawer?.open(targetRun),
+      makeFileChip,
+      fileUris: snapshot?.file_uris || {},
+      restrictedFiles: snapshot?.restricted_files || {},
+    });
+    renderApprovalBar(run);
+    renderRetryBar(run);
     renderAsk(run);
     renderStream();
   }
@@ -779,14 +1004,23 @@ export function mountLive({ transport, sidecar }) {
 
   function scheduleList() {
     clearTimeout(listTimer);
-    if (canFetch()) listTimer = setTimeout(() => void refreshRuns(), 2500);
+    if (!canFetch()) return;
+    const hasActiveRuns = runs.some((run) => active.has(run.state));
+    const delay = computeListPollDelay({ hasActiveRuns, sseOpen: sseState === "open", idleStreak: idleListStreak });
+    if (delay != null) listTimer = setTimeout(() => void refreshRuns(), delay);
   }
 
   function scheduleStream() {
     clearTimeout(streamTimer);
-    if (canFetch() && viewMode === "detail" && selected) {
-      streamTimer = setTimeout(() => void refreshStream(), isActive() ? 1000 : 4000);
-    }
+    if (!canFetch() || viewMode !== "detail" || !selected) return;
+    const delay = computeDetailPollDelay({
+      runState: currentRun()?.state,
+      hasSnapshot: Boolean(snapshot),
+      sseOpen: sseState === "open",
+    });
+    // Zero polling when the viewed run has reached a terminal state.
+    if (delay == null) return;
+    streamTimer = setTimeout(() => void refreshStream(), delay);
   }
 
   function changeScope(next) {
@@ -811,6 +1045,13 @@ export function mountLive({ transport, sidecar }) {
     lastListConversation = data.bound_conversation_id ?? null;
     listLoaded = true;
     runs = data.runs;
+    const signature = JSON.stringify(runs.map((r) => [r.run_id, r.state, r.elapsed_sec, r.error]));
+    if (signature === lastRunsSignature && !runs.some((r) => active.has(r.state))) {
+      idleListStreak = Math.min(8, idleListStreak + 1);
+    } else {
+      idleListStreak = 0;
+      lastRunsSignature = signature;
+    }
     nextOffset = data.next_offset ?? null;
     if (!selected && linkedSession && runs[0]) {
       const id = runs[0].run_id;
@@ -917,7 +1158,10 @@ export function mountLive({ transport, sidecar }) {
     try {
       await transport.live(name, args);
       if (generation !== selection) return;
-      if (name === "steer") $("steer").value = "";
+      if (name === "steer") {
+        if (steerComposer) steerComposer.clear();
+        else $("steer").value = "";
+      }
       setControlStatus(doneMessage);
       void refreshStream();
       void refreshRuns();
@@ -986,10 +1230,16 @@ export function mountLive({ transport, sidecar }) {
   };
   $("console-copy-close").onclick = () => $("console-copy-dialog").close();
   $("send-reply").addEventListener("click", () => void replyToAsk());
-  $("reply-message").addEventListener("input", syncReplyButton);
-  $("reply-message").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.isComposing && !$("send-reply").disabled) void replyToAsk();
+  replyComposer = enhanceComposerInput($("reply-message"), {
+    enterSubmits: true,
+    isDisabled: () => $("send-reply").disabled,
+    onInput: syncReplyButton,
+    onSubmit: () => void replyToAsk(),
   });
+  $("approval-once")?.addEventListener("click", () => void submitApproval("approve_once"));
+  $("approval-allow")?.addEventListener("click", () => void submitApproval("allow_pattern"));
+  $("approval-deny")?.addEventListener("click", () => void submitApproval("deny"));
+  $("retry-run-btn")?.addEventListener("click", () => void retryCurrentRun());
   $("scope-session").addEventListener("click", () => changeScope("session"));
   $("scope-all").addEventListener("click", () => changeScope("all"));
   $("clear-live-session").addEventListener("click", () => changeScope("all"));
@@ -1024,9 +1274,17 @@ export function mountLive({ transport, sidecar }) {
   $("goal-details").addEventListener("toggle", () => { if ($("goal-details").open) void loadGoal(); });
   $("run-id").addEventListener("click", () => copy($("run-id").textContent));
   $("session-id").addEventListener("click", () => copy($("session-id").textContent));
-  $("steer").addEventListener("input", () => renderControls());
-  $("steer").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !$("send-steer").disabled) $("send-steer").click();
+  $("detail-worktree").addEventListener("click", () => {
+    const run = currentRun();
+    if (run?.worktree_path) worktreeDrawer?.open(run);
+  });
+  steerComposer = enhanceComposerInput($("steer"), {
+    enterSubmits: true,
+    isDisabled: () => $("send-steer").disabled,
+    onInput: () => renderControls(),
+    onSubmit: (message) => {
+      if (message) void sendControl("steer", { run_id: selected, message }, tr("已发送纠偏指令"));
+    },
   });
   $("send-steer").addEventListener("click", () => {
     const message = $("steer").value.trim();
@@ -1041,14 +1299,165 @@ export function mountLive({ transport, sidecar }) {
   });
   $("cancel-interrupt").addEventListener("click", () => { confirming = false; renderControls(); });
 
+  liveFilters = mountLiveFilters({
+    container: $("live-filter-bar"),
+    onChange: () => {
+      keyboardRunId = null;
+      renderList();
+    },
+  });
+
+  worktreeDrawer = createWorktreeDrawer({
+    container: $("worktree-drawer"),
+    transport,
+    controlsReadOnly,
+    copy,
+    showToast: (message, kind) => toast(message, "", kind),
+    onSendSteer: async (runId, message) => {
+      await transport.live("steer", { run_id: runId, message });
+      void refreshStream();
+      void refreshRuns();
+    },
+    onAfterDiscard: () => {
+      void refreshRuns();
+      void refreshStream();
+    },
+  });
+
+  checkpointPanel = createCheckpointPanel({
+    container: $("checkpoint-panel"),
+    triggerButton: $("checkpoint-rollback-btn"),
+    transport,
+    controlsReadOnly,
+    showToast: (message, kind) => toast(message, "", kind),
+    onAfterRollback: () => {
+      void refreshStream();
+      void refreshRuns();
+    },
+  });
+
+  function moveKeyboardSelection(delta) {
+    if (!visibleSessions.length) return;
+    const currentIndex = visibleSessions.findIndex((s) => s.latest.run_id === (keyboardRunId || selected));
+    const nextIndex = currentIndex < 0
+      ? (delta > 0 ? 0 : visibleSessions.length - 1)
+      : Math.max(0, Math.min(visibleSessions.length - 1, currentIndex + delta));
+    keyboardRunId = visibleSessions[nextIndex]?.latest?.run_id || null;
+    renderList();
+    const card = [...$("session-cards").querySelectorAll("button")].find((b) => b.dataset.runId === keyboardRunId);
+    card?.focus?.();
+  }
+
+  function openKeyboardSelection() {
+    const targetId = keyboardRunId || visibleSessions[0]?.latest?.run_id;
+    if (!targetId) return false;
+    openSessionDetail(targetId);
+    return true;
+  }
+
+  function handleEscapeShortcut() {
+    if (worktreeDrawer?.isOpen()) { worktreeDrawer.close(); return true; }
+    if (checkpointPanel?.isOpen()) { checkpointPanel.close(); return true; }
+    if (viewMode === "detail") { backToList(); return true; }
+    return false;
+  }
+
+  function refreshSwarmPaletteCache() {
+    if (!transport.swarm) return;
+    void transport.swarm("list", { scope: "all" }).then((data) => {
+      const list = Array.isArray(data?.swarms) ? data.swarms : Array.isArray(data) ? data : [];
+      swarmPaletteCache = list.slice(0, 20);
+    }).catch(() => {});
+  }
+
+  function buildPaletteItems() {
+    refreshSwarmPaletteCache();
+    const items = [];
+    const tabLabels = { live: tr("实时流"), swarm: tr("协作"), overview: tr("概览"), requests: tr("请求"), sessions: tr("会话") };
+    for (const tab of tabs) {
+      items.push({
+        kind: "tab",
+        badge: "Tab",
+        label: tabLabels[tab] || tab,
+        subtitle: `#${tab}`,
+        keywords: tab,
+        onSelect: () => navigate(tab, { focus: true }),
+      });
+    }
+    for (const run of runs.slice(0, 30)) {
+      items.push({
+        kind: "run",
+        badge: statusLabel(run),
+        label: runTitle(run),
+        subtitle: [run.model, run.run_id?.slice(0, 8)].filter(Boolean).join(" · "),
+        keywords: `${run.run_id} ${run.cwd || ""} ${run.model || ""}`,
+        onSelect: () => navigate("live", { id: run.run_id, focus: true }),
+      });
+    }
+    for (const sw of swarmPaletteCache) {
+      const id = sw.swarm_id || sw.id;
+      if (!id) continue;
+      items.push({
+        kind: "swarm",
+        badge: "Swarm",
+        label: sw.title || id,
+        subtitle: id,
+        keywords: `${id} ${sw.goal || ""}`,
+        onSelect: () => navigate("swarm", { id, focus: true }),
+      });
+    }
+    return items;
+  }
+
+  const shortcuts = mountShortcuts({
+    getContext: () => ({ appTab, viewMode, drawerOpen: worktreeDrawer?.isOpen() }),
+    getPaletteItems: buildPaletteItems,
+    onFocusSearch: () => liveFilters?.focusSearch(),
+    onMoveSelection: moveKeyboardSelection,
+    onOpenSelected: openKeyboardSelection,
+    onEscape: handleEscapeShortcut,
+  });
+
+  function startSse() {
+    if (sseSub || typeof transport.subscribeEvents !== "function") return;
+    sseSub = transport.subscribeEvents("live", {
+      eventName: "live",
+      onStateChange(next) {
+        sseState = next;
+        if (canFetch()) {
+          scheduleList();
+          scheduleStream();
+        }
+      },
+      onEvent(payload) {
+        if (!canFetch()) return;
+        clearTimeout(sseDebounceTimer);
+        sseDebounceTimer = setTimeout(() => {
+          idleListStreak = 0;
+          void refreshRuns();
+          const run = currentRun();
+          if (viewMode === "detail" && selected && (!isTerminalRunState(run?.state) || payload?.run_id === selected)) {
+            void refreshStream();
+          }
+        }, 120);
+      },
+    });
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) { clearTimeout(listTimer); clearTimeout(streamTimer); }
-    else { void refreshRuns(); if (viewMode === "detail") void refreshStream(); }
+    else {
+      idleListStreak = 0;
+      void refreshRuns();
+      const run = currentRun();
+      if (viewMode === "detail" && (!snapshot || !isTerminalRunState(run?.state))) void refreshStream();
+    }
   });
 
   function start() {
     $("language-toggle").disabled = Boolean(transport.settingsReadOnly);
     render();
+    startSse();
     const revision = languageRevision;
     void transport.getSummary().then(({ magpie, ui }) => {
       if (ui?.language && revision === languageRevision) setLanguage(ui.language);
@@ -1066,8 +1475,8 @@ export function mountLive({ transport, sidecar }) {
       });
     }
     void swarmController?.pollBadge();
-    const location = hashLocation();
-    navigate(location.tab, { id: location.id, fromHash: true });
+    const loc = initialRoute?.tab ? initialRoute : hashLocation();
+    navigate(loc.tab, { id: loc.id, fromHash: true });
   }
 
   const context = () => {
@@ -1128,9 +1537,25 @@ export function mountLive({ transport, sidecar }) {
     $("scope-all").parentElement.hidden = true;
   }
   ready = true;
-  window.addEventListener("hashchange", () => {
-    const location = hashLocation();
-    navigate(location.tab, { id: location.id, fromHash: true });
-  });
+  const onHashChange = () => {
+    const loc = hashLocation();
+    navigate(loc.tab, { id: loc.id, fromHash: true });
+  };
+  window.addEventListener("hashchange", onHashChange);
   start();
+  return {
+    navigate,
+    hashLocation,
+    destroy() {
+      clearTimeout(listTimer);
+      clearTimeout(streamTimer);
+      clearTimeout(magpieTimer);
+      clearTimeout(sseDebounceTimer);
+      sseSub?.close();
+      shortcuts?.destroy();
+      steerComposer?.destroy();
+      replyComposer?.destroy();
+      window.removeEventListener("hashchange", onHashChange);
+    },
+  };
 }

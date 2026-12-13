@@ -1,6 +1,9 @@
 import { tr } from '../magpie_plugin/ui/i18n.js';
 import { createHttpTransport } from "../magpie_plugin/ui/http.js";
+import { bindDeepLinkHashChange, resolveDeepLinkLocation, syncQueryDeepLinkToHash } from "../core/mcp-app.mjs";
 import { mountLive } from "./live-ui.js";
+
+export { bindDeepLinkHashChange, resolveDeepLinkLocation, syncQueryDeepLinkToHash };
 
 function createTimeoutSignal(ms, parentSignal) {
   if (typeof AbortSignal?.timeout === "function" && (!parentSignal || typeof AbortSignal?.any === "function")) {
@@ -69,28 +72,35 @@ function mountSidecar() {
   transport.installPage = document.documentElement.dataset.installPage;
   transport.controlsReadOnly = transport.settingsReadOnly = !settingsKey;
   transport.appServerObserveOnly = true;
-  mountLive({ transport, sidecar });
+  // Sidecar routes API calls through POST ./api, so EventSource falls back cleanly to adaptive polling.
+  transport.eventsDisabled = true;
+  const initialRoute = syncQueryDeepLinkToHash(location, history);
+  mountLive({ transport, sidecar, initialRoute });
 }
 
-if (document.documentElement.hasAttribute("data-sidecar")) {
-  try {
-    mountSidecar();
-  } catch (error) {
-    console.error(tr("GemPT 侧栏启动失败"), error);
-    const notice = document.getElementById("list-error");
-    notice.textContent = tr("GemPT 侧栏启动失败：{0}", error.message);
-    notice.hidden = false;
-    document.getElementById("list-loading").hidden = true;
-    document.getElementById("list-wrap").setAttribute("aria-busy", "false");
+if (typeof document !== "undefined" && typeof window !== "undefined" && document.getElementById?.("live-panel")) {
+  if (document.documentElement.hasAttribute("data-sidecar")) {
+    try {
+      mountSidecar();
+    } catch (error) {
+      console.error(tr("GemPT 侧栏启动失败"), error);
+      const notice = document.getElementById("list-error");
+      notice.textContent = tr("GemPT 侧栏启动失败：{0}", error.message);
+      notice.hidden = false;
+      document.getElementById("list-loading").hidden = true;
+      document.getElementById("list-wrap").setAttribute("aria-busy", "false");
+    }
+  } else {
+    const apiKey = document.querySelector('meta[name="gempt-key"]')?.content;
+    const transport = createHttpTransport(apiKey, fetch, () => new URLSearchParams(location.search).get('conversationId'));
+    if (apiKey) {
+      if (self.origin === 'null') {
+        transport.installPage = new URL('.', location.href).href;
+        transport.controlsReadOnly = true;
+        transport.eventsDisabled = true;
+      } else transport.installAgy = () => transport.runAction('install_agy');
+    }
+    const initialRoute = syncQueryDeepLinkToHash(location, history);
+    mountLive({ transport, initialRoute });
   }
-} else {
-  const apiKey = document.querySelector('meta[name="gempt-key"]')?.content;
-  const transport = createHttpTransport(apiKey, fetch, () => new URLSearchParams(location.search).get('conversationId'));
-  if (apiKey) {
-    if (self.origin === 'null') {
-      transport.installPage = new URL('.', location.href).href;
-      transport.controlsReadOnly = true;
-    } else transport.installAgy = () => transport.runAction('install_agy');
-  }
-  mountLive({ transport });
 }
