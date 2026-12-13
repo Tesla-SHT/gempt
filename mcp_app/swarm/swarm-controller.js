@@ -195,7 +195,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       }
       if (!nextId) {
         cursor = historyCursor = null; overview = null; boardBySeq.clear();
-        setError("");
+        header.setError("");
         return;
       }
       const delta = result.mode === "delta" && !result.reset && cursor;
@@ -234,11 +234,11 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         },
       };
       if (!swarms.some(item => item.id === nextId)) swarms = [{ id: nextId, title: result.title }, ...swarms];
-      setError("");
+      header.setError("");
     } catch (error) {
       if (version !== selectionVersion) return;
       listLoaded = true;
-      setError(errorText(error.message));
+      header.setError(errorText(error.message));
     } finally {
       loading = false;
       fetching = false;
@@ -345,15 +345,9 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     get subtab() { return subtab; }, set subtab(v) { subtab = v; },
     get swarms() { return swarms; }, set swarms(v) { swarms = v; },
   };
-  Object.assign(ctx,
-    swarmHeader(ctx),
-    swarmNarrator(ctx),
-    swarmWorktree(ctx),
-    swarmOverview(ctx),
-    swarmRoster(ctx),
-    swarmBoard(ctx),
-    swarmGraph(ctx),
-  );
+  const header = swarmHeader(ctx);
+  Object.assign(ctx, header, swarmNarrator(ctx), swarmWorktree(ctx),
+    swarmOverview(ctx), swarmRoster(ctx), swarmBoard(ctx), swarmGraph(ctx));
   const {
     closeAutocomplete, exportReplay, fillBoardWindow, graphData, handleComposerKeydown,
     loadFullGraph, narratorAction, narratorFallback, narratorTheme, onComposerInput,

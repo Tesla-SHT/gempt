@@ -237,7 +237,7 @@ export function renderCollisionBanner(collisions = [], { onSelectWorker, title }
   const head = node('header', '', 'sw-collision-head');
   head.append(
     node('strong', title || bi('文件重叠预警', 'File Collision Warning'), 'sw-collision-title'),
-    node('span', bi('{0} 处重叠路径', '{0} overlapping paths', collisions.length), 'sw-collision-count'),
+    node('span', bi('{0} 处重叠路径', collisions.length === 1 ? '1 overlapping path' : '{0} overlapping paths', collisions.length), 'sw-collision-count'),
   );
   card.append(head);
 
@@ -265,7 +265,8 @@ export function renderCollisionBanner(collisions = [], { onSelectWorker, title }
     list.append(li);
   }
   if (collisions.length > 12) {
-    list.append(node('li', bi('另有 {0} 处重叠路径未展开', '+{0} more overlapping paths', collisions.length - 12), 'sw-collision-more'));
+    const remaining = collisions.length - 12;
+    list.append(node('li', bi('另有 {0} 处重叠路径未展开', remaining === 1 ? '+1 more overlapping path' : '+{0} more overlapping paths', remaining), 'sw-collision-more'));
   }
   card.append(list);
   return card;

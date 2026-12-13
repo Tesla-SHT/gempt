@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+
+import { runDirectory, saveRun } from '../core/runs-io.mjs';
+import { ensureSwarm, upsertWorker } from '../core/swarm-bus.mjs';
+import { SWARM_OPERATIONS, runSwarmOperation } from '../core/swarm-service.mjs';
+import { bindLanguage } from '../magpie_plugin/ui/i18n.js';
 
 import {
   applyAutocompleteSelection,
@@ -520,4 +527,97 @@ test('swarm.css consolidates #swarm-panel, removes dead .sw-thread-task, and eli
 
   const overviewSrc = readFileSync(new URL('../mcp_app/swarm/swarm-overview.js', import.meta.url), 'utf8');
   assert.match(overviewSrc, /decision:\s*"approve_once"/);
+});
+
+test('Wave 3 QA regressions: zero bare setError calls, backend-aligned roles, pluralization, narrow grid & task-list CSS', () => {
+  // Defect 1: zero bare setError(...) calls in swarm-controller.js, line count <= 627
+  const controllerSrc = readFileSync(new URL('../mcp_app/swarm/swarm-controller.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(controllerSrc, /(?<!\.)\bsetError\s*\(/, 'swarm-controller.js must not call bare setError(');
+  assert.match(controllerSrc, /\bheader\.setError\s*\(/);
+  assert.ok(controllerSrc.trimEnd().split('\n').length <= 627, `swarm-controller.js exceeds 627 lines`);
+
+  // Defect 4: Add Worker role options match backend SWARM_OPERATIONS.add.properties.role.enum
+  const rosterSrc = readFileSync(new URL('../mcp_app/swarm/swarm-roster.js', import.meta.url), 'utf8');
+  const roleMatch = rosterSrc.match(/for\s*\(\s*const\s+role\s+of\s+\[([^\]]+)\]\s*\)/);
+  assert.ok(roleMatch, 'Expected Add Worker role options array in swarm-roster.js');
+  const uiRoles = [...roleMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1]);
+  const backendRoles = SWARM_OPERATIONS.add.properties.role.enum;
+  assert.deepEqual([...uiRoles].sort(), [...backendRoles].sort());
+  assert.ok(!uiRoles.includes('author') && !uiRoles.includes('reviewer'));
+
+  // Defect 5 & 8: narrow Add Worker 1-col grid + min-width:0 + task-list list-style:none
+  const swarmCss = readFileSync(new URL('../mcp_app/swarm.css', import.meta.url), 'utf8');
+  assert.match(swarmCss, /\.sw-add-worker-grid\s+input[\s\S]*min-width:\s*0;\s*width:\s*100%;\s*box-sizing:\s*border-box;/);
+  assert.match(swarmCss, /@media\s*\(max-width:\s*460px\)\s*\{[^}]*\.sw-add-worker-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(swarmCss, /li:has\(>\s*input\[type="checkbox"\]\)[^}]*list-style:\s*none;/);
+
+  // Defect 8: singular vs plural collision count in English
+  const prevDoc = globalThis.document;
+  const fakeDoc = createFakeDocument();
+  fakeDoc.documentElement = { lang: 'zh' };
+  fakeDoc.createTreeWalker = () => ({ nextNode: () => false });
+  globalThis.document = fakeDoc;
+  globalThis.NodeFilter = { SHOW_TEXT: 4 };
+  const applyLang = bindLanguage({ querySelectorAll: () => [] });
+  applyLang('en');
+  try {
+    const single = renderCollisionBanner([
+      { path: 'src/a.js', severity: 'high', activeCount: 2, workers: [{ name: 'w1', state: 'working', active: true, source: 'owned' }, { name: 'w2', state: 'working', active: true, source: 'touched' }] },
+    ]);
+    assert.equal(single.childNodes[0].childNodes[1].textContent, '1 overlapping path');
+
+    const multi = renderCollisionBanner([
+      { path: 'src/a.js', severity: 'high', activeCount: 2, workers: [{ name: 'w1', state: 'working', active: true, source: 'owned' }, { name: 'w2', state: 'working', active: true, source: 'touched' }] },
+      { path: 'src/b.js', severity: 'warn', activeCount: 1, workers: [{ name: 'w1', state: 'working', active: true, source: 'owned' }, { name: 'w3', state: 'waiting', active: false, source: 'touched' }] },
+    ]);
+    assert.equal(multi.childNodes[0].childNodes[1].textContent, '2 overlapping paths');
+  } finally {
+    applyLang('zh');
+    globalThis.document = prevDoc;
+  }
+});
+
+test('Wave 3 QA regression: swarm-service projects owned_paths & touched_files onto roster for automatic collision detection', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gempt-swarm-col-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessionsDir = join(root, 'sessions');
+  const cwd = join(root, 'repo');
+  mkdirSync(cwd, { recursive: true });
+  const swarmId = 'swarm-collision-auto';
+  const hostId = 'conv-collision-auto';
+
+  await ensureSwarm({ swarmId, hostConversationId: hostId, cwd, title: 'Collision Auto Test', sessionsDir });
+
+  const runA = 'a'.repeat(32);
+  const runB = 'b'.repeat(32);
+  const now = new Date().toISOString();
+  saveRun(join(runDirectory(runA, sessionsDir), 'state.json'), {
+    run_id: runA, title: 'Worker A', cwd, host_conversation_id: hostId,
+    state: 'running', created_at: now, swarm_id: swarmId, swarm_agent: 'author-a',
+    owned_paths: ['src/engine.mjs', 'src/core/*'],
+    progress: { touched_files: ['src/engine.mjs'] },
+  }, { sessionsDir });
+  saveRun(join(runDirectory(runB, sessionsDir), 'state.json'), {
+    run_id: runB, title: 'Worker B', cwd, host_conversation_id: hostId,
+    state: 'running', created_at: now, swarm_id: swarmId, swarm_agent: 'author-b',
+    owned_paths: ['src/ui.mjs'],
+    result: { touched_files: ['src/engine.mjs', 'src/core/router.mjs'] },
+  }, { sessionsDir });
+
+  await upsertWorker(swarmId, { name: 'author-a', role: 'worker', run_id: runA, state: 'working', source_cwd: cwd }, { sessionsDir });
+  await upsertWorker(swarmId, { name: 'author-b', role: 'worker', run_id: runB, state: 'working', source_cwd: cwd }, { sessionsDir });
+
+  const snapshot = await runSwarmOperation('snapshot', { swarm_id: swarmId, scope: 'all' }, { sessionsDir, cwd, workspaceRoots: [cwd] });
+  const memberA = snapshot.members.find((m) => m.name === 'author-a');
+  const memberB = snapshot.members.find((m) => m.name === 'author-b');
+  assert.deepEqual(memberA.owned_paths, ['src/engine.mjs', 'src/core/*']);
+  assert.deepEqual(memberA.touched_files, ['src/engine.mjs']);
+  assert.deepEqual(memberB.owned_paths, ['src/ui.mjs']);
+  assert.deepEqual(memberB.touched_files, ['src/engine.mjs', 'src/core/router.mjs']);
+
+  // detectFileCollisions triggers automatically from snapshot.members with NO worktreeStates loaded!
+  const collisions = detectFileCollisions(snapshot.members);
+  const paths = collisions.map((c) => c.path).sort();
+  assert.deepEqual(paths, ['src/core/router.mjs', 'src/engine.mjs']);
+  assert.equal(collisions.every((c) => c.severity === 'high'), true);
 });

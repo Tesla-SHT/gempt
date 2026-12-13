@@ -557,10 +557,14 @@ export function createWorktreeDrawer({
     const totalAdded = state.files.reduce((sum, item) => sum + (item.added || 0), 0);
     const totalRemoved = state.files.reduce((sum, item) => sum + (item.removed || 0), 0);
     const summaryBar = el('div', '', 'worktree-drawer-summary');
-    summaryBar.append(
-      el('span', `${state.selectedFiles.size}/${state.files.length} ${tr('files selected')}`),
+    const summaryStats = el('span', '', 'wt-file-stats');
+    summaryStats.append(
       el('span', `+${totalAdded}`, 'diff-add'),
       el('span', `-${totalRemoved}`, 'diff-remove'),
+    );
+    summaryBar.append(
+      el('span', `${state.selectedFiles.size}/${state.files.length} ${tr('files selected')}`),
+      summaryStats,
     );
 
     const toolbar = el('div', '', 'worktree-drawer-toolbar');

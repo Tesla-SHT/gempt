@@ -246,10 +246,10 @@ export function mountConsole(root, transport, {
   const modes = { consult: '咨询', exec: '执行' };
   const statuses = {
     succeeded: '成功', finished: '成功', failed: '失败', retried: '重试', running: '运行中', queued: '排队中',
-    waiting_gemini: '等待 Gemini', interrupted: '已中止', outcome_unknown: '状态未知', canceled: '已取消',
+    waiting_gemini: '等待 Gemini', waiting_approval: '等待审批', interrupted: '已中止', outcome_unknown: '状态未知', canceled: '已取消',
   };
   const phases = { ...statuses, connecting: '正在连接执行服务', completed: '已完成' };
-  const activeRunStates = new Set(['queued', 'running', 'waiting_gemini']);
+  const activeRunStates = new Set(['queued', 'running', 'waiting_gemini', 'waiting_approval']);
   const interrupts = new Set();
   const checks = { passed: '已通过', failed: '失败', unverified: '未验证', not_requested: '未要求' };
   const exactNumber = localizedFormat(Intl.NumberFormat, { maximumFractionDigits: 3 });

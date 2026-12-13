@@ -148,7 +148,7 @@ export function swarmRoster(ctx) {
 
     const roleField = node("label", bi("角色", "Role"));
     const roleSelect = node("select");
-    for (const role of ["worker", "author", "verifier", "reviewer", "scout", "integrator"]) {
+    for (const role of ["worker", "scout", "verifier", "integrator", "narrator", "monitor"]) {
       roleSelect.append(new Option(role, role));
     }
     roleField.append(roleSelect);

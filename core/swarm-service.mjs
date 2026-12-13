@@ -647,6 +647,16 @@ function runFields(run, record, worker = {}) {
   const finished_at = record?.finished_at ?? run?.finished_at ?? worker.finished_at ?? null;
   const updated_at = record?.progress?.updated_at || record?.updated_at || record?.finished_at || record?.started_at
     || record?.created_at || worker.updated_at || null;
+  const owned_paths = [...new Set([
+    ...(Array.isArray(record?.owned_paths) ? record.owned_paths : []),
+    ...(Array.isArray(worker?.owned_paths) ? worker.owned_paths : []),
+  ].filter((item) => typeof item === 'string' && item.trim()))];
+  const touched_files = [...new Set([
+    ...(Array.isArray(progress.touched_files) ? progress.touched_files : []),
+    ...(Array.isArray(record?.result?.touched_files) ? record.result.touched_files : []),
+    ...(Array.isArray(record?.touched_files) ? record.touched_files : []),
+    ...(Array.isArray(worker?.touched_files) ? worker.touched_files : []),
+  ].map((item) => (typeof item === 'string' ? item : item?.path)).filter((item) => typeof item === 'string' && item.trim()))];
   return {
     ...(run ? {
       cli: run.cli || worker.cli, model: run.model || worker.model, run_id: run.run_id,
@@ -665,6 +675,8 @@ function runFields(run, record, worker = {}) {
     result_summary: summaryText(record, run, worker),
     error_summary: errorTextSummary(record, worker),
     implicit: Boolean(worker.implicit || record?.implicit_swarm_worker),
+    ...(owned_paths.length ? { owned_paths } : {}),
+    ...(touched_files.length ? { touched_files } : {}),
     ...(Number.isFinite(ratio) && { cache_hit_ratio: ratio }),
     ...(run && { telemetry: { state: run.state, last_message: run.last_message, can_control: run.can_control,
       can_interrupt: run.can_interrupt, usage: run.usage, cache_hit_ratio: ratio } }),

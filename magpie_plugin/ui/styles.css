@@ -2110,10 +2110,10 @@ button.recent-text:hover { text-decoration: underline; }
 }
 .economist-kpi-sub {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--gp-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .economist-meta-row {
   display: flex;

@@ -838,3 +838,28 @@ test('mcp_app/index.html, http-entry, live-ui, and Wave 2 modules preserve ZERO 
   assert.match(liveUiSrc, /subscribeEvents\("live"/);
   assert.match(liveUiSrc, /computeDetailPollDelay/);
 });
+
+test('Wave 3 QA regressions: narrow topbar, worktree summary spacing, waiting_approval overview label, KPI wrap & checkbox list CSS', () => {
+  // Defect 3, 6, 8: mcp_app/styles.css narrow topbar, worktree-drawer summary spacing, markdown checkbox list
+  const appCss = readFileSync(join(REPO_ROOT, 'mcp_app/styles.css'), 'utf8');
+  assert.match(appCss, /@media\s*\(max-width:\s*390px\)[\s\S]*:root\[lang="en"\]\s+\.app-tabs\s+button/);
+  assert.match(appCss, /\.worktree-drawer-summary\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*gap:\s*8px;[^}]*flex-wrap:\s*wrap;/s);
+  assert.match(appCss, /\.wt-file-stats\s*\{[^}]*display:\s*inline-flex;[^}]*gap:\s*6px;/s);
+  assert.match(appCss, /\.md\s+li:has\(>\s*input\[type="checkbox"\]\)[^}]*list-style:\s*none;/);
+
+  // Defect 6: worktree-drawer.js wraps summary diff stats in .wt-file-stats
+  const wtSrc = readFileSync(join(REPO_ROOT, 'mcp_app/worktree-drawer.js'), 'utf8');
+  assert.match(wtSrc, /summaryStats\s*=\s*el\('span',\s*'',\s*'wt-file-stats'\)/);
+
+  // Defect 7: console-controller.js maps waiting_approval (<= 670 lines), i18n translates it, and KPI subtitle wraps
+  const consoleCtrlSrc = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/modules/console-controller.js'), 'utf8');
+  assert.match(consoleCtrlSrc, /waiting_approval:\s*'等待审批'/);
+  assert.match(consoleCtrlSrc, /activeRunStates\s*=\s*new\s+Set\(\[[^\]]*'waiting_approval'/);
+  assert.ok(consoleCtrlSrc.trimEnd().split('\n').length <= 670, `console-controller.js exceeds 670 lines`);
+
+  const i18nSrc = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/i18n.js'), 'utf8');
+  assert.match(i18nSrc, /"等待审批":\s*"Awaiting approval"/);
+
+  const consoleCss = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/styles.css'), 'utf8');
+  assert.match(consoleCss, /\.economist-kpi-sub\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+});
