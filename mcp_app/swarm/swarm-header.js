@@ -1,25 +1,13 @@
-import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "../swarm-view-state.js";
-import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
-import { errorText, locale, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
-import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
-import { icon } from "../icons.js";
-import { linkTarget } from "../live-state.js";
-import { english, tr, WORKER_STATUS_LABELS } from "./i18n.js";
-import {
-  clampAttentionText, compareOverviewWorkers, formatWorkerElapsed, isImplicitFinishedWorker,
-  isOverviewWorkerActive, overviewStatusSummary, overviewWorkerContent, overviewWorkerTimestamp,
-  partitionOverviewWorkers, splitSystemAttention, systemAttentionKey, workerVisualState, workerTimeMs,
-} from "./overview.js";
-import { boundedDiffPreview, worktreeActionPath, worktreeDiffStat } from "./worktree.js";
-import {
-  KIND_LABELS, agentPaletteIndex, basename, compactSwarmView, groupWorkersByThreads, node,
-  senderDisplayName, tokenizeBoardText,
-} from "./board.js";
+import { tr } from "./i18n.js";
+import { workerTimeMs } from "./overview.js";
+import { node } from "./board.js";
+
+export function shouldShowScopeSwitch({ isSidecar = false, conversationId = null } = {}) {
+  return Boolean(isSidecar || (typeof conversationId === "string" && conversationId.trim()));
+}
 
 export function swarmHeader(ctx) {
-function memberJump(worker) {
+  function memberJump(worker) {
     if (!worker) return null;
     if (worker.run_id) return () => ctx.navigate("live", { id: worker.run_id, focus: true });
     const conv = worker.origin === "native" ? worker.conversationId :
@@ -30,7 +18,7 @@ function memberJump(worker) {
     return null;
   }
 
-function sourceBadge(item) {
+  function sourceBadge(item) {
     if (!item?.origin) return null;
     const label = item.origin === "native" ? "Gemini / Native" : item.cli || "GemPT";
     const badge = node("span", label, "sw-source-badge");
@@ -38,14 +26,14 @@ function sourceBadge(item) {
     return badge;
   }
 
-function actionTarget(worker) {
+  function actionTarget(worker) {
     if (!worker || worker.origin === "native") return null;
     if (!ctx.fused()) return { swarm_id: ctx.selectedSwarmId, name: worker.name };
     return worker.origin === "gempt" && worker.control_swarm_id ?
       { swarm_id: worker.control_swarm_id, name: worker.control_name } : null;
   }
 
-function formatStamp(iso) {
+  function formatStamp(iso) {
     if (!iso) return "";
     const ms = typeof iso === "number" ? (iso < 1e12 ? iso * 1000 : iso) : Date.parse(iso);
     if (!Number.isFinite(ms)) return "";
@@ -56,7 +44,7 @@ function formatStamp(iso) {
     return d.toDateString() === now.toDateString() ? ctx.timeFmt.format(d) : ctx.dateFmt.format(d);
   }
 
-function formatRelativeTime(value) {
+  function formatRelativeTime(value) {
     const ms = workerTimeMs(value);
     if (!ms) return "";
     const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -66,7 +54,7 @@ function formatRelativeTime(value) {
     return tr("{0} 天前", Math.floor(seconds / 86400));
   }
 
-function updateTabBadge(count) {
+  function updateTabBadge(count) {
     const badge = ctx.$("swarm-tab-badge");
     if (!badge) return;
     const total = Number.isFinite(count) && count > 0 ? count : 0;
@@ -74,7 +62,7 @@ function updateTabBadge(count) {
     badge.hidden = total <= 0;
   }
 
-function updateStandaloneLink() {
+  function updateStandaloneLink() {
     const banner = ctx.$("swarm-opaque-banner");
     if (!banner) return;
     banner.hidden = !ctx.opaqueWriteBlocked;
@@ -93,12 +81,12 @@ function updateStandaloneLink() {
     }
   }
 
-function setError(message = "") {
+  function setError(message = "") {
     ctx.put("swarm-error", message);
     ctx.$("swarm-error").hidden = !message;
   }
 
-function setComposerStatus(message = "", error = false) {
+  function setComposerStatus(message = "", error = false) {
     const el = ctx.$("swarm-composer-status");
     if (!el) return;
     el.hidden = !message;
@@ -106,12 +94,16 @@ function setComposerStatus(message = "", error = false) {
     el.textContent = message;
   }
 
-function renderHeader() {
+  function renderHeader() {
     const scopeSwitch = ctx.$("swarm-scope-switch");
     if (scopeSwitch) {
-      scopeSwitch.hidden = false;
-      ctx.$("swarm-scope-session").setAttribute("aria-pressed", String(ctx.scope === "session"));
-      ctx.$("swarm-scope-all").setAttribute("aria-pressed", String(ctx.scope === "all"));
+      const conversationId = typeof ctx.transport?.conversation === "function" ? ctx.transport.conversation() : null;
+      const showScope = shouldShowScopeSwitch({ isSidecar: Boolean(ctx.sidecar), conversationId });
+      scopeSwitch.hidden = !showScope;
+      if (showScope) {
+        ctx.$("swarm-scope-session").setAttribute("aria-pressed", String(ctx.scope === "session"));
+        ctx.$("swarm-scope-all").setAttribute("aria-pressed", String(ctx.scope === "all"));
+      }
     }
 
     const picker = ctx.$("swarm-picker");

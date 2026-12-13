@@ -11,7 +11,8 @@ export function workerVisualState(worker = {}) {
   if (FAILED_RUN_STATES.has(runState)) return "failed";
   if (runState === "finished") return "finished";
   if (runState === "cancelled") return "cancelled";
-  if (runState === "waiting_gemini" || worker.state === "waiting_reply") return "waiting_reply";
+  if (runState === "waiting_gemini" || runState === "waiting_approval"
+    || worker.state === "waiting_reply" || worker.state === "waiting_approval") return "waiting_reply";
   if (runState === "queued" || runState === "running" || worker.state === "working") return "working";
   if (isImplicitFinishedWorker(worker)) return "finished";
   if (!runState && worker.error && ["stopped", "waiting"].includes(worker.state)) return "failed";
@@ -118,4 +119,32 @@ export function clampAttentionText(value, limit = 180) {
   const clipped = text.slice(0, limit + 1);
   const boundary = Math.max(clipped.lastIndexOf(" "), clipped.lastIndexOf("。"), clipped.lastIndexOf("，"));
   return { text: text.slice(0, boundary > limit * 0.55 ? boundary : limit).trim() + "…", truncated: true };
+}
+
+export function attentionActionSpec(alert = {}, worker = null, { boardReadOnly = false } = {}) {
+  const kind = String(alert.kind || "");
+  const actor = String(alert.agent ?? alert.member ?? worker?.name ?? "").trim();
+  const runId = String(alert.run_id || worker?.run_id || "").trim();
+  const canWakeActor = !boardReadOnly && Boolean(actor) && actor !== "coordinator" && actor !== "human";
+  const actions = [];
+
+  if (kind === "waiting_approval") {
+    if (!boardReadOnly && runId) actions.push({ id: "approve", tone: "primary", runId, actor });
+    if (runId) actions.push({ id: "inspect", tone: "ghost", runId, actor });
+    if (canWakeActor) actions.push({ id: "reply", tone: "ghost", runId, actor });
+    return actions;
+  }
+
+  if (kind === "waiting_gemini") {
+    if (runId || canWakeActor) actions.push({ id: "reply", tone: "primary", runId, actor });
+    if (runId) actions.push({ id: "inspect", tone: "ghost", runId, actor });
+    return actions;
+  }
+
+  if (runId) actions.push({ id: "inspect", tone: "ghost", runId, actor });
+  if (canWakeActor) actions.push({ id: "wake", tone: "ghost", runId, actor });
+  if (!boardReadOnly && actor && actor !== "human" && kind !== "quota") {
+    actions.push({ id: "reply", tone: "ghost", runId, actor });
+  }
+  return actions;
 }

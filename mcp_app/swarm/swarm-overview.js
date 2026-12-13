@@ -1,25 +1,67 @@
-import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "../swarm-view-state.js";
-import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
-import { errorText, locale, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
-import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
-import { icon } from "../icons.js";
-import { linkTarget } from "../live-state.js";
-import { english, tr, WORKER_STATUS_LABELS } from "./i18n.js";
+import { formatRootRunTotals } from "../../magpie_plugin/ui/app.js";
+import { locale } from "../../magpie_plugin/ui/i18n.js";
+import { tr, WORKER_STATUS_LABELS } from "./i18n.js";
 import {
-  clampAttentionText, compareOverviewWorkers, formatWorkerElapsed, isImplicitFinishedWorker,
-  isOverviewWorkerActive, overviewStatusSummary, overviewWorkerContent, overviewWorkerTimestamp,
-  partitionOverviewWorkers, splitSystemAttention, systemAttentionKey, workerVisualState,
+  attentionActionSpec, clampAttentionText, formatWorkerElapsed, overviewStatusSummary,
+  overviewWorkerContent, systemAttentionKey,
 } from "./overview.js";
-import { boundedDiffPreview, worktreeActionPath, worktreeDiffStat } from "./worktree.js";
-import {
-  KIND_LABELS, agentPaletteIndex, basename, compactSwarmView, groupWorkersByThreads, node,
-  senderDisplayName, tokenizeBoardText,
-} from "./board.js";
+import { agentPaletteIndex, groupWorkersByThreads, node, senderDisplayName } from "./board.js";
+import { detectFileCollisions, renderCollisionBanner } from "./swarm-collisions.js";
+
+const bi = (zh, en, ...args) => (locale() === "en" ? en : zh).replace(/\{(\d+)\}/g, (_, i) => args[i] ?? "");
 
 export function swarmOverview(ctx) {
-function renderOverviewWorker(worker) {
+  function worktreeKey(worker) {
+    return worker?.run_id || worker?.worktree_path || "";
+  }
+
+  async function runAttentionAction(action, alert) {
+    if (!action) return;
+    if (action.id === "inspect" && action.runId) {
+      ctx.navigate("live", { id: action.runId, focus: true });
+      return;
+    }
+    if (action.id === "approve" && action.runId) {
+      try {
+        await ctx.transport.live("approve", { run_id: action.runId, decision: "approve_once" });
+        ctx.showToast?.(bi("已批准任务 {0}", "Approved run {0}", action.actor || action.runId.slice(0, 8)));
+        ctx.poller?.noteActivity?.();
+        void ctx.refresh({ silent: true });
+      } catch (error) {
+        ctx.handleWriteError(error);
+      }
+      return;
+    }
+    if (action.id === "wake" && action.actor && ctx.selectedSwarmId) {
+      try {
+        await ctx.transport.swarm("post", {
+          swarm_id: ctx.selectedSwarmId,
+          channel: "main",
+          text: `@${action.actor} [wake] Please report progress or continue.`,
+        });
+        ctx.showToast?.(bi("已唤醒 @{0}", "Woke @{0}", action.actor));
+        ctx.poller?.noteActivity?.();
+        void ctx.refresh({ silent: true });
+      } catch (error) {
+        ctx.handleWriteError(error);
+      }
+      return;
+    }
+    if (action.id === "reply") {
+      if (alert?.kind === "waiting_gemini" && action.runId && ctx.boardReadOnly()) {
+        ctx.navigate("live", { id: action.runId, focus: true });
+        return;
+      }
+      if (action.actor && !ctx.boardReadOnly()) {
+        ctx.setSubtab("board");
+        ctx.insertMention(action.actor);
+      } else if (action.runId) {
+        ctx.navigate("live", { id: action.runId, focus: true });
+      }
+    }
+  }
+
+  function renderOverviewWorker(worker) {
     const content = overviewWorkerContent(worker);
     const row = node("li", "", "sw-thread-member sw-overview-worker");
     row.dataset.state = content.state;
@@ -63,8 +105,9 @@ function renderOverviewWorker(worker) {
     }
 
     const actions = node("div", "", "sw-overview-worker-actions");
-    if (worker.worktree_path && /^[a-f0-9]{32}$/.test(String(worker.run_id || ""))) {
-      const state = ctx.worktreeState(worker.run_id);
+    const wtKey = worktreeKey(worker);
+    if (worker.worktree_path && wtKey) {
+      const state = ctx.worktreeState(wtKey);
       const diff = node("button", state.diffLoading ? "…" : "Diff", "btn-ghost swarm-action-btn");
       diff.type = "button"; diff.disabled = state.diffLoading; ctx.markWorktreeDiff(diff);
       diff.onclick = () => void ctx.loadWorktreeDiff(worker);
@@ -77,7 +120,8 @@ function renderOverviewWorker(worker) {
         void ctx.applyWorktreeNow(worker);
       };
       actions.append(diff, apply);
-      if (state.diff || state.diffLoading || state.diffError || state.confirm || state.applyResult || state.applyError) {
+      if (state.diff || state.diffLoading || state.diffError || state.confirm || state.confirmDiscard
+        || state.applyResult || state.applyError || state.checkResult || state.conflictInfo) {
         main.append(ctx.renderWorktreePanel(worker, state));
       }
     }
@@ -86,7 +130,7 @@ function renderOverviewWorker(worker) {
     return row;
   }
 
-function renderOverview() {
+  function renderOverview() {
     const container = ctx.$("swarm-threads");
     const shotsCard = ctx.$("swarm-screenshots-card");
     const shotsList = ctx.$("swarm-screenshots-list");
@@ -101,15 +145,35 @@ function renderOverview() {
       .filter(message => /(?:^|\s)\[done\](?:\s|$)/i.test(message.text || ""))
       .map(message => message.from_agent));
     for (const worker of ctx.overview.roster) ctx.markImplicitFinished(worker, done);
+    const collisions = detectFileCollisions(ctx.overview.roster, ctx.worktreeStates);
     const overviewKey = JSON.stringify([locale(), ctx.selectedSwarmId, ctx.overview.roster, ctx.overview.swarm.threads,
       ctx.overview.screenshots, ctx.overview.system_attention, [...done], [...ctx.expandedOverviewHistory], [...ctx.dismissedAttention],
-      [...ctx.expandedAttention], ctx.historyAttentionExpanded, [...ctx.worktreeStates]]);
+      [...ctx.expandedAttention], ctx.historyAttentionExpanded, collisions,
+      [...ctx.worktreeStates.entries()].map(([k, v]) => [k, v.diffLoading, v.diffError, v.diffExpanded, v.applying, v.checking,
+        v.discarding, v.confirm, v.confirmDiscard, v.applyResult, v.applyError, v.checkResult, v.threeWay, v.exportBranch,
+        v.commentFile, v.commentPosting, v.conflictInfo, v.diff?.files, v.selectedFiles ? [...v.selectedFiles] : null,
+        v.expandedFiles ? [...v.expandedFiles] : null])]);
     if (container.dataset.key === overviewKey) return;
     container.dataset.key = overviewKey;
     renderAttention();
+
     const groups = groupWorkersByThreads(ctx.overview.swarm.threads,
       ctx.overview.roster.filter(member => member.state !== "killed" && !["coordinator", "narrator", "monitor"].includes(member.role)));
-    container.replaceChildren(...groups.map((group) => {
+
+    const cards = [];
+    const collisionBanner = renderCollisionBanner(collisions, {
+      onSelectWorker: (w) => {
+        const target = ctx.overview.roster.find((member) => member.name === w.name);
+        if (target?.run_id) ctx.navigate("live", { id: target.run_id, focus: true });
+        else if (target?.name && !ctx.boardReadOnly()) {
+          ctx.setSubtab("board");
+          ctx.insertMention(target.name);
+        }
+      },
+    });
+    if (collisionBanner) cards.push(collisionBanner);
+
+    for (const group of groups) {
       const card = node("section", "", "swarm-card");
       card.dataset.threadId = group.id;
       const head = node("header", "", "swarm-card-head");
@@ -161,8 +225,9 @@ function renderOverview() {
       } else {
         card.append(node("p", tr("暂无工位"), "swarm-card-empty"));
       }
-      return card;
-    }));
+      cards.push(card);
+    }
+    container.replaceChildren(...cards);
 
     const shots = (ctx.overview.screenshots || [])
       .filter(item => typeof item?.path === "string").slice(-40);
@@ -191,11 +256,23 @@ function renderOverview() {
     if (ctx.$("swarm-reel").open) ctx.renderFrameThumbnails();
   }
 
-function renderAttention() {
+  function renderAttention() {
     const roster = ctx.overview.roster || [];
     const attention = ctx.$("swarm-attention");
     const { active, historical } = ctx.overviewAttention(ctx.overview, ctx.dismissedAttention);
-    const labels = { error:"错误", quota:"配额暂停", stuck:"工位无更新", stall:"协作停滞", waiting_gemini:"等待回复" };
+    const labelForKind = (kind) => {
+      if (kind === "waiting_approval") return bi("等待审批", "Awaiting approval");
+      const known = { error: "错误", quota: "配额暂停", stuck: "工位无更新", stall: "协作停滞", waiting_gemini: "等待回复" };
+      return tr(known[kind] || "需要关注");
+    };
+    const actionLabel = (spec) => {
+      if (spec.id === "approve") return bi("批准", "Approve");
+      if (spec.id === "reply") return tr("回复");
+      if (spec.id === "inspect") return tr("查看实时流");
+      if (spec.id === "wake") return bi("唤醒 @{0}", "Wake @{0}", spec.actor);
+      return spec.id;
+    };
+
     const renderAlert = (alert, isHistorical = false) => {
       const actor = alert.agent ?? alert.member;
       const worker = roster.find(w => w.name === actor);
@@ -207,7 +284,7 @@ function renderAttention() {
       const content = node("button", "", "sw-alert-content");
       content.type = "button";
       const titleRow = node("span", "", "sw-alert-title-row");
-      titleRow.append(node("strong", tr(labels[alert.kind] || "需要关注")),
+      titleRow.append(node("strong", labelForKind(alert.kind)),
         node("span", alert.display_title || worker?.display_title || actor || tr("需要关注"), "sw-alert-title"));
       const relative = ctx.formatRelativeTime(alert.timestamp);
       if (relative) titleRow.append(node("span", relative, "sw-alert-time"));
@@ -225,9 +302,27 @@ function renderAttention() {
         dismiss.type = "button"; dismiss.title = tr("关闭"); dismiss.setAttribute("aria-label", tr("关闭"));
         dismiss.onclick = () => { ctx.dismissedAttention.add(key); renderAttention(); };
         row.append(dismiss);
+
+        const specs = attentionActionSpec(alert, worker, { boardReadOnly: ctx.boardReadOnly() });
+        if (specs.length) {
+          const actionsBar = node("div", "", "sw-alert-actions");
+          for (const spec of specs) {
+            const btn = node("button", actionLabel(spec), `${spec.tone === "primary" ? "btn-primary" : "btn-ghost"} sw-alert-action`);
+            btn.type = "button";
+            btn.dataset.attentionAction = spec.id;
+            btn.onclick = (event) => {
+              event.stopPropagation();
+              btn.disabled = true;
+              void runAttentionAction(spec, alert).finally(() => { btn.disabled = false; });
+            };
+            actionsBar.append(btn);
+          }
+          row.append(actionsBar);
+        }
       }
       return row;
     };
+
     attention.hidden = !active.length && !historical.length;
     const children = active.map(alert => renderAlert(alert));
     if (historical.length) {

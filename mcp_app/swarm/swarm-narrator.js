@@ -1,25 +1,12 @@
-import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "../swarm-view-state.js";
-import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
-import { errorText, locale, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
+import { locale } from "../../magpie_plugin/ui/i18n.js";
 import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
 import { icon } from "../icons.js";
 import { linkTarget } from "../live-state.js";
-import { english, tr, WORKER_STATUS_LABELS } from "./i18n.js";
-import {
-  clampAttentionText, compareOverviewWorkers, formatWorkerElapsed, isImplicitFinishedWorker,
-  isOverviewWorkerActive, overviewStatusSummary, overviewWorkerContent, overviewWorkerTimestamp,
-  partitionOverviewWorkers, splitSystemAttention, systemAttentionKey, workerVisualState,
-} from "./overview.js";
-import { boundedDiffPreview, worktreeActionPath, worktreeDiffStat } from "./worktree.js";
-import {
-  KIND_LABELS, agentPaletteIndex, basename, compactSwarmView, groupWorkersByThreads, node,
-  senderDisplayName, tokenizeBoardText,
-} from "./board.js";
+import { tr } from "./i18n.js";
+import { basename, node } from "./board.js";
 
 export function swarmNarrator(ctx) {
-function readFrame(item) {
+  function readFrame(item) {
     if (!item.path || item.restricted_reason) return Promise.resolve(null);
     const key = JSON.stringify([item.path, item.seq ?? null]);
     const cached = ctx.frameRequests.get(key);
@@ -32,7 +19,7 @@ function readFrame(item) {
     return request;
   }
 
-async function previewFrame(item) {
+  async function previewFrame(item) {
     const version = ctx.selectionVersion, request = ++ctx.frameSelection;
     const data = await readFrame(item);
     if (version !== ctx.selectionVersion || request !== ctx.frameSelection || !ctx.active) return;
@@ -43,7 +30,7 @@ async function previewFrame(item) {
     ctx.$("swarm-frame-dialog").showModal();
   }
 
-function renderFrameThumbnails() {
+  function renderFrameThumbnails() {
     const version = ctx.selectionVersion;
     for (const chip of ctx.$("swarm-screenshots-list").querySelectorAll("[data-frame]")) {
       const path = chip.dataset.frame;
@@ -59,7 +46,7 @@ function renderFrameThumbnails() {
     }
   }
 
-function openScreenshot(item) {
+  function openScreenshot(item) {
     const target = item.restricted_reason ? null : item.file_uri
       ? linkTarget(item.file_uri, null, { approved: true })
       : linkTarget(item.path, ctx.sidecar ? null : ctx.overview?.swarm?.cwd);
@@ -74,7 +61,7 @@ function openScreenshot(item) {
     void ctx.copy(item.path, tr("已复制路径。"));
   }
 
-function makeScreenshotChip(item) {
+  function makeScreenshotChip(item) {
     const btn = node("button", "", "file-chip swarm-shot-chip");
     btn.type = "button";
     btn.title = item.path;
@@ -83,10 +70,12 @@ function makeScreenshotChip(item) {
     return btn;
   }
 
-function narratorTheme() {
+  function narratorTheme() {
     const style = getComputedStyle(ctx.panel);
-    const bridge = { "--background": "--bg", "--foreground": "--fg", "--muted-foreground": "--muted-ink",
-      "--border": "--line", "--card": "--surface", "--primary": "--info" };
+    const bridge = {
+      "--background": "--bg", "--foreground": "--fg", "--muted-foreground": "--muted-ink",
+      "--border": "--line", "--card": "--surface", "--primary": "--info",
+    };
     const tokens = Object.fromEntries(Object.entries(bridge).map(([host, local]) =>
       [host, style.getPropertyValue(host).trim() || style.getPropertyValue(local).trim()]));
     const prefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
@@ -94,20 +83,20 @@ function narratorTheme() {
     return { tokens, scheme };
   }
 
-function removeNarratorFrame() {
+  function removeNarratorFrame() {
     clearTimeout(ctx.narratorWatchdog);
     ctx.narratorFrame?.remove();
     ctx.narratorFrame = null;
     ctx.narratorFrameKey = ctx.narratorData = null;
   }
 
-function narratorFallback() {
+  function narratorFallback() {
     ctx.narratorFailure = true;
     removeNarratorFrame();
     renderNarrator();
   }
 
-function renderNarrator() {
+  function renderNarrator() {
     const root = ctx.$("swarm-narrator"), body = ctx.$("swarm-narrator-body"), mode = ctx.$("swarm-narrator-mode");
     const view = ctx.overview?.view;
     const json = view?.json ?? (view?.headline || view?.workstreams ? view : null);
@@ -191,7 +180,7 @@ function renderNarrator() {
     if (model.feedback_ack?.text) body.append(node("p", model.feedback_ack.text));
   }
 
-function narratorAction(action) {
+  function narratorAction(action) {
     const target = action?.target;
     if (action?.type === "board_post" && Number.isSafeInteger(Number(target)) && Number(target) <= ctx.overview.head) {
       void ctx.jumpTo(Number(target));
@@ -213,7 +202,7 @@ function narratorAction(action) {
     }
   }
 
-function requestFeedback(id) {
+  function requestFeedback(id) {
     const valid = typeof id === "string" && /^[a-z0-9-]{1,40}$/.test(id)
       && ["attention", "workstreams", "milestones", "risks"].some(key =>
         Array.isArray(ctx.narratorLastGood?.[key]) && ctx.narratorLastGood[key].some(item => item?.id === id));

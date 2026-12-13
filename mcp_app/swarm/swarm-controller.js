@@ -1,29 +1,15 @@
-import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "../swarm-view-state.js";
-import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
-import { errorText, locale, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
+import { memberGroups, normalizeMessage, snapshotQuery } from "../swarm-view-state.js";
+import { errorText, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
 import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
-import { icon } from "../icons.js";
-import { linkTarget } from "../live-state.js";
-import { english, tr, WORKER_STATUS_LABELS } from "./i18n.js";
-import {
-  clampAttentionText, compareOverviewWorkers, formatWorkerElapsed, isImplicitFinishedWorker,
-  isOverviewWorkerActive, overviewStatusSummary, overviewWorkerContent, overviewWorkerTimestamp,
-  partitionOverviewWorkers, splitSystemAttention, systemAttentionKey, workerVisualState,
-} from "./overview.js";
-import { boundedDiffPreview, worktreeActionPath, worktreeDiffStat } from "./worktree.js";
-import {
-  KIND_LABELS, agentPaletteIndex, basename, compactSwarmView, groupWorkersByThreads, node,
-  senderDisplayName, tokenizeBoardText,
-} from "./board.js";
-import { swarmHeader } from './swarm-header.js';
-import { swarmNarrator } from './swarm-narrator.js';
-import { swarmWorktree } from './swarm-worktree.js';
-import { swarmOverview } from './swarm-overview.js';
-import { swarmRoster } from './swarm-roster.js';
-import { swarmBoard } from './swarm-board.js';
-import { swarmGraph } from './swarm-graph.js';
+import { english, tr } from "./i18n.js";
+import { createSwarmPoller } from "./swarm-poller.js";
+import { swarmHeader } from "./swarm-header.js";
+import { swarmNarrator } from "./swarm-narrator.js";
+import { swarmWorktree } from "./swarm-worktree.js";
+import { swarmOverview } from "./swarm-overview.js";
+import { swarmRoster } from "./swarm-roster.js";
+import { swarmBoard } from "./swarm-board.js";
+import { swarmGraph } from "./swarm-graph.js";
 
 export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showToast }, helpers) {
   const {
@@ -71,7 +57,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   let graphMode = "hive", step = null, replayTimer, playing = false, exporting = false;
   let graphKey = "", graphDrawKey = "", snapshot, hive, boardRevision = 0;
   let selectionVersion = 0;
-  const messages = () => [...boardBySeq.values()].sort((a,b) => a.seq-b.seq);
+  const messages = () => [...boardBySeq.values()].sort((a, b) => a.seq - b.seq);
   const registry = () => overview?.channels || [];
   let swarms = [];
   let activeWorkersTotal = 0;
@@ -84,24 +70,38 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   let loading = false;
   let fetching = false;
   let fetchWanted = false;
-  let pollTimer = null;
   let opaqueWriteBlocked = Boolean(transport.controlsReadOnly);
   const fused = () => ["native", "hybrid"].includes(overview?.source);
   const boardReadOnly = () => opaqueWriteBlocked || fused();
 
   let posting = false;
-  let replyTo = null; // { seq, from }
-  let pendingConfirm = null; // { action: "interrupt" | "kill", name }
-  let busyWorkerAction = null; // `${action}:${name}`
+  let replyTo = null;
+  let pendingConfirm = null;
+  let busyWorkerAction = null;
   let editingTitle = false;
   let savingTitle = false;
+  let availableModels = [];
+  let modelsLoaded = false;
+  let modelsLoading = false;
+  let addWorkerOpen = false;
+  let addingWorker = false;
   const expandedOverviewHistory = new Set();
   const dismissedAttention = new Set();
   const expandedAttention = new Set();
   const worktreeStates = new Map();
   let historyAttentionExpanded = false;
-
   const openMetadata = new Set();
+
+  const poller = createSwarmPoller({
+    getActive: () => active,
+    getHidden: () => Boolean(document.hidden),
+    getOverview: () => overview,
+    getSwarms: () => swarms,
+    getSwarmId: () => linkedSwarmId || selectedSwarmId,
+    getScope: () => scope, getApiKey: () => document.querySelector('meta[name="gempt-key"]')?.content || "",
+    canUseSse: () => !sidecar && typeof EventSource === "function" && self.origin !== "null",
+    refresh: (opts) => refresh(opts),
+  });
 
   async function renderRaw() {
     const version = selectionVersion;
@@ -123,7 +123,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     if (rawRequest === key) return;
     rawRequest = key;
     $("swarm-raw-copy").disabled = true;
-    output.textContent = tr("正在加载…");
+    output.textContent = tr("加载中…");
     try {
       const data = await read("raw", { swarm_id: selectedSwarmId });
       if (version !== selectionVersion || rawRequest !== key) return;
@@ -165,20 +165,15 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     }
   }
 
-  function schedulePoll() {
-    clearTimeout(pollTimer);
-    if (!active || document.hidden) return;
-    pollTimer = setTimeout(() => void refresh({ silent: true }), overview ? 1500 : 3000);
-  }
-
   async function refresh({ silent = false, forceBoard = false } = {}) {
     if (fetching) { fetchWanted ||= forceBoard ? "full" : "delta"; return; }
     fetching = true;
     const version = selectionVersion;
     fetchWanted = false;
-    clearTimeout(pollTimer);
+    poller.clearPoll();
     if (!silent && !listLoaded) { loading = true; render(); }
     let needsRender = true;
+    let changed = false;
     try {
       const requested = linkedSwarmId;
       const result = await read("snapshot", snapshotQuery({
@@ -187,6 +182,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       if (version !== selectionVersion) return;
       listLoaded = true;
       if (result.unchanged) { needsRender = false; return; }
+      changed = true;
       if (Array.isArray(result.swarms)) {
         swarms = result.swarms.map(item => ({ ...item, id: item.id ?? item.swarm_id }));
         activeWorkersTotal = swarms.reduce((sum, item) => sum + (item.counts?.active || 0), 0);
@@ -208,30 +204,34 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         boardBySeq.clear();
         for (const message of rows) boardBySeq.set(message.seq, message);
         historyLowerBound = result.beforeSeq || rows[0]?.seq || null;
-        historyCursor = { offset: result.offset ?? 0,
-          hasMore: result.hasMore };
+        historyCursor = { offset: result.offset ?? 0, hasMore: result.hasMore };
       } else {
         for (const message of rows) boardBySeq.set(message.seq, message);
       }
-      cursor = { etag: result.etag, head: result.head, rosterKey: result.rosterKey, viewKey: result.viewKey,
-        known: result.totalMessages, timelineKey: result.timelineKey };
+      cursor = {
+        etag: result.etag, head: result.head, rosterKey: result.rosterKey, viewKey: result.viewKey,
+        known: result.totalMessages, timelineKey: result.timelineKey,
+      };
       if (historyCursor) historyCursor.rosterKey = result.rosterKey;
       boardHead = result.head;
       boardRevision++;
       const members = (result.members || []).map(member => ({ ...member, state: member.state ?? member.status }));
       const grouped = memberGroups(members);
       const plan = result.plan || {};
-      overview = { ...result,
+      overview = {
+        ...result,
         swarm: { id: nextId, title: result.title, goal_title: plan.goal?.title, goal_line: plan.goal?.line, threads: plan.threads },
         roster: members.map(member => ({ ...member, task_summary: plan.tasks?.[member.name] ?? member.task_summary })),
         pinned: Array.isArray(result.pinnedMessages) ? result.pinnedMessages.map(normalizeMessage)
           : (delta ? overview?.pinned || [] : []),
         screenshots: result.frames || [],
         system_attention: result.attention || [],
-        counts: { active: grouped.active.length, working: grouped.active.filter(m => m.state === "working").length,
+        counts: {
+          active: grouped.active.length, working: grouped.active.filter(m => m.state === "working").length,
           waiting: grouped.waiting.filter(m => m.state === "waiting").length,
           waiting_reply: grouped.active.filter(m => m.state === "waiting_reply").length,
-          stopped: grouped.waiting.filter(m => m.state === "stopped").length, killed: grouped.killed.length, total: members.length },
+          stopped: grouped.waiting.filter(m => m.state === "stopped").length, killed: grouped.killed.length, total: members.length,
+        },
       };
       if (!swarms.some(item => item.id === nextId)) swarms = [{ id: nextId, title: result.title }, ...swarms];
       setError("");
@@ -244,7 +244,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       fetching = false;
       if (needsRender) render();
       if (fetchWanted) void refresh({ silent: true, forceBoard: fetchWanted === "full" });
-      else schedulePoll();
+      else poller.onRefreshComplete({ changed });
     }
   }
 
@@ -281,139 +281,69 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     selectedSwarmId = null;
     overview = null;
     resetBoardCache();
+    poller.noteActivity();
     render();
     void refresh();
   }
 
   const ctx = {
-    $,
-    OVERVIEW_HISTORY_CLASS,
-    get active() { return active; },
-    set active(value) { active = value; },
-    boardBySeq,
-    get boardHead() { return boardHead; },
-    set boardHead(value) { boardHead = value; },
-    boardReadOnly,
-    get boardRevision() { return boardRevision; },
-    set boardRevision(value) { boardRevision = value; },
-    buildNarratorSrcdoc,
-    get busyWorkerAction() { return busyWorkerAction; },
-    set busyWorkerAction(value) { busyWorkerAction = value; },
-    get channel() { return channel; },
-    set channel(value) { channel = value; },
-    get channelBusy() { return channelBusy; },
-    set channelBusy(value) { channelBusy = value; },
-    copy,
-    get cursor() { return cursor; },
-    set cursor(value) { cursor = value; },
-    dateFmt,
-    dismissedAttention,
-    get editingTitle() { return editingTitle; },
-    set editingTitle(value) { editingTitle = value; },
-    expandedAttention,
-    expandedOverviewHistory,
-    get exporting() { return exporting; },
-    set exporting(value) { exporting = value; },
-    get focusSeq() { return focusSeq; },
-    set focusSeq(value) { focusSeq = value; },
-    get following() { return following; },
-    set following(value) { following = value; },
-    frameDataUrl,
-    frameRequests,
-    get frameSelection() { return frameSelection; },
-    set frameSelection(value) { frameSelection = value; },
-    fused,
-    get graphDrawKey() { return graphDrawKey; },
-    set graphDrawKey(value) { graphDrawKey = value; },
-    get graphKey() { return graphKey; },
-    set graphKey(value) { graphKey = value; },
-    get graphMode() { return graphMode; },
-    set graphMode(value) { graphMode = value; },
-    get historyAttentionExpanded() { return historyAttentionExpanded; },
-    set historyAttentionExpanded(value) { historyAttentionExpanded = value; },
-    get historyCursor() { return historyCursor; },
-    set historyCursor(value) { historyCursor = value; },
-    get historyLowerBound() { return historyLowerBound; },
-    set historyLowerBound(value) { historyLowerBound = value; },
-    get hive() { return hive; },
-    set hive(value) { hive = value; },
-    get loadOlder() { return loadOlder; },
-    set loadOlder(value) { loadOlder = value; },
-    get loadingGraph() { return loadingGraph; },
-    set loadingGraph(value) { loadingGraph = value; },
-    markImplicitFinished,
-    markWorktreeApply,
-    markWorktreeDiff,
-    messages,
-    get narratorData() { return narratorData; },
-    set narratorData(value) { narratorData = value; },
-    get narratorFailure() { return narratorFailure; },
-    set narratorFailure(value) { narratorFailure = value; },
-    get narratorFrame() { return narratorFrame; },
-    set narratorFrame(value) { narratorFrame = value; },
-    get narratorFrameKey() { return narratorFrameKey; },
-    set narratorFrameKey(value) { narratorFrameKey = value; },
-    get narratorLastGood() { return narratorLastGood; },
-    set narratorLastGood(value) { narratorLastGood = value; },
-    get narratorRequested() { return narratorRequested; },
-    set narratorRequested(value) { narratorRequested = value; },
-    get narratorWatchdog() { return narratorWatchdog; },
-    set narratorWatchdog(value) { narratorWatchdog = value; },
-    navigate,
-    get opaqueWriteBlocked() { return opaqueWriteBlocked; },
-    set opaqueWriteBlocked(value) { opaqueWriteBlocked = value; },
-    openLink,
-    openMetadata,
-    get overview() { return overview; },
-    set overview(value) { overview = value; },
-    overviewAttention,
-    overviewSections,
-    panel,
-    pctFmt,
-    get pendingConfirm() { return pendingConfirm; },
-    set pendingConfirm(value) { pendingConfirm = value; },
-    get playing() { return playing; },
-    set playing(value) { playing = value; },
-    get posting() { return posting; },
-    set posting(value) { posting = value; },
-    put,
-    get raw() { return raw; },
-    set raw(value) { raw = value; },
-    get rawRequest() { return rawRequest; },
-    set rawRequest(value) { rawRequest = value; },
-    read,
-    refresh,
-    registry,
-    render,
-    get replayTimer() { return replayTimer; },
-    set replayTimer(value) { replayTimer = value; },
-    get replyTo() { return replyTo; },
-    set replyTo(value) { replyTo = value; },
-    get savingTitle() { return savingTitle; },
-    set savingTitle(value) { savingTitle = value; },
-    get scope() { return scope; },
-    set scope(value) { scope = value; },
-    get selectedSwarmId() { return selectedSwarmId; },
-    set selectedSwarmId(value) { selectedSwarmId = value; },
-    get selectionVersion() { return selectionVersion; },
-    set selectionVersion(value) { selectionVersion = value; },
-    setSubtab,
-    get showKilled() { return showKilled; },
-    set showKilled(value) { showKilled = value; },
-    showToast,
-    sidecar,
-    get snapshot() { return snapshot; },
-    set snapshot(value) { snapshot = value; },
-    get step() { return step; },
-    set step(value) { step = value; },
-    get subtab() { return subtab; },
-    set subtab(value) { subtab = value; },
-    get swarms() { return swarms; },
-    set swarms(value) { swarms = value; },
-    tabs,
-    timeFmt,
-    transport,
+    $, OVERVIEW_HISTORY_CLASS, boardBySeq, boardReadOnly, buildNarratorSrcdoc, copy, dateFmt,
+    dismissedAttention, expandedAttention, expandedOverviewHistory, frameDataUrl, frameRequests,
+    fused, markImplicitFinished, markWorktreeApply, markWorktreeDiff, messages, navigate,
+    openLink, openMetadata, overviewAttention, overviewSections, panel, pctFmt, poller, put,
+    read, refresh, registry, render, setSubtab, showToast, sidecar, tabs, timeFmt, transport,
     worktreeStates,
+    get active() { return active; }, set active(v) { active = v; },
+    get addWorkerOpen() { return addWorkerOpen; }, set addWorkerOpen(v) { addWorkerOpen = v; },
+    get addingWorker() { return addingWorker; }, set addingWorker(v) { addingWorker = v; },
+    get availableModels() { return availableModels; }, set availableModels(v) { availableModels = v; },
+    get boardHead() { return boardHead; }, set boardHead(v) { boardHead = v; },
+    get boardRevision() { return boardRevision; }, set boardRevision(v) { boardRevision = v; },
+    get busyWorkerAction() { return busyWorkerAction; }, set busyWorkerAction(v) { busyWorkerAction = v; },
+    get channel() { return channel; }, set channel(v) { channel = v; },
+    get channelBusy() { return channelBusy; }, set channelBusy(v) { channelBusy = v; },
+    get cursor() { return cursor; }, set cursor(v) { cursor = v; },
+    get editingTitle() { return editingTitle; }, set editingTitle(v) { editingTitle = v; },
+    get exporting() { return exporting; }, set exporting(v) { exporting = v; },
+    get focusSeq() { return focusSeq; }, set focusSeq(v) { focusSeq = v; },
+    get following() { return following; }, set following(v) { following = v; },
+    get frameSelection() { return frameSelection; }, set frameSelection(v) { frameSelection = v; },
+    get graphDrawKey() { return graphDrawKey; }, set graphDrawKey(v) { graphDrawKey = v; },
+    get graphKey() { return graphKey; }, set graphKey(v) { graphKey = v; },
+    get graphMode() { return graphMode; }, set graphMode(v) { graphMode = v; },
+    get historyAttentionExpanded() { return historyAttentionExpanded; }, set historyAttentionExpanded(v) { historyAttentionExpanded = v; },
+    get historyCursor() { return historyCursor; }, set historyCursor(v) { historyCursor = v; },
+    get historyLowerBound() { return historyLowerBound; }, set historyLowerBound(v) { historyLowerBound = v; },
+    get hive() { return hive; }, set hive(v) { hive = v; },
+    get loadOlder() { return loadOlder; }, set loadOlder(v) { loadOlder = v; },
+    get loadingGraph() { return loadingGraph; }, set loadingGraph(v) { loadingGraph = v; },
+    get modelsLoaded() { return modelsLoaded; }, set modelsLoaded(v) { modelsLoaded = v; },
+    get modelsLoading() { return modelsLoading; }, set modelsLoading(v) { modelsLoading = v; },
+    get narratorData() { return narratorData; }, set narratorData(v) { narratorData = v; },
+    get narratorFailure() { return narratorFailure; }, set narratorFailure(v) { narratorFailure = v; },
+    get narratorFrame() { return narratorFrame; }, set narratorFrame(v) { narratorFrame = v; },
+    get narratorFrameKey() { return narratorFrameKey; }, set narratorFrameKey(v) { narratorFrameKey = v; },
+    get narratorLastGood() { return narratorLastGood; }, set narratorLastGood(v) { narratorLastGood = v; },
+    get narratorRequested() { return narratorRequested; }, set narratorRequested(v) { narratorRequested = v; },
+    get narratorWatchdog() { return narratorWatchdog; }, set narratorWatchdog(v) { narratorWatchdog = v; },
+    get opaqueWriteBlocked() { return opaqueWriteBlocked; }, set opaqueWriteBlocked(v) { opaqueWriteBlocked = v; },
+    get overview() { return overview; }, set overview(v) { overview = v; },
+    get pendingConfirm() { return pendingConfirm; }, set pendingConfirm(v) { pendingConfirm = v; },
+    get playing() { return playing; }, set playing(v) { playing = v; },
+    get posting() { return posting; }, set posting(v) { posting = v; },
+    get raw() { return raw; }, set raw(v) { raw = v; },
+    get rawRequest() { return rawRequest; }, set rawRequest(v) { rawRequest = v; },
+    get replayTimer() { return replayTimer; }, set replayTimer(v) { replayTimer = v; },
+    get replyTo() { return replyTo; }, set replyTo(v) { replyTo = v; },
+    get savingTitle() { return savingTitle; }, set savingTitle(v) { savingTitle = v; },
+    get scope() { return scope; }, set scope(v) { scope = v; },
+    get selectedSwarmId() { return selectedSwarmId; }, set selectedSwarmId(v) { selectedSwarmId = v; },
+    get selectionVersion() { return selectionVersion; }, set selectionVersion(v) { selectionVersion = v; },
+    get showKilled() { return showKilled; }, set showKilled(v) { showKilled = v; },
+    get snapshot() { return snapshot; }, set snapshot(v) { snapshot = v; },
+    get step() { return step; }, set step(v) { step = v; },
+    get subtab() { return subtab; }, set subtab(v) { subtab = v; },
+    get swarms() { return swarms; }, set swarms(v) { swarms = v; },
   };
   Object.assign(ctx,
     swarmHeader(ctx),
@@ -425,10 +355,14 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     swarmGraph(ctx),
   );
   const {
-    actionTarget, applyWorktreeNow, citation, exportReplay, fillBoardWindow, filterBoard, formatRelativeTime, formatStamp, graphData, graphOptions, handleWriteError, hiveGroups, insertMention, jumpTo, loadFullGraph, loadHistory, loadWorktreeDiff, makeScreenshotChip, memberJump, narratorAction, narratorFallback, narratorTheme, openScreenshot, previewFrame, readFrame, recipients, removeNarratorFrame, renderAttention, renderBoard, renderBoardTools, renderFrameThumbnails, renderGraph, renderHeader, renderMembers, renderMentionChips, renderNarrator, renderOverview, renderOverviewWorker, renderReplyBanner, renderWorkerRow, renderWorktreePanel, requestFeedback, resetBoardCache, runWorkerAction, scheduleStep, seek, selectOptions, setComposerStatus, setError, showEarlier, sourceBadge, startReplyTo, stopReplay, submitPost, submitTitle, syncComposerControls, updateStandaloneLink, updateTabBadge, worktreeApplyMessage, worktreeState, writeChannel,
+    closeAutocomplete, exportReplay, fillBoardWindow, graphData, handleComposerKeydown,
+    loadFullGraph, narratorAction, narratorFallback, narratorTheme, onComposerInput,
+    removeNarratorFrame, renderBoard, renderFrameThumbnails, renderGraph, renderHeader,
+    renderMembers, renderNarrator, renderOverview, renderReplyBanner, requestFeedback,
+    resetBoardCache, scheduleStep, seek, selectOptions, showEarlier, stopReplay, submitPost,
+    submitTitle, updateAutocomplete, updateStandaloneLink, updateTabBadge, writeChannel,
   } = ctx;
 
-  // Event bindings
   $("swarm-picker")?.addEventListener("change", (event) => {
     const next = event.target.value || null;
     if (next && next !== selectedSwarmId) {
@@ -437,6 +371,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       overview = null;
       editingTitle = false;
       resetBoardCache();
+      poller.noteActivity();
       render();
       void refresh({ forceBoard: true });
     }
@@ -473,13 +408,11 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     });
   }
 
-  $("swarm-composer-input")?.addEventListener("input", syncComposerControls);
-  $("swarm-composer-input")?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-      event.preventDefault();
-      void submitPost();
-    }
-  });
+  const composerInput = $("swarm-composer-input");
+  composerInput?.addEventListener("input", onComposerInput);
+  composerInput?.addEventListener("click", updateAutocomplete);
+  composerInput?.addEventListener("keydown", handleComposerKeydown);
+  composerInput?.addEventListener("blur", closeAutocomplete);
   $("swarm-composer-send")?.addEventListener("click", () => void submitPost());
   $("swarm-reply-clear")?.addEventListener("click", () => {
     replyTo = null;
@@ -555,58 +488,59 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   $("swarm-raw-kind").onchange = () => void renderRaw();
   $("swarm-raw-copy").onclick = () => void copy($("swarm-raw").textContent);
   $("swarm-filter-toggle").onclick = e => {
-    const filters=$("swarm-filters");filters.hidden=!filters.hidden;
-    e.currentTarget.setAttribute("aria-expanded",String(!filters.hidden));
+    const filters = $("swarm-filters"); filters.hidden = !filters.hidden;
+    e.currentTarget.setAttribute("aria-expanded", String(!filters.hidden));
   };
   const channelForm = $("swarm-channel-form");
   bindFormSubmit(channelForm, channelForm.querySelector('button[type="submit"]'), () => writeChannel("create"));
   $("swarm-archive").onclick = () => void writeChannel("archive");
   $("swarm-search").oninput = () => { focusSeq = null; renderBoard(); };
   $("swarm-from").onchange = $("swarm-mentioned").onchange = renderBoard;
-  $("swarm-channel-filter").onchange = e => {channel=e.target.value;replyTo=null;renderReplyBanner();renderBoard();};
-  for(const btn of document.querySelectorAll("[data-graph-mode]")) btn.onclick=()=>{graphMode=btn.dataset.graphMode;renderGraph();};
-  $("swarm-hide-inactive").onchange=$("swarm-expand").onchange=renderGraph;
-  $("swarm-scrubber").oninput=e=>seek(Number(e.target.value));
-  $("swarm-start").onclick=()=>seek(0);
-  $("swarm-prev").onclick=()=>seek(Math.max(0,(step ?? graphData().messages.length)-1));
-  $("swarm-next").onclick=()=>seek(Math.min(graphData().messages.length,(step ?? 0)+1));
-  $("swarm-live").onclick=()=>seek(null);
-  $("swarm-play").onclick=()=>{
-    if(playing) stopReplay();
+  $("swarm-channel-filter").onchange = e => { channel = e.target.value; replyTo = null; renderReplyBanner(); renderBoard(); };
+  for (const btn of document.querySelectorAll("[data-graph-mode]")) btn.onclick = () => { graphMode = btn.dataset.graphMode; renderGraph(); };
+  $("swarm-hide-inactive").onchange = $("swarm-expand").onchange = renderGraph;
+  $("swarm-scrubber").oninput = e => seek(Number(e.target.value));
+  $("swarm-start").onclick = () => seek(0);
+  $("swarm-prev").onclick = () => seek(Math.max(0, (step ?? graphData().messages.length) - 1));
+  $("swarm-next").onclick = () => seek(Math.min(graphData().messages.length, (step ?? 0) + 1));
+  $("swarm-live").onclick = () => seek(null);
+  $("swarm-play").onclick = () => {
+    if (playing) stopReplay();
     else {
-      if(step===null || step===graphData().messages.length) step=0;
-      playing=true;scheduleStep();
+      if (step === null || step === graphData().messages.length) step = 0;
+      playing = true; scheduleStep();
     }
     renderGraph();
   };
-  $("swarm-speed").onchange=$("swarm-pace").onchange=()=>{if(playing){clearTimeout(replayTimer);scheduleStep();}};
-  new ResizeObserver(()=>{if(active && overview && subtab==="graph" && graphMode==="mentions") renderGraph();}).observe($("swarm-mentions-wrap"));
+  $("swarm-speed").onchange = $("swarm-pace").onchange = () => { if (playing) { clearTimeout(replayTimer); scheduleStep(); } };
+  new ResizeObserver(() => { if (active && overview && subtab === "graph" && graphMode === "mentions") renderGraph(); }).observe($("swarm-mentions-wrap"));
   $("swarm-full-graph").onclick = () => void loadFullGraph();
-  $("swarm-export").onclick=()=>void exportReplay();
+  $("swarm-export").onclick = () => void exportReplay();
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { clearTimeout(pollTimer); stopReplay(); }
-    else if (active) void refresh({ silent: true });
+    if (document.hidden) stopReplay();
+    poller.onVisibilityChange();
   });
+  window.addEventListener("focus", () => poller.onFocus());
 
   languageLabels.forEach(update => update());
   return {
     setActive(isActive, { swarmId } = {}) {
       active = Boolean(isActive);
-      if (!active) { stopReplay(); removeNarratorFrame(); }
+      if (!active) { stopReplay(); removeNarratorFrame(); poller.stop(); }
       if (swarmId && swarmId !== linkedSwarmId) {
         linkedSwarmId = swarmId;
         selectedSwarmId = swarmId;
         overview = null;
         resetBoardCache();
       }
-      clearTimeout(pollTimer);
       if (active) {
         render();
+        poller.start();
         void refresh();
       }
     },
-    refresh: () => refresh({ forceBoard: true }),
+    refresh: () => { poller.noteActivity(); return refresh({ forceBoard: true }); },
     pollBadge,
     renderLanguage() {
       languageLabels.forEach(update => update());
@@ -620,7 +554,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
       selectedSwarmId = null;
       overview = null;
       resetBoardCache();
-      if (active) void refresh({ forceBoard: true });
+      if (active) { poller.noteActivity(); void refresh({ forceBoard: true }); }
       else void pollBadge();
     },
   };

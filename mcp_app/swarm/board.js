@@ -125,7 +125,7 @@ export function tokenizeBoardText(text) {
     const value = match[0];
     // Avoid matching email addresses like foo@bar.
     if (value.startsWith("@") && start > 0 && /[A-Za-z0-9_.-]/.test(raw[start - 1])) continue;
-    if (value.startsWith("#") && start > 0 && /[\w@#-]/.test(raw[start-1])) continue;
+    if (value.startsWith("#") && start > 0 && /[\w@#-]/.test(raw[start - 1])) continue;
     if (start > lastIndex) tokens.push({ type: "text", value: raw.slice(lastIndex, start) });
     if (value.startsWith("@#")) tokens.push({ type: "channel_mention", value, channel: value.slice(2).toLowerCase() });
     else if (value.startsWith("#")) tokens.push({ type: "seq_ref", value, seq: Number(value.slice(1)) });
@@ -134,4 +134,162 @@ export function tokenizeBoardText(text) {
   }
   if (lastIndex < raw.length) tokens.push({ type: "text", value: raw.slice(lastIndex) });
   return tokens;
+}
+
+export function findAutocompleteContext(text, caretPos) {
+  const raw = String(text || "");
+  const end = Number.isInteger(caretPos) ? Math.max(0, Math.min(raw.length, caretPos)) : raw.length;
+  const before = raw.slice(0, end);
+  // Find the nearest trigger token starting at line/word boundary.
+  const atMatch = /(^|[\s(\[{,:;])@(#?[a-z0-9_-]*)$/i.exec(before);
+  if (atMatch) {
+    const start = end - atMatch[2].length - 1;
+    return { trigger: "@", query: atMatch[2], start, end };
+  }
+  const hashMatch = /(^|[\s(\[{,:;])#(\d*)$/.exec(before);
+  if (hashMatch) {
+    const start = end - hashMatch[2].length - 1;
+    return { trigger: "#", query: hashMatch[2], start, end };
+  }
+  return null;
+}
+
+export function matchAutocompleteItems(context, { roster = [], channels = [], messages = [] } = {}, limit = 8) {
+  if (!context) return [];
+  const q = String(context.query || "").toLowerCase();
+  if (context.trigger === "@") {
+    const seen = new Set();
+    const items = [];
+    const push = (value, detail, kind) => {
+      const key = value.toLowerCase();
+      if (!value || seen.has(key)) return;
+      seen.add(key);
+      items.push({ value, label: `@${value}`, detail: detail || "", kind });
+    };
+    push("all", "broadcast", "system");
+    push("coordinator", "coordinator", "system");
+    for (const worker of Array.isArray(roster) ? roster : []) {
+      if (!worker?.name || worker.state === "killed") continue;
+      push(worker.name, [worker.role, worker.state].filter(Boolean).join(" · "), "worker");
+    }
+    for (const ch of Array.isArray(channels) ? channels : []) {
+      if (!ch?.name || ch.archived || ch.name === "main") continue;
+      push(`#${ch.name}`, ch.topic || "channel", "channel");
+    }
+    const filtered = !q
+      ? items
+      : items
+        .filter((item) => item.value.toLowerCase().includes(q) || item.label.toLowerCase().includes(q))
+        .sort((a, b) => {
+          const ap = a.value.toLowerCase().startsWith(q) ? 0 : 1;
+          const bp = b.value.toLowerCase().startsWith(q) ? 0 : 1;
+          return ap - bp || a.value.localeCompare(b.value);
+        });
+    return filtered.slice(0, limit);
+  }
+  if (context.trigger === "#") {
+    const list = Array.isArray(messages) ? [...messages].sort((a, b) => (b.seq || 0) - (a.seq || 0)) : [];
+    const items = [];
+    for (const msg of list) {
+      if (!Number.isSafeInteger(msg?.seq) || msg.seq <= 0) continue;
+      const seqStr = String(msg.seq);
+      if (q && !seqStr.includes(q)) continue;
+      const snippet = String(msg.text || "").replace(/\s+/g, " ").trim().slice(0, 48);
+      items.push({
+        value: seqStr,
+        label: `#${seqStr}`,
+        detail: [msg.from_agent ? `@${msg.from_agent}` : "", snippet].filter(Boolean).join(" · "),
+        kind: "seq",
+        seq: msg.seq,
+      });
+    }
+    if (q) {
+      items.sort((a, b) => {
+        const ap = a.value.startsWith(q) ? 0 : 1;
+        const bp = b.value.startsWith(q) ? 0 : 1;
+        return ap - bp || (b.seq - a.seq);
+      });
+    }
+    return items.slice(0, limit);
+  }
+  return [];
+}
+
+export function applyAutocompleteSelection(text, context, item) {
+  const raw = String(text || "");
+  if (!context || !item) return { value: raw, caret: raw.length };
+  const token = `${context.trigger}${item.value}`;
+  const after = raw.slice(context.end);
+  const trailingSpace = after.startsWith(" ") ? "" : " ";
+  const next = `${raw.slice(0, context.start)}${token}${trailingSpace}${after}`;
+  const caret = context.start + token.length + trailingSpace.length;
+  return { value: next, caret };
+}
+
+export function buildBoardTokenNodes(text, { msg = null, citation, onMentionClick, documentRef = document } = {}) {
+  const nodes = [];
+  for (const token of tokenizeBoardText(text)) {
+    if (token.type === "seq_ref") {
+      const seq = msg?.source_key ? msg.references?.[token.seq] : token.seq;
+      nodes.push(seq && typeof citation === "function" ? citation(seq) : documentRef.createTextNode(token.value));
+    } else if (token.type === "mention" || token.type === "channel_mention") {
+      if (typeof onMentionClick === "function") {
+        const btn = documentRef.createElement("button");
+        btn.type = "button";
+        btn.className = "swarm-mention mono";
+        btn.textContent = token.value;
+        btn.dataset.mention = token.value;
+        btn.addEventListener("click", (event) => onMentionClick(token, event));
+        nodes.push(btn);
+      } else {
+        const span = documentRef.createElement("span");
+        span.className = "swarm-mention mono";
+        span.textContent = token.value;
+        nodes.push(span);
+      }
+    } else if (token.type === "done") {
+      const span = documentRef.createElement("span");
+      span.className = "swarm-done-tag mono";
+      span.textContent = token.value;
+      nodes.push(span);
+    } else {
+      nodes.push(documentRef.createTextNode(token.value));
+    }
+  }
+  return nodes;
+}
+
+const SKIP_TAGS = new Set(["CODE", "PRE", "BUTTON", "A", "SCRIPT", "STYLE"]);
+
+export function enhanceBoardMarkdownNode(root, options = {}) {
+  if (!root) return root;
+  const documentRef = options.documentRef || (typeof document !== "undefined" ? document : null);
+  if (!documentRef) return root;
+
+  const walk = (parent) => {
+    if (!parent || !parent.childNodes) return;
+    if (parent.tagName && SKIP_TAGS.has(String(parent.tagName).toUpperCase())) return;
+    const children = [...parent.childNodes];
+    for (const child of children) {
+      if (child.nodeType === 3) {
+        const raw = child.data ?? child.textContent ?? "";
+        const tokens = tokenizeBoardText(raw);
+        if (!tokens.length || (tokens.length === 1 && tokens[0].type === "text")) continue;
+        const replacement = buildBoardTokenNodes(raw, { ...options, documentRef });
+        const frag = typeof documentRef.createDocumentFragment === "function" ? documentRef.createDocumentFragment() : null;
+        if (frag) {
+          for (const part of replacement) frag.appendChild(part);
+          parent.replaceChild(frag, child);
+        } else {
+          for (const part of replacement) parent.insertBefore(part, child);
+          parent.removeChild(child);
+        }
+      } else if (child.nodeType === 1) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(root);
+  return root;
 }

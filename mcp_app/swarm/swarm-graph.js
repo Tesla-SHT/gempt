@@ -1,25 +1,11 @@
-import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { BOARD_WINDOW, boardGroup, historyQuery, memberGroups, normalizeMessage, selectBoardRows, snapshotQuery, unreadBoundary } from "../swarm-view-state.js";
 import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createBeeAvatar, createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
-import { errorText, locale, localizedFormat } from "../../magpie_plugin/ui/i18n.js";
-import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
-import { icon } from "../icons.js";
-import { linkTarget } from "../live-state.js";
-import { english, tr, WORKER_STATUS_LABELS } from "./i18n.js";
-import {
-  clampAttentionText, compareOverviewWorkers, formatWorkerElapsed, isImplicitFinishedWorker,
-  isOverviewWorkerActive, overviewStatusSummary, overviewWorkerContent, overviewWorkerTimestamp,
-  partitionOverviewWorkers, splitSystemAttention, systemAttentionKey, workerVisualState,
-} from "./overview.js";
-import { boundedDiffPreview, worktreeActionPath, worktreeDiffStat } from "./worktree.js";
-import {
-  KIND_LABELS, agentPaletteIndex, basename, compactSwarmView, groupWorkersByThreads, node,
-  senderDisplayName, tokenizeBoardText,
-} from "./board.js";
+import { createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
+import { errorText, locale } from "../../magpie_plugin/ui/i18n.js";
+import { tr } from "./i18n.js";
+import { groupWorkersByThreads, node } from "./board.js";
 
 export function swarmGraph(ctx) {
-async function loadFullGraph() {
+  async function loadFullGraph() {
     const version = ctx.selectionVersion;
     if (ctx.loadingGraph || !ctx.historyCursor?.hasMore) return;
     ctx.loadingGraph = true;
@@ -36,8 +22,8 @@ async function loadFullGraph() {
     }
   }
 
-function graphData() {
-    const key=JSON.stringify([ctx.selectedSwarmId,ctx.boardRevision,ctx.overview.roster,ctx.overview.channels,ctx.overview.system_attention,ctx.overview.swarm]);
+  function graphData() {
+    const key = JSON.stringify([ctx.selectedSwarmId, ctx.boardRevision, ctx.overview.roster, ctx.overview.channels, ctx.overview.system_attention, ctx.overview.swarm]);
     if (key !== ctx.graphKey) {
       const rows = ctx.messages();
       // Recipient resolution took place on each source board before the merge.
@@ -50,9 +36,9 @@ function graphData() {
     return ctx.snapshot;
   }
 
-function hiveGroups(seq) {
-    const groups=groupWorkersByThreads(ctx.overview.swarm.threads,ctx.overview.roster);
-    const threads=groups.filter(g=>!g.isDefault && !g.isOther).map(g=>({id:"thread:"+g.id,title:g.title,goal:g.goal,names:g.workers.map(w=>w.name)}));
+  function hiveGroups(seq) {
+    const groups = groupWorkersByThreads(ctx.overview.swarm.threads, ctx.overview.roster);
+    const threads = groups.filter(g => !g.isDefault && !g.isOther).map(g => ({ id: "thread:" + g.id, title: g.title, goal: g.goal, names: g.workers.map(w => w.name) }));
     let channelsAtStep = ctx.registry();
     if (seq != null) {
       const history = ctx.messages();
@@ -69,73 +55,77 @@ function hiveGroups(seq) {
     const channels = channelsAtStep.filter(c => !c.archived && c.name !== "main").map(c => ({
       id: "channel:" + c.name, title: "#" + c.name, goal: c.topic, names: (c.members || []).filter(n => n !== "coordinator"),
     }));
-    const result=[...threads,...channels];
-    const assigned=new Set(result.flatMap(g=>g.names));
-    const rest=ctx.overview.roster.filter(w=>!assigned.has(w.name) && w.name!=="coordinator");
-    if (result.length && rest.length) result.push({id:"other",title:tr("其他工位"),names:rest.map(w=>w.name)});
+    const result = [...threads, ...channels];
+    const assigned = new Set(result.flatMap(g => g.names));
+    const rest = ctx.overview.roster.filter(w => !assigned.has(w.name) && w.name !== "coordinator");
+    if (result.length && rest.length) result.push({ id: "other", title: tr("其他工位"), names: rest.map(w => w.name) });
     return result;
   }
 
-function graphOptions() {
-    return {step:ctx.step,expandAll:ctx.$("swarm-expand").checked,hideInactive:ctx.$("swarm-hide-inactive").checked,
-      real:ctx.$("swarm-pace").value==="real",speed:Number(ctx.$("swarm-speed").value)};
+  function graphOptions() {
+    return {
+      step: ctx.step, expandAll: ctx.$("swarm-expand").checked, hideInactive: ctx.$("swarm-hide-inactive").checked,
+      real: ctx.$("swarm-pace").value === "real", speed: Number(ctx.$("swarm-speed").value),
+    };
   }
 
-function renderGraph() {
-    const data=graphData(), posts=data.messages, n=posts.length;
-    if (ctx.step!==null) ctx.step=Math.min(ctx.step,n);
-    const current=ctx.step===null ? null : posts[ctx.step-1];
-    const options=graphOptions(), isHive=ctx.graphMode==="hive";
+  function renderGraph() {
+    const data = graphData(), posts = data.messages, n = posts.length;
+    if (ctx.step !== null) ctx.step = Math.min(ctx.step, n);
+    const current = ctx.step === null ? null : posts[ctx.step - 1];
+    const options = graphOptions(), isHive = ctx.graphMode === "hive";
     ctx.$("swarm-full-graph").hidden = !ctx.historyCursor?.hasMore;
     ctx.$("swarm-export").hidden = isHive;
-    ctx.$("swarm-hive-view").hidden=!isHive;ctx.$("swarm-mentions-wrap").hidden=isHive;
-    for(const btn of document.querySelectorAll("[data-graph-mode]")) btn.setAttribute("aria-pressed",String(btn.dataset.graphMode===ctx.graphMode));
-    ctx.$("swarm-hide-label").hidden=ctx.$("swarm-expand-label").hidden=isHive;
-    const scrubber=ctx.$("swarm-scrubber");scrubber.max=n;scrubber.value=ctx.step ?? n;
-    ctx.put("swarm-step",(ctx.step ?? n)+" / "+n);
-    ctx.put("swarm-play",ctx.playing ? "Ⅱ" : "▶");
-    ctx.$("swarm-play").title=tr(ctx.playing ? "暂停" : "播放");ctx.$("swarm-play").setAttribute("aria-label",ctx.$("swarm-play").title);
-    ctx.$("swarm-play").disabled=!n;ctx.$("swarm-prev").disabled=(ctx.step ?? n)===0;ctx.$("swarm-next").disabled=(ctx.step ?? n)>=n;
-    ctx.$("swarm-live").setAttribute("aria-pressed",String(ctx.step===null));
-    const svg=ctx.$("swarm-mentions-svg");
-    const key=JSON.stringify([ctx.graphKey,locale(),ctx.graphMode,ctx.step,options.expandAll,options.hideInactive,svg.clientWidth]);
-    if(key===ctx.graphDrawKey) return;
-    ctx.graphDrawKey=key;
-    if(isHive) {
+    ctx.$("swarm-hive-view").hidden = !isHive; ctx.$("swarm-mentions-wrap").hidden = isHive;
+    for (const btn of document.querySelectorAll("[data-graph-mode]")) btn.setAttribute("aria-pressed", String(btn.dataset.graphMode === ctx.graphMode));
+    ctx.$("swarm-hide-label").hidden = ctx.$("swarm-expand-label").hidden = isHive;
+    const scrubber = ctx.$("swarm-scrubber"); scrubber.max = n; scrubber.value = ctx.step ?? n;
+    ctx.put("swarm-step", (ctx.step ?? n) + " / " + n);
+    ctx.put("swarm-play", ctx.playing ? "Ⅱ" : "▶");
+    ctx.$("swarm-play").title = tr(ctx.playing ? "暂停" : "播放"); ctx.$("swarm-play").setAttribute("aria-label", ctx.$("swarm-play").title);
+    ctx.$("swarm-play").disabled = !n; ctx.$("swarm-prev").disabled = (ctx.step ?? n) === 0; ctx.$("swarm-next").disabled = (ctx.step ?? n) >= n;
+    ctx.$("swarm-live").setAttribute("aria-pressed", String(ctx.step === null));
+    const svg = ctx.$("swarm-mentions-svg");
+    const key = JSON.stringify([ctx.graphKey, locale(), ctx.graphMode, ctx.step, options.expandAll, options.hideInactive, svg.clientWidth]);
+    if (key === ctx.graphDrawKey) return;
+    ctx.graphDrawKey = key;
+    if (isHive) {
       ctx.hive ??= createHiveView(ctx.$("swarm-hive-view"));
       const seq = ctx.step === null ? null : current?.seq || 0;
       ctx.hive.update(data, hiveGroups(seq), seq);
-    } else renderMentions(svg,data,options);
-    const legend=isHive ? [["progress","任务完成度"],["beam","最近消息"],["waiting","等待回复"]] :
-      [["direct","直接提及"],["waiting","群发或频道提及"],["ring","未指定接收者"]];
-    ctx.$("swarm-legend").replaceChildren(...legend.map(([kind,label])=>{
-      const item=node("span"); item.append(node("i","","sw-key-"+kind),document.createTextNode(tr(label)));return item;
+    } else renderMentions(svg, data, options);
+    const legend = isHive ? [["progress", "任务完成度"], ["beam", "最近消息"], ["waiting", "等待回复"]] :
+      [["direct", "直接提及"], ["waiting", "群发或频道提及"], ["ring", "未指定接收者"]];
+    ctx.$("swarm-legend").replaceChildren(...legend.map(([kind, label]) => {
+      const item = node("span"); item.append(node("i", "", "sw-key-" + kind), document.createTextNode(tr(label))); return item;
     }));
-    const caption=ctx.$("swarm-replay-caption");
-    const post=ctx.step===null ? posts.at(-1) : current;
-    if(post) caption.replaceChildren(ctx.citation(post.seq),node("strong","@"+post.agent),node("span",post.text));
-    else caption.textContent=tr(n ? "回放起点" : "消息板暂无消息");
+    const caption = ctx.$("swarm-replay-caption");
+    const post = ctx.step === null ? posts.at(-1) : current;
+    if (post) caption.replaceChildren(ctx.citation(post.seq), node("strong", "@" + post.agent), node("span", post.text));
+    else caption.textContent = tr(n ? "回放起点" : "消息板暂无消息");
   }
 
-function stopReplay() {clearTimeout(ctx.replayTimer);ctx.playing=false;}
+  function stopReplay() { clearTimeout(ctx.replayTimer); ctx.playing = false; }
 
-function seek(value) {stopReplay();ctx.step=value;renderGraph();}
+  function seek(value) { stopReplay(); ctx.step = value; renderGraph(); }
 
-function scheduleStep() {
-    const posts=graphData().messages;
-    if(ctx.step>=posts.length) {stopReplay();renderGraph();return;}
-    const {real,speed}=graphOptions();
-    ctx.replayTimer=setTimeout(()=>{ctx.step++;renderGraph();scheduleStep();},replayDelay(posts,ctx.step,real,speed));
+  function scheduleStep() {
+    const posts = graphData().messages;
+    if (ctx.step >= posts.length) { stopReplay(); renderGraph(); return; }
+    const { real, speed } = graphOptions();
+    ctx.replayTimer = setTimeout(() => { ctx.step++; renderGraph(); scheduleStep(); }, replayDelay(posts, ctx.step, real, speed));
   }
 
-async function exportReplay() {
-    if(ctx.exporting || !ctx.overview || ctx.graphMode !== "mentions") return;
-    const version=ctx.selectionVersion, btn=ctx.$("swarm-export");
-    ctx.exporting=true;btn.disabled=true;btn.textContent=tr("导出中…");
+  async function exportReplay() {
+    if (ctx.exporting || !ctx.overview || ctx.graphMode !== "mentions") return;
+    const version = ctx.selectionVersion, btn = ctx.$("swarm-export");
+    ctx.exporting = true; btn.disabled = true; btn.textContent = tr("导出中…");
     try {
-      const {dataUrl,filename}=await exportGraphGif(graphData(),{...graphOptions(),width:ctx.$("swarm-sub-graph").clientWidth,
-        onProgress:n=>{btn.textContent=tr("导出中 {0}%",n);}});
-      if(version!==ctx.selectionVersion || !ctx.active || ctx.subtab!=="graph" || ctx.graphMode !== "mentions") return;
+      const { dataUrl, filename } = await exportGraphGif(graphData(), {
+        ...graphOptions(), width: ctx.$("swarm-sub-graph").clientWidth,
+        onProgress: n => { btn.textContent = tr("导出中 {0}%", n); },
+      });
+      if (version !== ctx.selectionVersion || !ctx.active || ctx.subtab !== "graph" || ctx.graphMode !== "mentions") return;
       const dialog = node("dialog");
       dialog.id = "swarm-gif-modal";
       dialog.setAttribute("aria-labelledby", "swarm-gif-title");
@@ -161,8 +151,8 @@ async function exportReplay() {
       ctx.$("swarm-panel").append(dialog);
       btn.disabled = false; btn.focus({ preventScroll: true });
       dialog.showModal();
-    } catch(e) {ctx.showToast?.(errorText(e.message));}
-    finally {ctx.exporting=false;btn.disabled=false;btn.textContent=tr("导出提及 GIF");}
+    } catch (e) { ctx.showToast?.(errorText(e.message)); }
+    finally { ctx.exporting = false; btn.disabled = false; btn.textContent = tr("导出提及 GIF"); }
   }
 
   return { loadFullGraph, graphData, hiveGroups, graphOptions, renderGraph, stopReplay, seek, scheduleStep, exportReplay };
