@@ -16,7 +16,7 @@ import { configuredStallLimits, readJsonSafe, resolveConfigPath } from '../../co
 export { TurnInterrupted };
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
-  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens, limits, sandboxUpgraded, interruptConfirmMs = 3000, platform,
+  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens = undefined, limits = undefined, sandboxUpgraded, interruptConfirmMs = 3000, platform = process.platform,
   sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
