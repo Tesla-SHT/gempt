@@ -49,9 +49,6 @@ export function stagePluginBundle(staged, { target, source, nodeBin, portable = 
   }
   copyTree(join(projectSource, 'core'), join(runtime, 'core'));
   copyTree(join(projectSource, 'magpie_plugin', 'lib'), join(runtime, 'magpie_plugin', 'lib'));
-  const runtimeUI = join(runtime, 'magpie_plugin', 'ui');
-  mkdirSync(runtimeUI, { recursive: true });
-  copyFileSync(join(projectSource, 'magpie_plugin', 'ui', 'http.js'), join(runtimeUI, 'http.js'));
   const sidecarFile = join(staged, 'sidecars', 'gempt_live', 'sidecar.json');
   if (existsSync(sidecarFile)) {
     const sidecar = JSON.parse(readFileSync(sidecarFile, 'utf8'));
@@ -440,7 +437,7 @@ export async function installAgy({ target, source, force = false, binDir, env = 
   ({ target, binDir } = agyInstallPaths(target, binDir, env));
   source = source && resolvePath(source);
   const nodeBin = resolveNodeExecutable({ env });
-  if (!/^node(?:\.exe)?$/i.test(basename(nodeBin))) throw new Error('Node.js 20.11+ is required. Add Node.js to the PATH of the Magpie process and reopen Magpie.');
+  if (!/^node(?:\.exe)?$/i.test(basename(nodeBin))) throw new Error('Node.js 22.13+ is required. Add Node.js to the PATH of the Magpie process and reopen Magpie.');
   if ([RUNTIME_ROOT, resolvePath(nodeBin), source].filter(Boolean).some((path) => withinPath(path, target))) {
     throw new Error(`Target ${target} contains the running GemPT package, source, or Node executable.`);
   }

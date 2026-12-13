@@ -1,23 +1,38 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
+import { probeLiveConsole, resolveLiveConsoleInfo, runDoctor } from '../core/cli-doctor.mjs';
+import {
+  createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatRootHelp,
+  formatRunLogs, formatRunReceipt, formatTimelineRow, formatUnifiedDiff, formatWorktreeApply,
+  formatWorktreeDiscard, formatWorktreeList, formatWorktreePrune, resolveOutputMode, supportsColor,
+} from '../core/cli-format.mjs';
+import { runWatch } from '../core/cli-watch.mjs';
 import { CLI_CHOICES, GEMPT_VERSION, getExecutionConfig, resolveSessionsDir } from '../core/config.mjs';
 import { compactRunsDatabase } from '../core/db-compact.mjs';
 import { queryEconomistAnalytics } from '../core/economist-telemetry.mjs';
 import { readHostContext } from '../core/host-context.mjs';
+import { readRunCached, runLiveOperation } from '../core/live-service.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
-import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
-  readRun, readWorkerContext, replyToolCall, steerRun, tryDelegateDispatch, validateExecTimeoutSec } from '../core/runs.mjs';
+import {
+  ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, listActiveRoster,
+  pendingToolCalls, readRun, readWorkerContext, replyToolCall, stateEntries, steerRun,
+  tryDelegateDispatch, validateExecTimeoutSec,
+} from '../core/runs.mjs';
 import { resolvePath } from '../core/state.mjs';
 import { resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
-import { applyShareWorktree, diffShareWorktree, pruneShareWorktrees } from '../core/worktrees.mjs';
+import {
+  applyShareWorktree, assertShareWorktree, diffShareWorktree, pruneShareWorktrees,
+  removeShareWorktree, syncPrunedWorktreeSessions, worktreesRoot,
+} from '../core/worktrees.mjs';
 import { findCodexCli } from '../magpie_plugin/lib/app-server-manager.mjs';
 import {
   DEFAULT_TIERS, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES, buildMcpSnippet,
@@ -31,18 +46,31 @@ const ECONOMICS_RANGES = ['1h', '6h', 'today', '24h', '7d', '30d', 'all'];
 const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: string,
   family: string, session: string, host: string };
 const commands = {
+  doctor: { fix: flag, compact: flag },
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
-  'restart-server': { force: flag }, version: {}, mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
+  'restart-server': { force: flag },
+  version: {},
+  mcp: {},
+  discover: {},
+  ui: { print: flag },
+  logs: { tail: string, follow: { ...flag, short: 'f' } },
+  watch: { interval: string, once: flag, active: flag },
+  status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
     'heartbeat-sec': string, 'stale-sec': string },
   economics: { range: string, host: string, limit: string },
   'compact-db': { 'sessions-dir': string, 'dry-run': flag, 'no-archive': flag },
   init: { 'non-interactive': flag, failover: string, sandbox: string,
     'utility-model': string, 'dry-run': flag },
-  tier: {}, sandbox: {}, effort: { tier: string }, steer: {}, interrupt: {},
-  'reply-tool': { failure: flag, text: string, message: string }, 'prune-worktrees': { 'max-age-hours': string },
-  worktree: { check: flag },
+  tier: {},
+  sandbox: {},
+  effort: { tier: string },
+  steer: {},
+  interrupt: {},
+  'reply-tool': { failure: flag, text: string, message: string },
+  'prune-worktrees': { 'max-age-hours': string },
+  worktree: { check: flag, '3way': flag, force: flag, 'max-age-hours': string, all: flag },
   'print-mcp': { installed: flag, target: string },
   board: { 'worker-context': string, swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
     'reply-to': string, channel: string, 'request-id': string, status: flag, 'no-mentions-only': flag,
@@ -53,11 +81,15 @@ const commands = {
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
+  doctor: '[--fix] [--compact]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
   run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI]`,
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
   mcp: '',
   discover: '',
+  ui: '[--print]',
+  logs: '<RUN_ID> [--tail N] [--follow|-f]',
+  watch: '[--interval MS] [--once] [--active]',
   economics: '[--range 1h|6h|today|24h|7d|30d|all] [--host ID] [--limit N]',
   'compact-db': '[--sessions-dir PATH] [--dry-run] [--no-archive]',
   'restart-server': '[--force]',
@@ -70,8 +102,11 @@ const usages = {
   'reply-tool': 'RUN_ID CALL_ID TEXT|- [--failure]\n       gempt reply-tool RUN_ID [CALL_ID] (--text | --message) TEXT|- [--failure]',
   'prune-worktrees': '[REPO_PATH] [--max-age-hours N]',
   worktree: {
+    list: '[REPO_PATH] [--all]',
     diff: '<RUN_ID|PATH>',
-    apply: '<RUN_ID|PATH> [--check]',
+    apply: '<RUN_ID|PATH> [--check] [--3way]',
+    discard: '<RUN_ID|PATH> [--force]',
+    prune: '[REPO_PATH] [--max-age-hours N]',
   },
   'print-mcp': '[--installed] [--target PATH]',
   board: {
@@ -100,12 +135,13 @@ function usage(command, action) {
   if (command === 'wait') return waitUsage('gempt wait');
   if (command === 'status') return STATUS_USAGE;
   const syntax = Object.hasOwn(usages, command) ? usages[command] : undefined;
-  if (syntax === undefined) return `Usage: gempt <${[...Object.keys(commands), 'wait'].join('|')}> [options]\n       gempt COMMAND --help`;
-  if (typeof syntax === 'string') return `Usage: gempt ${command}${syntax ? ` ${syntax}` : ''} [--config PATH] [--json]`;
+  if (syntax === undefined) return formatRootHelp({ version: GEMPT_VERSION, color: supportsColor() });
+  if (typeof syntax === 'string') return `Usage: gempt ${command}${syntax ? ` ${syntax}` : ''} [--config PATH] [--json] [--human]`;
   const actions = Object.hasOwn(syntax, action) ? [action] : Object.keys(syntax);
+  const swarmFlag = ['board', 'swarm'].includes(command) ? ' [--swarm SWARM_ID]' : '';
   const shared = command === 'swarm' ? ' [--cwd PATH] [--host ID]' : '';
   return actions.map((name, i) => `${i ? '       ' : 'Usage: '}gempt ${command} ${name}${syntax[name] ? ` ${syntax[name]}` : ''}`
-    + ` [--swarm SWARM_ID]${shared} [--config PATH] [--json]`).join('\n');
+    + `${swarmFlag}${shared} [--config PATH] [--json] [--human]`).join('\n');
 }
 
 async function readStdin() {
@@ -113,7 +149,29 @@ async function readStdin() {
   for await (const chunk of process.stdin.setEncoding('utf8')) text += chunk;
   return text;
 }
-const print = (value) => console.log(JSON.stringify(value, null, 2));
+const printJson = (value) => console.log(JSON.stringify(value, null, 2));
+
+function runGit(cwd, args, input) {
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const res = spawnSync('git', ['-C', cwd, '--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], {
+    encoding: 'utf8',
+    env: gitEnv,
+    timeout: 30_000,
+    input,
+    windowsHide: true,
+  });
+  if (res.error) throw res.error;
+  return res;
+}
+
+function gitTopLevel(cwd) {
+  try {
+    const res = runGit(cwd, ['rev-parse', '--path-format=absolute', '--show-toplevel']);
+    return res.status === 0 && res.stdout.trim() ? resolvePath(res.stdout.trim()) : null;
+  } catch {
+    return null;
+  }
+}
 
 function formatEconomicsSummary(report) {
   const s = report.summary || {};
@@ -263,6 +321,223 @@ async function runBoard(action, operand, values, configPath) {
   return JSON.parse(response.content[0].text);
 }
 
+function resolveWorktreeTarget(targetArg, sessionsDir) {
+  let sourceCwd = process.cwd();
+  let worktreePath;
+  let runId = null;
+  if (existsSync(targetArg)) {
+    worktreePath = resolvePath(targetArg);
+    try {
+      const common = runGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.status === 0 && common.stdout.trim()) {
+        const repoFromWt = dirname(resolvePath(common.stdout.trim()));
+        if (existsSync(repoFromWt)) sourceCwd = repoFromWt;
+      }
+    } catch { /* fall back to cwd */ }
+  } else {
+    const run = readRun(targetArg, sessionsDir);
+    if (!run.worktree_path) throw new Error(`Run ${targetArg} has no share worktree.`);
+    worktreePath = run.worktree_path;
+    runId = run.run_id;
+    if (run.source_cwd) sourceCwd = run.source_cwd;
+  }
+  return { worktreePath, sourceCwd, runId };
+}
+
+function listManagedWorktrees({ repoPath, all = false, sessionsDir }) {
+  const root = worktreesRoot(process.env);
+  const filterRepo = !all && repoPath ? gitTopLevel(resolvePath(repoPath)) : (!all ? gitTopLevel(process.cwd()) : null);
+  let entries = [];
+  try {
+    entries = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== 'branches');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  const activePaths = new Set();
+  try {
+    for (const r of listActiveRoster({ limit: Infinity, sessionsDir, includeUnconfirmed: true })) {
+      if (r.worktree_path) activePaths.add(resolvePath(r.worktree_path));
+    }
+  } catch { /* ignore */ }
+
+  const runByWorktree = new Map();
+  try {
+    for (const entry of stateEntries(sessionsDir).slice(0, 200)) {
+      try {
+        const record = readRunCached(entry.id, sessionsDir, { stat: entry.stat, readonly: true });
+        if (record.worktree_path) {
+          const resolved = resolvePath(record.worktree_path);
+          if (!runByWorktree.has(resolved)) runByWorktree.set(resolved, record);
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+
+  const worktrees = [];
+  for (const entry of entries) {
+    const wtPath = resolvePath(join(root, entry.name));
+    let sourceRepo = null;
+    try {
+      const common = runGit(wtPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.status === 0 && common.stdout.trim()) sourceRepo = dirname(resolvePath(common.stdout.trim()));
+    } catch { /* broken worktree */ }
+    if (filterRepo && sourceRepo && sourceRepo !== filterRepo) continue;
+
+    let changedCount = 0;
+    let untrackedCount = 0;
+    try {
+      const st = runGit(wtPath, ['status', '--porcelain', '--untracked-files=all']);
+      if (st.status === 0) {
+        for (const line of st.stdout.split(/\r?\n/).filter(Boolean)) {
+          if (line.startsWith('??')) untrackedCount++;
+          else changedCount++;
+        }
+      }
+    } catch { /* ignore */ }
+
+    const stat = statSync(wtPath, { throwIfNoEntry: false });
+    const run = runByWorktree.get(wtPath) || null;
+    worktrees.push({
+      id: entry.name,
+      path: wtPath,
+      source_repo: sourceRepo,
+      run_id: run?.run_id || null,
+      session_id: run?.session_id || entry.name,
+      state: run?.state || null,
+      active: activePaths.has(wtPath),
+      dirty: changedCount > 0 || untrackedCount > 0,
+      changed_count: changedCount,
+      untracked_count: untrackedCount,
+      broken: !lstatSync(join(wtPath, '.git'), { throwIfNoEntry: false }),
+      mtime_ms: stat?.mtimeMs || null,
+    });
+  }
+  worktrees.sort((a, b) => (Number(b.active) - Number(a.active)) || ((b.mtime_ms || 0) - (a.mtime_ms || 0)));
+  return { root, filter_repo: filterRepo, worktrees };
+}
+
+function applyWorktreeWith3Way(worktreePath, sourceCwd, { checkOnly = false } = {}) {
+  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(worktreePath, sourceCwd);
+  if (untrackedFiles.length) {
+    throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
+  }
+  if (!diff.trim()) return { ok: true, checked: true, applied: false, changed: false, three_way: true };
+  const sourceRoot = gitTopLevel(sourceCwd);
+  if (!sourceRoot) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
+
+  const cleanCheck = runGit(sourceRoot, ['apply', '--check', '-'], diff);
+  if (cleanCheck.status === 0) {
+    if (!checkOnly) {
+      const applied = runGit(sourceRoot, ['apply', '-'], diff);
+      if (applied.status !== 0) {
+        throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
+      }
+    }
+    return { ok: true, checked: true, applied: !checkOnly, changed: true, three_way: false };
+  }
+
+  const threeWayArgs = ['apply', '--3way', ...(checkOnly ? ['--check'] : []), '-'];
+  const applied3 = runGit(sourceRoot, threeWayArgs, diff);
+  if (applied3.status !== 0) {
+    throw new Error(`Share worktree 3-way apply conflict with the source working tree. ${(applied3.stderr || applied3.stdout).trim()}`);
+  }
+  return { ok: true, checked: true, applied: !checkOnly, changed: true, three_way: true };
+}
+
+function discardWorktree(worktreePath, sourceCwd, { force = false, sessionsDir } = {}) {
+  const resolvedWt = assertShareWorktree(sourceCwd, worktreePath);
+  const busy = listActiveRoster({ limit: Infinity, sessionsDir, includeUnconfirmed: true })
+    .some((r) => r.worktree_path && resolvePath(r.worktree_path) === resolvedWt);
+  if (busy) throw new Error(`Cannot discard share worktree ${resolvedWt} while an active run is using it.`);
+
+  const repoRoot = gitTopLevel(sourceCwd) || resolvePath(sourceCwd);
+  if (removeShareWorktree(repoRoot, resolvedWt, process.env, { sessionsDir })) {
+    return { ok: true, discarded: true, forced: false, worktree_path: resolvedWt, source_repo: repoRoot, synced_sessions: [] };
+  }
+  if (!force) {
+    throw new Error(`Cannot discard dirty or unmerged share worktree: ${resolvedWt}`);
+  }
+  const removed = runGit(repoRoot, ['worktree', 'remove', '--force', resolvedWt]);
+  if (removed.status !== 0) {
+    throw new Error(`Failed to force-remove share worktree: ${(removed.stderr || removed.stdout).trim()}`);
+  }
+  const synced = syncPrunedWorktreeSessions(repoRoot, resolvedWt, sessionsDir);
+  return { ok: true, discarded: true, forced: true, worktree_path: resolvedWt, source_repo: repoRoot, synced_sessions: synced };
+}
+
+function tryOpenBrowser(url) {
+  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return { opened: false, reason: 'headless_ssh' };
+  }
+  const cmd = process.platform === 'darwin'
+    ? ['open', [url]]
+    : process.platform === 'win32'
+      ? ['cmd', ['/c', 'start', '', url]]
+      : ['xdg-open', [url]];
+  try {
+    const child = spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => {});
+    child.unref();
+    return { opened: true };
+  } catch (error) {
+    return { opened: false, reason: error.message };
+  }
+}
+
+async function runLogsCommand(runId, { tail = 40, follow = false, json = false, color = supportsColor(), sessionsDir, configPath }) {
+  const maxEvents = Math.min(200, Math.max(tail, 60));
+  const fetchStream = () => runLiveOperation('stream', { run_id: runId, max_events: maxEvents }, { sessionsDir, configPath });
+  const initial = await fetchStream();
+  if (!follow) {
+    if (json) printJson(initial);
+    else console.log(formatRunLogs(initial, { color, tail }));
+    return 0;
+  }
+
+  const st = createStyle(color);
+  const seen = new Set();
+  const rowKey = (row) => JSON.stringify([row.type, row.id ?? null, row.exit_code ?? null, row.status ?? null, row.text?.length ?? 0, row.output?.length ?? 0]);
+
+  if (json) {
+    console.log(JSON.stringify({ type: 'snapshot', run: initial.run, timeline: (initial.timeline || []).slice(-tail) }));
+  } else {
+    console.log(formatRunLogs(initial, { color, tail }));
+  }
+  for (const row of initial.timeline || []) seen.add(rowKey(row));
+  let lastState = initial.run?.state;
+
+  if (!ACTIVE_STATES.has(lastState)) return 0;
+
+  let stop = false;
+  const onStop = () => { stop = true; };
+  process.once('SIGINT', onStop);
+  process.once('SIGTERM', onStop);
+  try {
+    while (!stop && ACTIVE_STATES.has(lastState)) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (stop) break;
+      const next = await fetchStream();
+      for (const row of next.timeline || []) {
+        const key = rowKey(row);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (json) console.log(JSON.stringify({ type: 'event', event: row }));
+        else for (const line of formatTimelineRow(row, st)) console.log(line);
+      }
+      if (next.run?.state !== lastState) {
+        lastState = next.run?.state;
+        if (json) console.log(JSON.stringify({ type: 'state', state: lastState, run_id: runId }));
+        else console.log(`\n${st.bold('State changed:')} ${lastState}`);
+      }
+    }
+  } finally {
+    process.off('SIGINT', onStop);
+    process.off('SIGTERM', onStop);
+  }
+  return lastState === 'failed' || lastState === 'interrupted' ? 1 : 0;
+}
+
 async function main([command, ...args]) {
   if (!command || command === '--help' || command === '-h') {
     console.log(usage());
@@ -272,7 +547,7 @@ async function main([command, ...args]) {
   if (command === 'wait') return runWait(args, { command: 'gempt wait' });
   if (!Object.hasOwn(commands, command)) throw new Error(`Unknown command '${command}'.`);
   const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: command === 'board',
-    options: { ...commands[command], config: string, json: flag, help: { ...flag, short: 'h' } } });
+    options: { ...commands[command], config: string, json: flag, human: flag, help: { ...flag, short: 'h' } } });
   if (values.help) {
     console.log(usage(command, positionals[0]));
     return;
@@ -295,7 +570,7 @@ async function main([command, ...args]) {
   const sizes = {
     tier: [0, 1], sandbox: [0, 1], effort: [0, 1], steer: [2], interrupt: [1], status: [0, 1],
     'reply-tool': [1, 2, 3], 'prune-worktrees': [0, 1], worktree: [1, 2],
-    board: [1, 2], swarm: [1, 2],
+    board: [1, 2], swarm: [1, 2], logs: [1],
   };
   if (!(sizes[command] || [0]).includes(positionals.length)) throw new Error(`Unexpected arguments for gempt ${command}.`);
   if (command === 'version') {
@@ -304,12 +579,73 @@ async function main([command, ...args]) {
   }
   const configPath = resolveConfigPath(values.config);
   const config = readJsonSafe(configPath);
+  const sessionsDir = resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
   const [value, second, third] = positionals;
   const target = agyInstallPaths(values.target).target;
+  const mode = resolveOutputMode({ command, action: value, json: Boolean(values.json), human: Boolean(values.human) });
+  const color = supportsColor();
   let result;
   switch (command) {
     case 'mcp':
       return serveStdio(process.stdin, process.stdout, { ...process.env, GEMPT_CONFIG: configPath });
+    case 'doctor': {
+      const report = await runDoctor({
+        configPath,
+        sessionsDir,
+        cwd: process.cwd(),
+        fix: Boolean(values.fix),
+        compact: Boolean(values.compact),
+      });
+      if (mode === 'json') printJson(report);
+      else console.log(formatDoctorReport(report, { color }));
+      return report.ok ? 0 : 1;
+    }
+    case 'ui': {
+      const info = resolveLiveConsoleInfo({ configPath });
+      const probe = await probeLiveConsole(info.url, 600);
+      if (values.json) {
+        printJson({ ok: true, url: info.url, port: info.port, running: probe.reachable, opened: false });
+        return 0;
+      }
+      if (values.print) {
+        console.log(info.url);
+        return 0;
+      }
+      const st = createStyle(color);
+      const opened = tryOpenBrowser(info.url);
+      console.log(`${st.bold('GemPT Console:')} ${st.cyan(info.url)}  ${probe.reachable ? st.green('(listening)') : st.yellow('(not listening — start Magpie)')}`);
+      if (opened.opened) {
+        console.log(st.dim('Opened in default browser.'));
+      } else if (opened.reason === 'headless_ssh') {
+        console.log(st.dim(`Headless/SSH detected. Forward port via: ssh -L ${info.port}:127.0.0.1:${info.port} <host>`));
+        console.log(st.dim('Or run `gempt watch` for a zero-dep live terminal dashboard.'));
+      }
+      return 0;
+    }
+    case 'logs': {
+      const tail = values.tail !== undefined ? Number(values.tail) : 40;
+      if (!Number.isSafeInteger(tail) || tail < 1 || tail > 200) throw new Error('Invalid --tail value (1..200).');
+      return runLogsCommand(value, {
+        tail,
+        follow: Boolean(values.follow),
+        json: mode === 'json',
+        color,
+        sessionsDir,
+        configPath,
+      });
+    }
+    case 'watch': {
+      const intervalMs = values.interval !== undefined ? Number(values.interval) : 1500;
+      if (!Number.isFinite(intervalMs) || intervalMs < 250) throw new Error('Invalid --interval value (ms >= 250).');
+      return runWatch({
+        intervalMs,
+        once: Boolean(values.once),
+        activeOnly: Boolean(values.active),
+        json: Boolean(values.json),
+        configPath,
+        sessionsDir,
+      });
+    }
     case 'run': {
       const access = choose(values.access, ['change', 'inspect'], '--access') ?? 'change';
       const workspace = choose(values.workspace, ['inherit', 'share'], '--workspace') ?? 'inherit';
@@ -330,13 +666,17 @@ async function main([command, ...args]) {
       if (ACTIVE_STATES.has(state) || state === 'interrupted') {
         const wait_command = buildWaitCommand(run_id);
         const pending = pendingToolCalls(run)[0];
-        print({ ...receipt, wait_command, ...(pending && {
+        const payload = { ...receipt, wait_command, ...(pending && {
           pending_tool_call: pending, reply_command: buildReplyCommand(run_id, pending.call_id),
-        }) });
+        }) };
+        if (mode === 'json') printJson(payload);
+        else console.log(formatRunReceipt(payload, { color }));
         return Number(state === 'interrupted');
       }
-      const { model, reasoning_effort, verification, usage, text } = run;
-      print({ ...receipt, model, reasoning_effort, verification, usage, text });
+      const { model, reasoning_effort, verification, usage: runUsage, text } = run;
+      const payload = { ...receipt, model, reasoning_effort, verification, usage: runUsage, text };
+      if (mode === 'json') printJson(payload);
+      else console.log(formatRunReceipt(payload, { color }));
       return Number(['failed', 'unverified'].includes(verification?.status));
     }
     case 'ask': {
@@ -359,8 +699,8 @@ async function main([command, ...args]) {
         throw new Error('Use a positional RUN_ID or a run ID option.');
       }
       if (value !== undefined) values['run-id'] = value;
-      if (Object.keys(values).some((key) => !['config', 'json'].includes(key))) {
-        return runWait(['status', ...Object.entries(values).filter(([key]) => !['config', 'json'].includes(key))
+      if (Object.keys(values).some((key) => !['config', 'json', 'human'].includes(key))) {
+        return runWait(['status', ...Object.entries(values).filter(([key]) => !['config', 'json', 'human'].includes(key))
           .flatMap(([key, entry]) => entry === true ? [`--${key}`] : [`--${key}`, entry])], {
           readOnly: true, configPath, sessionsDir: resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR),
         });
@@ -372,25 +712,24 @@ async function main([command, ...args]) {
       const range = choose(values.range, ECONOMICS_RANGES, '--range') ?? '7d';
       const limit = values.limit !== undefined ? Number(values.limit) : 25;
       if (!Number.isSafeInteger(limit) || limit < 0 || limit > 200) throw new Error('Invalid --limit value.');
-      const sessionsDir = resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
       result = queryEconomistAnalytics(sessionsDir, {
         range,
         hostConversationId: values.host?.trim() || null,
         limit,
       });
-      if (!values.json) {
+      if (mode !== 'json') {
         console.log(formatEconomicsSummary(result));
         return;
       }
       break;
     }
     case 'compact-db': {
-      const sessionsDir = resolveSessionsDir(values['sessions-dir'] || process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
-      result = compactRunsDatabase(sessionsDir, {
+      const compactDir = resolveSessionsDir(values['sessions-dir'] || process.env.GEMPT_SESSIONS_DIR || config?.sessions_dir);
+      result = compactRunsDatabase(compactDir, {
         dryRun: values['dry-run'] === true,
         archiveCommands: values['no-archive'] !== true,
       });
-      if (!values.json) {
+      if (mode !== 'json') {
         console.log(formatCompactionStats(result));
         return;
       }
@@ -399,7 +738,8 @@ async function main([command, ...args]) {
     case 'restart-server': {
       const { controlResident } = await import('../magpie_plugin/lib/app-server-control.mjs');
       result = await controlResident('restart_server', { force: values.force === true }, configPath);
-      print(result);
+      if (mode === 'json') printJson(result);
+      else console.log(formatGenericResult(command, result, { color }));
       return result.ok ? 0 : 1;
     }
     case 'discover': {
@@ -467,20 +807,52 @@ async function main([command, ...args]) {
       break;
     }
     case 'worktree': {
-      const action = choose(value, ['diff', 'apply'], 'worktree action');
-      if (!second) throw new Error(`gempt worktree ${action} requires a run ID or worktree path.`);
-      if (action === 'diff' && values.check) throw new Error('--check is only valid for gempt worktree apply.');
-      let sourceCwd = process.cwd();
-      let worktreePath;
-      if (existsSync(second)) worktreePath = resolvePath(second);
-      else {
-        const run = readRun(second, resolveSessionsDir(process.env.GEMPT_SESSIONS_DIR));
-        if (!run.worktree_path) throw new Error(`Run ${second} has no share worktree.`);
-        worktreePath = run.worktree_path;
-        if (run.source_cwd) sourceCwd = run.source_cwd;
+      const action = choose(value, ['list', 'diff', 'apply', 'discard', 'prune'], 'worktree action');
+      if (action === 'list') {
+        result = listManagedWorktrees({ repoPath: second, all: Boolean(values.all), sessionsDir });
+        if (mode !== 'json') {
+          console.log(formatWorktreeList(result, { color }));
+          return;
+        }
+        break;
       }
-      result = action === 'diff' ? diffShareWorktree(worktreePath, sourceCwd)
-        : applyShareWorktree(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) });
+      if (action === 'prune') {
+        const repoPath = resolvePath(second || process.cwd());
+        const hours = values['max-age-hours'] !== undefined ? Number(values['max-age-hours']) : 168;
+        if (!Number.isFinite(hours) || hours < 0) throw new Error('Invalid --max-age-hours value.');
+        result = pruneShareWorktrees(repoPath, { maxAgeMs: hours * 3600 * 1000, sessionsDir });
+        if (mode !== 'json') {
+          console.log(formatWorktreePrune(result, { color }));
+          return;
+        }
+        break;
+      }
+      if (!second) throw new Error(`gempt worktree ${action} requires a run ID or worktree path.`);
+      if (action !== 'apply' && values.check) throw new Error('--check is only valid for gempt worktree apply.');
+      if (action !== 'apply' && values['3way']) throw new Error('--3way is only valid for gempt worktree apply.');
+      if (action !== 'discard' && values.force) throw new Error('--force is only valid for gempt worktree discard.');
+      const { worktreePath, sourceCwd, runId } = resolveWorktreeTarget(second, sessionsDir);
+      if (action === 'diff') {
+        result = diffShareWorktree(worktreePath, sourceCwd);
+        if (mode !== 'json') {
+          console.log(formatUnifiedDiff(result, { color, label: `Worktree diff (${runId || worktreePath})` }));
+          return;
+        }
+      } else if (action === 'apply') {
+        result = values['3way']
+          ? applyWorktreeWith3Way(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) })
+          : applyShareWorktree(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) });
+        if (mode !== 'json') {
+          console.log(formatWorktreeApply(result, { color }));
+          return;
+        }
+      } else if (action === 'discard') {
+        result = discardWorktree(worktreePath, sourceCwd, { force: Boolean(values.force), sessionsDir });
+        if (mode !== 'json') {
+          console.log(formatWorktreeDiscard(result, { color }));
+          return;
+        }
+      }
       break;
     }
     case 'prune-worktrees': {
@@ -552,14 +924,19 @@ async function main([command, ...args]) {
     }
   }
   if (result?.ok === false) throw new Error(result.error || `${command} failed.`);
-  print(result);
+  if (mode === 'json') printJson(result);
+  else console.log(formatGenericResult(command, result, { color }));
 }
 
 try {
   process.exitCode = (await main(process.argv.slice(2))) || 0;
 } catch (error) {
-  console.error(error.message);
   const [, , command, firstArgument] = process.argv;
-  console.error(usage(command, firstArgument));
+  console.error(formatCliError(error, {
+    command,
+    firstArgument,
+    configPath: resolveConfigPath(),
+    usageFn: usage,
+  }));
   process.exitCode = 1;
 }
