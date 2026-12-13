@@ -6,6 +6,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path
 const runtime = existsSync(new URL('./runtime/core/host-context.mjs', import.meta.url)) ? './runtime/' : '../';
 const [
   { WORKLOAD },
+  { cleanupHookState, gitDirectoryCommand, metadataSegment },
   { bindToolCwd, readHostContext, updateHostContext },
   { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
@@ -13,6 +14,7 @@ const [
   { readRunReceiptSnapshot, turnFreshControl, turnQuotas },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
+  import(`${runtime}core/hook-diagnostics.mjs`),
   import(`${runtime}core/host-context.mjs`),
   import(`${runtime}core/state.mjs`),
   import(`${runtime}core/config.mjs`),
@@ -87,38 +89,6 @@ function gemptCommand(command) {
   return /^gempt(?:-wait)?(?:\.(?:cmd|exe|bat))?$/i.test(executable)
     || /^node(?:\.exe)?$/i.test(executable)
       && /(?:^|[/\\])(?:bin[/\\]gempt\.mjs|core[/\\]wait\.mjs|gempt-wait\.mjs)$/i.test(script.replace(/^(['"])(.*)\1$/, '$2'));
-}
-
-function gitDirectoryCommand(segment) {
-  return segment.replace(/^(git(?:\.exe)?)\s+(-C)\s+("[^"]+"|'[^']+'|[^\s"']+)\s+/i, (prefix, git, flag, path) => {
-    const quoted = path[0] === '"' || path[0] === "'";
-    const dir = quoted ? path.slice(1, -1) : path;
-    // Git's lowercase -c sets config, and a trailing backslash can escape the delimiter.
-    return flag === '-C' && !dir.endsWith('\\') && (quoted || !/[*?\[\]]/.test(dir)) ? `${git} ` : prefix;
-  });
-}
-
-function metadataSegment(segment) {
-  // Nested shell evaluation and redirection can read content inside a listing.
-  if (/[&`$(){}<>]/.test(segment)) return false;
-  const [, verb, rawArgs = ''] = /^git(?:\.exe)?\s+(status|branch|log|rev-parse|tag)(?:\s+(.*))?$/i.exec(gitDirectoryCommand(segment)) || [];
-  if (!verb) return false;
-  if (verb.toLowerCase() === 'rev-parse') return true;
-  const rest = rawArgs.trim();
-  const words = [...rest.matchAll(/(?:^|\s+)(?:"([^"\\]*)"|'([^']*)'|([^\s"'\\*?\[\]]+))(?=\s|$)/g)];
-  if (words.map(([word]) => word).join('') !== rest) return false;
-  const args = words.map(([, doubleQuoted, singleQuoted, bare]) => doubleQuoted ?? singleQuoted ?? bare);
-  if (verb.toLowerCase() === 'status') return args.every(arg => !arg.startsWith('-') || arg === '--'
-    || /^-[sbz]+$|^-u(?:no|normal|all)?$|^-M\d*%?$/.test(arg)
-    || /^--(?:short|long|branch|show-stash|(?:no-)?ahead-behind|null|no-renames|no-column)$/.test(arg)
-    || /^--(?:porcelain|untracked-files|ignored|ignore-submodules|column|find-renames)(?:=[\w,%.-]+)?$/.test(arg));
-  if (verb.toLowerCase() === 'log') {
-    // Options such as -p, -L and --stat turn a history probe into a diff.
-    return args.every(arg => /^(?:[^-]\S*|-\d+|-n\d*|--(?:oneline|graph|all|decorate|no-decorate|first-parent|merges|no-merges|reverse|date-order|topo-order)|--(?:max-count|format|pretty|date|since|until|author)=\S+|--)$/.test(arg));
-  }
-  // Bare branch/tag names create refs. Only exempt listing forms.
-  return args.every(arg => /^(?:-a|-r|-v{1,2}|-l|--(?:list|all|remotes|show-current)|--(?:sort|format)=\S+)$/.test(arg)
-    || (args.includes('--list') || args.includes('-l')) && !arg.startsWith('-'));
 }
 
 function delegateSegments(command) {
@@ -391,7 +361,24 @@ function updateTurn(state, payload, event, promptHash) {
   return state.turn_key;
 }
 
-async function healthy(family, cfg, getRunSnapshot) {
+function recentFailures(getRunSnapshot) {
+  try {
+    const { latest, strictError } = getRunSnapshot();
+    if (strictError) return false;
+    const configured = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
+    const window = Number.isNaN(configured) ? 600 : configured;
+    let failures = 0;
+    for (const record of latest) {
+      if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
+      const finished = typeof record.finished_at === 'number' ? record.finished_at : record.mtimeMs / 1000;
+      if (now() - finished > window || record.state === 'finished') break;
+      if (++failures >= 2) return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function runnerProblem(family, cfg) {
   const [{ resolveRunnerId }, { pidAlive }] = await Promise.all([
     import(`${runtime}core/runners/registry.mjs`),
     import(`${runtime}magpie_plugin/lib/app-server-process.mjs`),
@@ -402,34 +389,24 @@ async function healthy(family, cfg, getRunSnapshot) {
   const tier = cfg?.tiers?.[policy?.default_tier || 'sonnet'];
   const model = pairing && pairing !== 'default' ? pairing : tier?.exec_model || tier?.consult_model;
   const runner = resolveRunnerId({ cfg: cfg || {}, model });
-  if (!runner.ok && !['auto', 'codex'].includes(cfg?.execution?.default_cli || 'auto')) return false;
+  if (!runner.ok && !['auto', 'codex'].includes(cfg?.execution?.default_cli || 'auto')) return runner.error;
   if (!runner.ok || runner.cli === 'codex') {
     const overridePath = text(process.env.GEMPT_APP_SERVER_STATE);
     let state;
     try {
       state = readJsonSafe(overridePath ? resolvePath(overridePath) : join(dirname(configPath), 'app-server.json'));
     } catch {
-      return false;
+      return null;
     }
     const pid = Math.trunc(Number(state?.pid));
-    if (state?.status !== 'running' || state.healthy === false || !state.ws_url || !pidAlive(pid)) return false;
-  }
-  try {
-    const { latest, strictError } = getRunSnapshot();
-    if (strictError) return true;
-    const configuredWindow = Number(text(process.env.GEMPT_CIRCUIT_WINDOW_SEC) || 600);
-    const window = Number.isNaN(configuredWindow) ? 600 : configuredWindow;
-    let failures = 0;
-    for (const record of latest) {
-      if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
-      const finished = typeof record.finished_at === 'number' ? record.finished_at : record.mtimeMs / 1000;
-      if (now() - finished > window || record.state === 'finished') break;
-      if (++failures >= 2) return false;
+    if (!state) return 'Codex app-server state is unavailable. Check gpt_ctl status.';
+    if (state.status !== 'running' || state.healthy === false || !state.ws_url || !pidAlive(pid)) {
+      const cause = state.status !== 'running' ? `status=${state.status || 'unknown'}` : state.healthy === false
+        ? 'health check failed' : !state.ws_url ? 'missing WebSocket endpoint' : `PID ${pid} is not running`;
+      return `GemPT runner is unhealthy (${cause}). Use gpt_ctl(action="restart_server") or request an explicit override.`;
     }
-    return true;
-  } catch {
-    return true;
   }
+  return null;
 }
 
 function normalizedPath(path) {
@@ -513,6 +490,7 @@ export async function handle(payload) {
   const hookEventName = payload.hookEventName ?? payload.hook_event_name ?? (payload.toolCall ? 'PreToolUse' : undefined);
   const request = hookEventName === 'PreToolUse' ? toolRequest(payload) : null;
   const conversationId = text(payload.conversationId) || text(payload.conversation_id) || text(request?.dispatches[0]?.[1]?.host_conversation_id);
+  if (conversationId) cleanupHookState(stateFilePath(conversationId));
   const family = modelName === 'gemini-pro-orchestrator' ? 'carbon'
     : /(?:^|[^a-z0-9])(hydrogen|neon|carbon)(?:$|[^a-z0-9])/i.exec(String(modelName))?.[1]?.toLowerCase();
   if (hookEventName !== 'PreToolUse' || workspacePaths?.length) {
@@ -641,7 +619,6 @@ export async function handle(payload) {
     }
     if (name === 'call_mcp_tool') return allow;
     if (!execEnabled || bypass) return allow;
-    const unhealthy = { decision: 'deny', reason: `[GemPT ${modeTag}] GemPT runner is unhealthy or unreachable. Use gpt_ctl(action="restart_server") or ask the user for an explicit override ("skip GemPT").` };
     const write = name === 'edit_file' || name === 'write_file';
     if (!write && name !== 'run_command' && !readTools.has(name)) return allow;
     const strictShell = name === 'run_command' && quotas.workspace_reads === 0 && quotas.non_metadata_commands === 0 && profile.native_subagents === 'host_only';
@@ -679,7 +656,8 @@ export async function handle(payload) {
     const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);
     const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
-      if (!await healthy(family, cfg, getRunSnapshot)) return unhealthy;
+      const problem = await runnerProblem(family, cfg).catch(() => null);
+      if (problem) return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] ${problem}` };
       return { decision: 'deny', reason: `[GemPT ${modeTag} Write Gate] Workspace edit (${gatedWrite || cwd}) routed to GemPT execution. `
         + `Use gpt_run(access="change", workspace="inherit")${leadMode ? ' for the GPT lead' : ' or gpt_swarm'} with cwd=${JSON.stringify(cwd)} and access="change". ${leadMode ? '' : concurrencyHint} ${waitHint}` };
     }
@@ -687,11 +665,13 @@ export async function handle(payload) {
     const checked = strictShell ? delegateSegments(command) : segments;
     const charges = { explore_count: Number(readTools.has(name)), cmd_count: Number(checked === null) };
     for (const segment of checked || []) {
-      if (metadataSegment(segment) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
+      if (metadataSegment(segment, readCwd) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
       charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
     }
     if (!charges.explore_count && !charges.cmd_count) return allow;
-    if (!await healthy(family, cfg, getRunSnapshot)) return unhealthy;
+    const recent = recentFailures(getRunSnapshot);
+    const problem = recent && await runnerProblem(family, cfg).catch(() => null);
+    const failureNotice = 'Two recent runs failed or have unknown outcomes. Inspect their receipts with gpt_ctl.';
     let readBytes = 0;
     if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name)) {
       const range = readRange(input);
@@ -714,19 +694,20 @@ export async function handle(payload) {
       if (readBytes >= 4 * 1024 && totalReadBytes > readBudget) {
         return { counter: 'read_bytes', count: totalReadBytes, limit: readBudget };
       }
+      if (recent) return null;
       if (readBytes) state.read_bytes = totalReadBytes;
       for (const [counter, charge] of Object.entries(charges)) state[counter] = (state[counter] || 0) + charge;
       state.updated_at = now();
       return null;
     });
-    if (!exceeded) return allow;
+    if (!exceeded) return recent ? { decision: 'deny', reason: `[GemPT ${modeTag}] ${problem || failureNotice}` } : allow;
     const { counter, count, limit } = exceeded;
     if (counter === 'read_bytes') return { decision: 'deny', reason: `[GemPT Balanced] This read would use ${count} bytes this turn (budget ${limit}). Request a smaller range or use gpt_ask(file_paths) / gpt_run.` };
     const exploring = counter === 'explore_count';
     const gate = exploring ? 'Explore Stop-Loss' : 'Command Gate';
     const activity = exploring ? 'workspace content read/search' : 'non-meta command';
     if (leadMode) return { decision: 'deny', reason: `[GemPT Autopilot ${gate}] ${autopilotBanner} ${waitHint}` };
-    return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${reviewRoute} `
+    return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${recent ? failureNotice + ' ' : ''}${reviewRoute} `
       + `${changeRoute} For repo work, use gpt_run(access="change", workspace="inherit") or gpt_ask(file_paths) (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint}` };
   }
   const routingKey = (execEnabled ? `${ordinary}:${concurrency}` : ordinary) + (scoped ? ':scoped' : '');
@@ -777,7 +758,7 @@ export async function handle(payload) {
       } else if (ordinary === 'assist' && !bypass) {
         rememberRouting(state);
         result.push(step(`[GemPT Assist] ${assistBanner}${bindingHint}`));
-      } else if (execEnabled && !bypass && await healthy(family, cfg, getRunSnapshot)) {
+      } else if (execEnabled && !bypass && !await runnerProblem(family, cfg).catch(() => null)) {
         rememberRouting(state);
         result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
       }

@@ -16,7 +16,8 @@ export function configDiagnostic(error, state = {}, platform = process.platform)
 
 const aclFailure = /helper_sandbox_lock_failed|SetNamedSecurityInfoW[\s\S]{0,512}?failed:\s*5\b|lock sandbox bin dir[\s\S]{0,512}?\.sandbox-bin[\s\S]{0,512}?failed/i;
 
-export function commandAclMonitor(state) {
+export function commandAclMonitor(state, platform = process.platform) {
+  if (platform !== 'win32') return () => null;
   const matched = new Set();
   const finished = new Set();
   const tails = new Map();

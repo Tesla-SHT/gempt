@@ -365,16 +365,25 @@ export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env,
   return removed;
 }
 
+export function pruneWorktreeMetadata(cwd, env = process.env) {
+  try { return git(cwd, ['worktree', 'prune', '--expire=now'], env).status === 0; }
+  catch { return false; }
+}
+
+export function worktreeCommonDir(cwd, env = process.env) {
+  return gitPath(cwd, '--git-common-dir', env);
+}
+
 export function pruneShareWorktrees(sourceRepo, { activePaths = new Set(), maxAgeMs = 7 * 24 * 3600 * 1000, env = process.env,
   sessionsDir = resolveSessionsDir(env.GEMPT_SESSIONS_DIR) } = /** @type {Record<string, any>} */ ({})) {
   const root = worktreesRoot(env);
   const repoRoot = gitPath(resolvePath(sourceRepo), '--show-toplevel', env);
-  if (!repoRoot) return { removed: [], kept: [] };
+  if (!repoRoot) return { removed: [], kept: [], metadata_pruned: false };
   const active = new Set([...activePaths].filter(Boolean).map((p) => resolvePath(p)));
   let entries;
   try { entries = readdirSync(root, { withFileTypes: true }); } catch (error) {
-    if (error.code === 'ENOENT') return { removed: [], kept: [] };
-    throw error;
+    if (error.code !== 'ENOENT') throw error;
+    entries = [];
   }
   const removed = [];
   const kept = [];
@@ -400,9 +409,10 @@ export function pruneShareWorktrees(sourceRepo, { activePaths = new Set(), maxAg
     if (pruned) removed.push(candidate);
     else kept.push(candidate);
   }
-  git(repoRoot, ['worktree', 'prune'], env);
-  return { removed, kept };
+  return { removed, kept, metadata_pruned: pruneWorktreeMetadata(repoRoot, env) };
 }
+
+export { pruneShareWorktrees as pruneWorktrees };
 
 export function ensureBranchWorkspace(cwd, sessionId, env = process.env) {
   const sid = validateSessionId(sessionId);

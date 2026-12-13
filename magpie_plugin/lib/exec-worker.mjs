@@ -1,3 +1,4 @@
+import { isInterruptedError } from '../../core/run-pipeline.mjs';
 import { createExecutionTools } from './tools.mjs';
 import { ACTIVE_STATES, cascadeChildRuns, interruptRun, readRun, runDirectory, runCancelRequested, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
@@ -100,9 +101,10 @@ try {
     outcome = { state: 'finished', result };
   }
 } catch (err) {
-  const isBudgetStop = err?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
-  if ((!(err instanceof TurnInterrupted) && !isBudgetStop) || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
-  outcome = { state: (err instanceof TurnInterrupted || isBudgetStop) ? 'interrupted' : 'failed', error: String(err?.message || err),
+  const interrupted = isInterruptedError(err);
+  if (!interrupted || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
+  outcome = { state: interrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
+    ...(err?.code === 'RUN_STALLED' ? { code: err.code } : {}),
     ...(err?.budget_guard ? { budget_guard: err.budget_guard } : {}),
     ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
 } finally { clearInterval(watchParent); }

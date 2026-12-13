@@ -11,12 +11,12 @@ import {
   readAppServerState, readServerTurn, terminalTurn, SANDBOX_TYPES, SWARM_DEVELOPER_INSTRUCTIONS, TERMINAL_INTERRUPT_ERR, textInput,
 } from './app-server-client.mjs';
 import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs';
-import { readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { configuredStallLimits, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 
 export { TurnInterrupted };
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
-  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens, sandboxUpgraded, interruptConfirmMs = 3000,
+  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens, limits, sandboxUpgraded, interruptConfirmMs = 3000, platform,
   sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
@@ -73,11 +73,11 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     }
   }
   state = readAppServerState(configPath, env, { newTurn: true });
-  const checkAcl = commandAclMonitor(state);
+  const checkAcl = commandAclMonitor(state, platform);
   let aclError;
   let aclInterrupt;
-  let budgetError;
-  let budgetInterrupt;
+  let guardError;
+  let guardInterrupt;
   if (state.gateway_url?.replace(/\/+$/, '') !== gatewayUrl) {
     throw new Error('共享 codex app-server 的 Magpie 网关与 GemPT 配置不一致。');
   }
@@ -101,7 +101,53 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   // The socket can close while a thread/turn RPC is still awaiting its response.
   completion.catch(() => {});
   const progress = { phase: 'connecting', thread_id: threadId || null, turn_id: null, last_message: '',
-    recent_commands: [], touched_files: [], token_usage: {} };
+    recent_commands: [], touched_files: [], token_usage: {}, consecutive_failed_commands: 0,
+    last_progress_at: new Date().toISOString(), stall_warning: null };
+  const { stallWarningSec, stallFails, autoInterruptFails } = configuredStallLimits(limits);
+  let lastProgress = Date.now();
+  let lastMessage = '';
+  let lastMessageId;
+  function updateStallWarning() {
+    const count = progress.consecutive_failed_commands;
+    const previous = progress.stall_warning;
+    progress.stall_warning = count >= stallFails ? `${count} consecutive failed commands`
+      : Date.now() - lastProgress >= stallWarningSec * 1000 ? `No progress for at least ${stallWarningSec}s` : null;
+    return previous !== progress.stall_warning;
+  }
+  function markProgress() {
+    lastProgress = Date.now();
+    progress.last_progress_at = new Date(lastProgress).toISOString();
+  }
+  function observeMessage(id, text) {
+    if (!text || (id === lastMessageId && text.length - lastMessage.length < 32)) return;
+    if (text === lastMessage || text.trim().length < 32) return;
+    lastMessageId = id;
+    lastMessage = text;
+    markProgress();
+    updateStallWarning();
+  }
+  function observeItem(entry) {
+    if (entry.type === 'fileChange') {
+      progress.consecutive_failed_commands = 0;
+      markProgress();
+    } else if (entry.type === 'agentMessage') {
+      observeMessage(entry.id, entry.text);
+    } else if (entry.type === 'commandExecution' && Number.isInteger(entry.exitCode)
+      && !Number.isInteger(commands.get(entry.id)?.exit_code)) {
+      if (entry.exitCode === 0) {
+        if (progress.consecutive_failed_commands) markProgress();
+        progress.consecutive_failed_commands = 0;
+      } else progress.consecutive_failed_commands++;
+    }
+    updateStallWarning();
+    const count = progress.consecutive_failed_commands;
+    const turnId = progress.turn_id || observedTurnId;
+    if (autoInterruptFails > 0 && count >= autoInterruptFails && turnId && !terminal && !guardError && !aclError) {
+      guardError = Object.assign(new Error(`Run stalled after ${count} consecutive failed commands.`), { code: 'RUN_STALLED' });
+      guardInterrupt = interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
+      fail(guardError);
+    }
+  }
   let poll;
   let cancelTimeout;
   const armTimeout = () => {
@@ -115,6 +161,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     const deltaMs = Math.max(0, Date.now() - pausedAt);
     pausedAt = null;
     pausedMs += deltaMs;
+    lastProgress += deltaMs;
     if (deadline !== null) deadline += deltaMs / 1000;
     record.waiting_since = null;
     record.waiting_gemini_sec = Math.round((pausedMs / 1000) * 1000) / 1000;
@@ -247,7 +294,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       usage.cache_hit_ratio = cacheHitRatio(usage);
       extra.runUsage = usage;
       const freshIn = Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0));
-      if (!terminal && !budgetError && Number.isFinite(maxFreshTokens) && maxFreshTokens > 0 && freshIn >= maxFreshTokens) {
+      if (!terminal && !guardError && Number.isFinite(maxFreshTokens) && maxFreshTokens > 0 && freshIn >= maxFreshTokens) {
         const activeTurnId = eventTurn || progress.turn_id || observedTurnId;
         record.budget_guard = {
           triggered: true,
@@ -255,15 +302,15 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
           observed_fresh_tokens: freshIn,
           triggered_at: new Date().toISOString(),
         };
-        budgetError = Object.assign(
+        guardError = Object.assign(
           new Error(`Run exceeded fresh-token budget (${freshIn} >= ${maxFreshTokens}); interrupted cleanly to protect quota. Resume or fork from this checkpoint if more work is needed.`),
           { code: 'FRESH_TOKEN_BUDGET_EXCEEDED', budget_guard: record.budget_guard },
         );
         save(true);
         if (eventThread && activeTurnId) {
-          budgetInterrupt = interruptAndConfirm(client, { threadId: eventThread, turnId: activeTurnId });
+          guardInterrupt = interruptAndConfirm(client, { threadId: eventThread, turnId: activeTurnId });
         }
-        fail(budgetError);
+        fail(guardError);
       }
     }
     appendFileSync(join(directory, 'events.jsonl'), JSON.stringify({ method, params, id, ...extra }) + '\n');
@@ -363,6 +410,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         break;
       case 'item/started':
       case 'item/completed':
+        if (method === 'item/completed') observeItem(params.item);
         item(params.item);
         save(true);
         break;
@@ -370,6 +418,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         const text = (messages.get(params.itemId) || '') + params.delta;
         messages.set(params.itemId, text);
         progress.last_message = text;
+        observeMessage(params.itemId, text);
         save();
         break;
       }
@@ -466,6 +515,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     let cancellationRequested = false;
     poll = setInterval(() => {
       if (client.disconnected) return;
+      if (progress.turn_id && !terminal && pausedAt === null && updateStallWarning()) save(true);
       if (isSwarm && progress.turn_id && !terminal && !cancellationRequested && runCancelRequested(runFile)) {
         cancellationRequested = true;
         const params = { threadId: progress.thread_id, turnId: progress.turn_id };
@@ -505,7 +555,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       identity(progress.thread_id, startedTurnId);
       return finishTurn(await completion);
     } catch (err) {
-      if (aclError || terminal || !client.disconnected || !progress.turn_id) throw err;
+      if (aclError || guardError || terminal || !client.disconnected || !progress.turn_id) throw err;
     }
 
     // A plugin reload may briefly unpublish the endpoint. Rejoin the original
@@ -535,7 +585,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         notifyTerminal(turn);
         return finishTurn(turn);
       } catch (err) {
-        if (aclError || budgetError || err.details?.code || terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
+        if (aclError || guardError || err.details?.code || terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
         recoveryError = err;
         client?.close();
       }
@@ -558,13 +608,14 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (acceptTurn && err.rpcError && !turnId) throw err;
     let noActiveTurn = false;
     if (aclInterrupt) await aclInterrupt;
-    else if (budgetInterrupt) await budgetInterrupt;
+    else if (guardInterrupt) noActiveTurn = await guardInterrupt;
     else if (!terminal && turnId && !err.transportLost) {
       noActiveTurn = await interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
     }
-    if (budgetError) {
+    if (guardError) {
+      if (guardError.code === 'RUN_STALLED' && !terminal && !noActiveTurn) guardError.remoteTurnUnconfirmed = true;
       save(true);
-      throw budgetError;
+      throw guardError;
     }
     if (aclError) {
       const confirmed = terminalTurn(terminal);

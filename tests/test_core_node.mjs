@@ -379,7 +379,9 @@ test('Node hook applies write and explore gates with exemptions and runner recov
       lastUserInput: 'Change this', toolCall: { name, args }, ...payload }) });
   const edit = (TargetFile = join(f.cwd, 'app.mjs'), Content = 'code', payload) => allow('edit_file', { TargetFile, Content }, payload);
   set('balanced');
-  assert.match(edit().reason, /unhealthy.*restart_server/);
+  assert.match(edit().reason, /app-server state is unavailable/);
+  writeFileSync(health, JSON.stringify({ status: 'stopped' }));
+  assert.match(edit().reason, /unhealthy.*status=stopped.*restart_server/);
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1:1' }));
   assert.match(edit().reason, /Balanced Write Gate.*access="change", workspace="inherit".*NotificationTimeoutSeconds=1800/);
   assert.doesNotMatch(edit().reason, /(?:Say|User can say).*自己(?:查|跑|改)|自己(?:查|跑|改).*bypass/);
@@ -423,7 +425,7 @@ test('Node hook applies write and explore gates with exemptions and runner recov
       ['run_command', { CommandLine: `rg --files "${dirname(external)}"` }],
       ['list_dir', {}], ['find_by_name', {}], ['run_command', { CommandLine: 'rg --files' }],
       ['run_command', { CommandLine: 'git branch && git log --oneline || git rev-parse HEAD; git tag\nls | dir; Get-ChildItem; gci; tree' }],
-      ['grep_search', {}], ['run_command', { CommandLine: 'git diff' }],
+      ['grep_search', {}],
       ['run_command', { CommandLine: 'git status && cat foo.mjs' }],
       ['run_command', { CommandLine: 'rg --files | Select-String app' }],
       ['run_command', { CommandLine: 'git log -p' }],
@@ -451,7 +453,8 @@ test('Node hook applies write and explore gates with exemptions and runner recov
       const result = allow(name, args);
       if (['delegate', 'balanced'].includes(profile)) {
         assert.equal(result.decision, 'deny');
-        assert.match(result.reason, /unhealthy.*gpt_ctl.*restart_server.*override/);
+        assert.doesNotMatch(result.reason, /unhealthy/);
+        assert.match(result.reason, name === 'edit_file' ? /Write Gate/ : /Two recent runs/);
       } else assert.equal(result.decision, 'allow');
       assert.equal(allow(name, args, { lastUserInput: 'skip GemPT' }).decision, 'allow');
     }
@@ -518,7 +521,7 @@ test('hook breaker and fresh meter share one legacy receipt observation per invo
       assert.equal(saved.fresh_control.share, expectedShare);
       assert.deepEqual(receiptPaths.map(file => observations.get(file)), [1, 1, 1]);
     };
-    await invoke(1, /runner is unhealthy/, 50);
+    await invoke(1, /Two recent runs/, 50);
     assert.equal(recoverOnHealthCheck, false);
     await invoke(2, /Explore Stop-Loss/, 75);
     observations.clear();
@@ -531,7 +534,7 @@ test('hook breaker and fresh meter share one legacy receipt observation per invo
     unreadable = true;
     await invoke(3, /Explore Stop-Loss/, 50);
     unreadable = false;
-    await invoke(4, /runner is unhealthy/, 81.8);
+    await invoke(4, /Two recent runs/, 81.8);
 
     writeFileSync(f.configPath, JSON.stringify({ routing_policy: { work_split: 'autopilot' } }));
     const dispatch = turnId => handle({ ...payload, turnId, toolCall: { name: 'gpt_run', args: { access: 'change' } } });
@@ -575,13 +578,13 @@ test('hook breaker preserves top-ten mtime ties, invalid slots and stop conditio
   });
   assert.match(invoke().reason, /Explore Stop-Loss/);
   receipt(9, { state: 'failed' });
-  assert.match(invoke().reason, /runner is unhealthy/);
+  assert.match(invoke().reason, /Two recent runs/);
   receipt(9, { state: 'finished' }, observedAt + 1);
   assert.match(invoke().reason, /Explore Stop-Loss/);
   receipt(9, { state: 'failed', finished_at: observedAt - 601 }, observedAt + 1);
   assert.match(invoke().reason, /Explore Stop-Loss/);
   receipt(9, { state: 'failed' }, observedAt + 1);
-  assert.match(invoke().reason, /runner is unhealthy/);
+  assert.match(invoke().reason, /Two recent runs/);
 });
 
 test('balanced direct reads require a bounded range above 32 KiB', t => {
@@ -869,7 +872,7 @@ test('Node hook immediately gates delegate commands and exempts GemPT launchers'
     'node ./bin/gempt.mjs reply-tool run-id call-id "Continue"',
     '& "C:\\Program Files\\nodejs\\node.exe" "C:\\Program Files\\GemPT\\bin\\gempt.mjs" board roster',
     buildWaitCommand('f'.repeat(32), { env: { ...env, GEMPT_DISABLE_WAIT_SHIM: '1' } }),
-    'git status', 'git -C d:\\gempt status', 'git -C "D:\\Work Tree" status --short',
+    'git status', 'git diff', 'git -C d:\\gempt status', 'git -C "D:\\Work Tree" status --short',
     'git -C repo branch --list', 'git -C repo log --oneline -n 5',
   ]) assert.equal(run(command).decision, 'allow', command);
   for (const command of [
@@ -1749,7 +1752,7 @@ test('shared worktree entry points reject inspect and cleanup protects foreign a
   assert.equal(removeShareWorktree(f.cwd, clean.worktree_root, f.env), false);
   git(f.cwd, 'merge', '--ff-only', commit);
   assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }),
-    { removed: [clean.worktree_root], kept: [dirty.worktree_root] });
+    { metadata_pruned: true, removed: [clean.worktree_root], kept: [dirty.worktree_root] });
   assert.equal(existsSync(clean.worktree_root), false);
   assert.doesNotMatch(git(f.cwd, 'worktree', 'list', '--porcelain'), /\/clean(?:\r?\n|$)/);
   assert.equal(readFileSync(edited, 'utf8'), 'uncommitted edit\n');
@@ -1833,7 +1836,7 @@ test('external linked worktree runs retain workspace visibility while file links
   }
   replyToolCall(run.run_id, 'ask_1', 'Confirmed.', f);
   await until(() => readRun(run.run_id, f.sessionsDir).state === 'finished');
-  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [], kept: [] });
+  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { metadata_pruned: true, removed: [], kept: [] });
   assert.equal(resolveExternalWorktreeSourceCwd(tree), f.cwd);
   const moved = join(f.root, 'moved');
   git(f.cwd, 'worktree', 'move', tree, moved);
@@ -2642,7 +2645,7 @@ test('expired queued claims release occupancy, but old active sessions still pro
   for (let i = 1; i <= 101; i++) state(f, i.toString(16).padStart(32, '0'), {});
   await assert.rejects(dispatchRun({ goal: 'Resume', cwd: f.cwd, session_id: sessionId, background: true }, f),
     (error) => error.status === 409 && error.message.includes(id));
-  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [], kept: [worktree] });
+  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { metadata_pruned: true, removed: [], kept: [worktree] });
 
   state(f, id, { session_id: sessionId, worktree_path: worktree, state: 'queued', created_at: old.toISOString(),
     deadline: Date.now() / 1000 + 4500, source: 'magpie_exec' });
@@ -2654,7 +2657,7 @@ test('expired queued claims release occupancy, but old active sessions still pro
   assert.equal(late.status, 0, late.stderr);
   assert.equal(readFileSync(file, 'utf8'), queued);
   assert.equal(listActiveRoster({ ...f, sessionId }).length, 0);
-  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [worktree], kept: [] });
+  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { metadata_pruned: true, removed: [worktree], kept: [] });
 });
 
 function recordPollDelays(t, onSleep) {
@@ -3340,7 +3343,7 @@ test('remote_turn_unconfirmed blocks concurrent dispatch and worktree prune unti
     dispatchRun({ goal: 'Concurrent resume', cwd: subdir, session_id: seeded.session_id, background: true }, f),
     (err) => err.status === 409 && /unconfirmed remote turn/i.test(err.message),
   );
-  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [], kept: [seeded.worktree_path] });
+  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { metadata_pruned: true, removed: [], kept: [seeded.worktree_path] });
 
   // gpt_ctl status exposes unconfirmed flag.
   const statusRes = await handleTool('gpt_ctl', { action: 'status', run_id: failedId }, f.env, f);
@@ -3458,7 +3461,7 @@ test('pruning a clean shared worktree syncs session cwd back to main repo for fu
   assert.equal(beforePrune.worktree_path, done.worktree_path);
   assert.equal(beforePrune.cwd, join(done.worktree_path, 'project'));
 
-  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { removed: [done.worktree_path], kept: [] });
+  assert.deepEqual(pruneShareWorktrees(f.cwd, { env: f.env, maxAgeMs: 0 }), { metadata_pruned: true, removed: [done.worktree_path], kept: [] });
   assert.equal(existsSync(done.worktree_path), false);
   const afterPrune = JSON.parse(readFileSync(sessionFile, 'utf8'));
   assert.equal(afterPrune.cwd, subdir);

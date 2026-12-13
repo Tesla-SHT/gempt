@@ -324,14 +324,11 @@ export function compactRunReceipt(record, stall) {
   }
   if (paths.size) receipt.files_total = paths.size;
   const commands = Array.isArray(result.commands) ? result.commands : progress.recent_commands || [];
-  receipt.command_count = Array.isArray(result.commands)
-    ? result.commands.length
-    : (Number.isInteger(progress.command_count) ? progress.command_count : commands.length);
-  const failures = failedCommands(commands);
+  receipt.command_count = result.command_count ?? (Array.isArray(result.commands) ? commands.length : progress.command_count ?? commands.length);
+  const failures = failedCommands(Array.isArray(result.failed_commands) ? result.failed_commands : commands);
   if (failures.length) receipt.failed_commands = failures;
-  if (!Array.isArray(result.commands) && Number.isInteger(progress.failed_command_count) && progress.failed_command_count > failures.length) {
-    receipt.failed_command_count = progress.failed_command_count;
-  }
+  const failedCount = result.failed_command_count ?? progress.failed_command_count;
+  if (Number.isInteger(failedCount) && failedCount > failures.length) receipt.failed_command_count = failedCount;
   const verification = result.verification;
   if (verification) {
     const checks = failedCommands(verification.checks || []).map(check => {

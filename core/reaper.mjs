@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hookStatePath, readJsonSafe, resolveSessionsDir } from './config.mjs';
@@ -78,6 +79,34 @@ async function releaseWorkerStatus(record, options) {
   });
 }
 
+const lastSweep = new Map();
+const sweepInterval = 3_600_000;
+
+async function sweepWorktreeMetadata(sources, { sessionsDir, nowMs, env }) {
+  if (!sources.size) return;
+  const { pruneWorktreeMetadata, worktreeCommonDir } = await import('./worktrees.mjs');
+  for (const [path, at] of lastSweep) if (nowMs - at >= sweepInterval) lastSweep.delete(path);
+  const seen = new Set();
+  for (const cwd of sources) {
+    try {
+      if (lastSweep.has(cwd) || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) continue;
+      lastSweep.set(cwd, nowMs);
+      const repo = worktreeCommonDir(cwd, env);
+      if (!repo || seen.has(repo)) continue;
+      seen.add(repo);
+      const key = createHash('sha256').update(repo).digest('hex');
+      const stamp = join(sessionsDir, '.worktree-prune', `${key}.json`);
+      const previous = readJsonSafe(stamp)?.at;
+      if (nowMs - previous < sweepInterval) {
+        lastSweep.set(cwd, previous);
+        continue;
+      }
+      atomicJson(stamp, { at: nowMs });
+      pruneWorktreeMetadata(cwd, env);
+    } catch {}
+  }
+}
+
 export async function reapDeadLocalRuns(options = /** @type {Record<string, any>} */ ({})) {
   const sessionsDir = resolveSessionsDir(options.sessionsDir);
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
@@ -94,6 +123,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     if (error.code === 'ENOENT') return result;
     throw error;
   }
+  const sources = new Set();
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
     const directory = join(sessionsDir, 'runs', entry.name);
@@ -101,6 +131,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     try {
       const stat = statSync(file);
       const record = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof record.source_cwd === 'string' && record.source_cwd) sources.add(record.source_cwd);
       if (!ACTIVE_STATES.has(record.state)) continue;
       result.scanned++;
       if (!settings.includeRemote && isRemoteRun(record)) {
@@ -135,6 +166,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
       result.errors.push({ run_id: entry.name, error: error.message });
     }
   }
+  await sweepWorktreeMetadata(sources, settings);
   result.dead_local_runs = result.reaped.map(({ run_id, state, error, finished_at }) =>
     ({ run_id, state, error, finished_at }));
   return result;

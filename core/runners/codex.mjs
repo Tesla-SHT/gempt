@@ -185,6 +185,7 @@ export const codexRunner = {
       gatewayUrl: ctx.gatewayUrl,
       timeoutSec: ctx.timeoutSec,
       maxFreshTokens: ctx.maxFreshTokens,
+      limits: ctx.limits,
       sandboxUpgraded: ctx.sandboxUpgraded,
       sessionsDir: ctx.sessionsDir,
       swarmId: ctx.swarmId,

@@ -24,6 +24,20 @@ export const DEFAULT_CONCURRENCY = 'auto';
 export const UI_LANGUAGES = ['auto', 'zh', 'en'];
 export const UTILITY_EFFORTS = ['', 'low', 'medium', 'high'];
 export const DEFAULT_CONSULT_TIMEOUT_SEC = null;
+export const DEFAULT_STALL_WARNING_SEC = 300;
+export const DEFAULT_STALL_CONSECUTIVE_FAILS = 5;
+export const DEFAULT_AUTO_INTERRUPT_CONSECUTIVE_FAILS = 12;
+
+export function configuredStallLimits(limits = {}) {
+  const positive = (value, fallback) => Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  const auto = limits?.auto_interrupt_consecutive_fails;
+  return {
+    stallWarningSec: positive(limits?.stall_warning_sec, DEFAULT_STALL_WARNING_SEC),
+    stallFails: positive(limits?.stall_consecutive_fails, DEFAULT_STALL_CONSECUTIVE_FAILS),
+    autoInterruptFails: auto === null || auto === 0 ? 0 : positive(auto, DEFAULT_AUTO_INTERRUPT_CONSECUTIVE_FAILS),
+  };
+}
+
 export const DEFAULT_MAX_FRESH_TOKENS_PER_RUN = 1_500_000;
 export const RUNNER_IDS = Object.freeze([
   'codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'acp', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder',

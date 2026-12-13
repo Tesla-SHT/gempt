@@ -248,12 +248,12 @@ test('resident restart returns busy to CLI and MCP, accepts explicit force and w
 });
 
 test('ACL repair uses the actual home, and config diagnostics retain upgrade instructions', () => {
-  const detect = commandAclMonitor({ codex_home: 'D:\\private\\codex', codex_home_mode: 'explicit' });
+  const detect = commandAclMonitor({ codex_home: 'D:\\private\\codex', codex_home_mode: 'explicit' }, 'win32');
   assert.equal(detect('one', 'helper_sandbox_lock_failed', true, 'th', 'tu'), null);
   const error = detect('two', 'lock sandbox bin dir D:\\private\\codex\\.sandbox-bin failed', true, 'th', 'tu');
   assert.equal(error.path, 'D:\\private\\codex\\.sandbox-bin');
   assert.ok(error.repair_command.includes('"' + error.path + '"'));
-  const legacy = commandAclMonitor({});
+  const legacy = commandAclMonitor({}, 'win32');
   legacy('1', 'SetNamedSecurityInfoW failed: 5', true, 't', 'u');
   assert.match(legacy('2', 'helper_sandbox_lock_failed', true, 't', 'u').repair_command, /%USERPROFILE%\\\.codex\\\.sandbox-bin/);
   const diag = configDiagnostic(schemaError, { codex_home: 'home', codex_version: 'old', codex_bin_path: 'real-cli' }, 'win32');
@@ -327,7 +327,7 @@ for (const outcome of ['normal', 'interrupt-confirmed', 'interrupt-unconfirmed']
     writeFileSync(runFile, '{}');
     try {
       const result = runAppServer({ ...f, runFile, sessionId: 'fixture', onIdentity() {}, prompt: 'helper_sandbox_lock_failed',
-        cwd: f.root, model: 'm', effort: 'low', sandbox: 'read-only', approvalPolicy: 'never', timeoutSec: 4, interruptConfirmMs: 75 });
+        cwd: f.root, model: 'm', effort: 'low', sandbox: 'read-only', approvalPolicy: 'never', timeoutSec: 4, interruptConfirmMs: 75, platform: 'win32' });
       if (outcome === 'normal') {
         assert.equal((await result).text, 'done');
         assert.equal(interrupts, 0);

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { codexRequestContextTokens, normalizeUsage } from './token-usage.mjs';
 
+import { compactCommandsForPersistence } from './command-output.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
 const writeRetry = new Int32Array(new SharedArrayBuffer(4));
@@ -156,6 +157,7 @@ function appendReceiptGeneration(path, id, receipt) {
 // Keep existing receipts without a generation on the legacy path, even after a save.
 export function saveRun(file, record) {
   const directory = dirname(file);
+  compactCommandsForPersistence(record, directory);
   const runs = dirname(directory);
   if (basename(file) !== 'state.json' || basename(runs) !== 'runs') return writeJson(file, record, false);
   const path = receiptIndexPath(runs);

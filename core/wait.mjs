@@ -8,6 +8,7 @@ import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { ACTIVE_STATES, buildReplyCommand, changedFiles, childRuns, compactRunReceipt, nextPollDelay, pendingToolCalls, readRun, refreshRun, replyFields, runDirectory, waitForRuns } from './runs.mjs';
 import { detectSystemAttention, getBoardHead, listChannels, listRoster, mentionMatchesAgent, openSwarmDb, readBoardMessages } from './swarm-bus.mjs';
 
+import { restoreCommandOutput } from './command-output.mjs';
 import { visitJournal } from './run-journal.mjs';
 import { ALL, activeAt, countsUnread, mentionsIn } from './swarm-channels.mjs';
 
@@ -174,7 +175,8 @@ export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = fals
           const command = (info.stats?.mtimeMs > timestamp(record?.progress?.updated_at) && tail.command)
             || record?.progress?.recent_commands?.at(-1)?.command;
           const tps = record?.progress?.token_usage?.output_tokens_per_sec;
-          summaries.push(`${label ? `${label} ` : ''}${record?.state || 'working'} · phase=${phase}`
+          const warning = record?.progress?.stall_warning;
+          summaries.push(`${warning ? `[STALL WARNING: ${warning}] ` : ''}${label ? `${label} ` : ''}${record?.state || 'working'} · phase=${phase}`
             + (Number.isFinite(tps) && tps > 0 ? ` · ${tps} tok/s` : '')
             + (failStreak >= 3 ? ` · fail_streak=${failStreak}` : '')
             + (command ? ` · last_cmd=${JSON.stringify(preview(command))}` : '')
@@ -240,7 +242,8 @@ function summarizeCommand(entry, reportedFailures = []) {
   return summary;
 }
 
-export function fullRunReceipt(record, { raw = false } = /** @type {Record<string, any>} */ ({})) {
+export function fullRunReceipt(record, { raw = false, sessionsDir } = /** @type {Record<string, any>} */ ({})) {
+  record = restoreCommandOutput(record, raw && record.run_id ? runDirectory(record.run_id, sessionsDir) : null, raw);
   const { before, after, config_path, source, pid, ...receipt } = record;
   const files = changedFiles(record);
   if (files) receipt.changed_files = files;
@@ -553,7 +556,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
     const compactReceipt = single ? compactWaitReceipt : compactRunReceipt;
     const runs = Object.fromEntries(entries.map(([id, record]) => {
       if (wait && !legacy && !values.full && !values.raw) return [id, compactReceipt(record, stalls.get(id))];
-      return [id, { ...(wait ? fullRunReceipt(record, { raw: legacy || values.raw }) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
+      return [id, { ...(wait ? fullRunReceipt(record, { raw: legacy || values.raw, sessionsDir }) : { ...record, ...replyFields(record) }), ...stalls.get(id) }];
     }));
     const records = Object.values(runs);
     console.log(JSON.stringify(single ? records[0] : { ...result, runs, ...stalls.values().next().value }));

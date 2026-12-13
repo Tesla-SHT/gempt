@@ -12,7 +12,7 @@ import { readWarmContext, saveWarmContext } from '../../../core/warm-context.mjs
 import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
 import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
 import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
-import { executeRunPipeline } from '../../../core/run-pipeline.mjs';
+import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
 import { getSharedBreaker, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
 import {
   CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
@@ -693,7 +693,7 @@ export function createExecutionTools({
             apiKey: runtime.apiKey,
             approvalPolicy: effectiveSandbox === 'danger-full-access' ? runtime.cfg?.codex?.approval_policy || 'never' : 'never',
             timeoutSec,
-            maxFreshTokens,
+            maxFreshTokens, limits,
             sessionsDir: resolvedSessionsDir,
             swarmId: boardId,
             swarmAgent: boardAgent,
@@ -724,7 +724,7 @@ export function createExecutionTools({
           if (!priorSession && !session.codex_thread_id) {
             try { rmSync(sessionPath(resolvedSessionsDir, sessionId), { force: true }); } catch { /* Best effort. */ }
           }
-          if (err instanceof TurnInterrupted || err?.remoteTurnUnconfirmed || err?.details?.code?.startsWith('CODEX_')) throw err;
+          if (isInterruptedError(err) || err?.remoteTurnUnconfirmed || err?.details?.code?.startsWith('CODEX_')) throw err;
           const msg = String(err?.message || err);
           const hint = buildEscalationSuggestion({
             mode: 'exec',
