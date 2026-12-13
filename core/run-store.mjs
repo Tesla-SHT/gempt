@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveSessionsDir } from './config.mjs';
 import { openDatabaseSync } from './sqlite.mjs';
+import { resolvePath, withinPath } from './state.mjs';
 
 const SCHEMA_VERSION = 3;
 const RUN_ID_RE = /^[a-f0-9]{32}$/;
@@ -46,11 +47,28 @@ CREATE INDEX IF NOT EXISTS idx_runs_remote_unconfirmed ON runs(remote_turn_uncon
 
 const POOLED_STORES_MAX = 8;
 const POOLED_IDLE_MS = 30_000;
+const POOLED_TEST_IDLE_MS = 2_000;
 const SYNC_CACHE_MAX = 32;
 const pooledRunStores = new Map();
 const syncStateCache = new Map();
 const unindexedIdsByDir = new Map();
 let exitHookRegistered = false;
+
+function isTestProcess() {
+  return process.execArgv.includes('--test')
+    || Boolean(process.env.NODE_TEST_CONTEXT)
+    || process.argv.some((arg) => /(?:^|[\\/])test_[^\\/]+\.m?js$/i.test(arg));
+}
+
+function safeResolvePath(path) {
+  try { return resolvePath(path); } catch { return path; }
+}
+
+function sameOrChildPath(candidate, root) {
+  if (!candidate || !root) return false;
+  if (process.platform === 'win32') return withinPath(candidate.toLowerCase(), root.toLowerCase());
+  return withinPath(candidate, root);
+}
 
 const disabled = () => {
   const disable = String(process.env.GEMPT_DISABLE_RUN_INDEX ?? '').trim().toLowerCase();
@@ -63,9 +81,7 @@ function shouldPoolRunStore() {
   if (['0', 'false', 'off', 'no'].includes(explicit)) return false;
   if (['1', 'true', 'yes', 'on'].includes(explicit)) return true;
   if (process.platform !== 'win32') return true;
-  return !process.execArgv.includes('--test')
-    && !process.env.NODE_TEST_CONTEXT
-    && !process.argv.some((arg) => /(?:^|[\\/])test_[^\\/]+\.m?js$/i.test(arg));
+  return !isTestProcess();
 }
 
 const iso = (value, fallback) => {
@@ -175,18 +191,48 @@ export function runStoreEnabled() {
 
 function disposePooledEntry(dbPath, entry) {
   if (!entry) return;
-  if (entry.timer) clearTimeout(entry.timer);
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
   if (pooledRunStores.get(dbPath) === entry) pooledRunStores.delete(dbPath);
+  if (entry.closed) return;
+  entry.closed = true;
   try { entry.db.close(); } catch { /* Ignore close errors on stale handles. */ }
+}
+
+export function getRunStorePoolSize() {
+  return pooledRunStores.size;
+}
+
+export function listPooledRunStorePaths() {
+  return [...pooledRunStores.keys()];
 }
 
 export function closeRunStoreCache(sessionsDir) {
   if (sessionsDir !== undefined) {
     const resolved = resolveSessionsDir(sessionsDir);
-    const dbPath = resolveRunDbPath(resolved);
-    disposePooledEntry(dbPath, pooledRunStores.get(dbPath));
-    syncStateCache.delete(resolved);
-    unindexedIdsByDir.delete(resolved);
+    const canonical = safeResolvePath(resolved);
+    const targetDbPath = resolveRunDbPath(resolved);
+    const canonicalDbPath = safeResolvePath(targetDbPath);
+    for (const [dbPath, entry] of [...pooledRunStores.entries()]) {
+      if (dbPath === targetDbPath
+          || entry.canonicalDbPath === canonicalDbPath
+          || sameOrChildPath(dbPath, resolved)
+          || sameOrChildPath(entry.canonicalDbPath, canonical)) {
+        disposePooledEntry(dbPath, entry);
+      }
+    }
+    for (const key of [...syncStateCache.keys()]) {
+      if (key === resolved || sameOrChildPath(key, resolved) || sameOrChildPath(safeResolvePath(key), canonical)) {
+        syncStateCache.delete(key);
+      }
+    }
+    for (const key of [...unindexedIdsByDir.keys()]) {
+      if (key === resolved || sameOrChildPath(key, resolved) || sameOrChildPath(safeResolvePath(key), canonical)) {
+        unindexedIdsByDir.delete(key);
+      }
+    }
     return;
   }
   for (const [dbPath, entry] of [...pooledRunStores.entries()]) disposePooledEntry(dbPath, entry);
@@ -196,7 +242,8 @@ export function closeRunStoreCache(sessionsDir) {
 
 function scheduleIdleClose(dbPath, entry) {
   if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = setTimeout(() => disposePooledEntry(dbPath, entry), POOLED_IDLE_MS);
+  const idleMs = isTestProcess() ? POOLED_TEST_IDLE_MS : POOLED_IDLE_MS;
+  entry.timer = setTimeout(() => disposePooledEntry(dbPath, entry), idleMs);
   entry.timer.unref?.();
 }
 
@@ -206,7 +253,7 @@ function borrowRunStoreSync(sessionsDir) {
   const dbPath = resolveRunDbPath(resolved);
   const existing = pooledRunStores.get(dbPath);
   if (existing) {
-    const stat = statSync(dbPath, { throwIfNoEntry: false });
+    const stat = !existing.closed ? statSync(dbPath, { throwIfNoEntry: false }) : null;
     if (stat && stat.dev === existing.dev && stat.ino === existing.ino) {
       pooledRunStores.delete(dbPath);
       pooledRunStores.set(dbPath, existing);
@@ -219,7 +266,15 @@ function borrowRunStoreSync(sessionsDir) {
   const db = openRunStoreSync(resolved);
   if (!db) return null;
   const stat = statSync(dbPath, { throwIfNoEntry: false });
-  const entry = { db, dev: stat?.dev ?? null, ino: stat?.ino ?? null, timer: null };
+  const entry = {
+    db,
+    dbPath,
+    canonicalDbPath: safeResolvePath(dbPath),
+    dev: stat?.dev ?? null,
+    ino: stat?.ino ?? null,
+    timer: null,
+    closed: false,
+  };
   if (pooledRunStores.size >= POOLED_STORES_MAX) {
     const oldestKey = pooledRunStores.keys().next().value;
     disposePooledEntry(oldestKey, pooledRunStores.get(oldestKey));
@@ -229,6 +284,7 @@ function borrowRunStoreSync(sessionsDir) {
   if (!exitHookRegistered) {
     exitHookRegistered = true;
     process.once('exit', () => closeRunStoreCache());
+    process.once('beforeExit', () => closeRunStoreCache());
   }
   return db;
 }

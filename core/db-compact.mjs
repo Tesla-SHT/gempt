@@ -1,13 +1,28 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { compactCommandsForPersistence } from './command-output.mjs';
 import { resolveSessionsDir } from './config.mjs';
+import { pruneFreshCursors } from './host-fresh.mjs';
 import { closeRunStoreCache, openRunStoreSync, resolveRunDbPath } from './run-store.mjs';
 import { changedFiles } from './runs-io.mjs';
 import { openDatabaseSync } from './sqlite.mjs';
+import { atomicJson } from './state.mjs';
 
-const TERMINAL_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled']);
+const TERMINAL_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled', 'outcome_unknown', 'stopped']);
 const BATCH_SIZE = 50;
+const DEFAULT_CURSOR_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const DEFAULT_LOCK_STALE_MS = 5 * 60 * 1000;
+const DEFAULT_STEP_HOME_MIN_AGE_MS = 24 * 3600 * 1000;
+const STEP_HOME_CACHE_DIRS = [
+  '.cache',
+  '.npm',
+  '.nv',
+  '.pnpm-store',
+  '.yarn',
+  'tmp',
+  join('.local', 'share', 'uv'),
+  join('.stepcode', 'cache'),
+];
 
 function dbBytes(dbPath) {
   const main = statSync(dbPath, { throwIfNoEntry: false })?.size || 0;
@@ -88,81 +103,287 @@ function compactRecord(record, runDir, { dryRun, archiveCommands }) {
   return true;
 }
 
-export function compactRunsDatabase(sessionsDir, { dryRun = false, archiveCommands = true } = /** @type {Record<string, any>} */ ({})) {
+function compactCommandArray(container) {
+  if (!container || typeof container !== 'object' || !Array.isArray(container.commands)) return false;
+  const cmds = container.commands;
+  const oversized = cmds.length > 50 || cmds.some((e) => typeof e?.output === 'string' && Buffer.byteLength(e.output) > 2048);
+  if (!oversized) return false;
+  const failures = cmds.filter((e) => Number.isInteger(e?.exit_code) && e.exit_code !== 0);
+  container.command_count ??= cmds.length;
+  container.failed_command_count ??= failures.length;
+  if (failures.length) {
+    container.failed_commands ??= failures.map(({ command, exit_code, output }) => ({
+      command,
+      exit_code,
+      output_tail: typeof output === 'string' ? output.slice(-240) : undefined,
+    }));
+  }
+  container.commands = cmds.slice(-50).map((entry) => previewEntry(entry, 2048, false));
+  return true;
+}
+
+export function compactSessionFiles(sessionsDir, { dryRun = false } = /** @type {Record<string, any>} */ ({})) {
+  const resolved = resolveSessionsDir(sessionsDir);
+  const summary = { scanned: 0, compacted: 0, saved_bytes: 0 };
+  let entries;
+  try { entries = readdirSync(resolved, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('.')) continue;
+    const filePath = join(resolved, entry.name);
+    let raw;
+    try { raw = readFileSync(filePath, 'utf8'); } catch { continue; }
+    let session;
+    try { session = JSON.parse(raw); } catch { continue; }
+    if (!session || typeof session !== 'object' || Array.isArray(session)) continue;
+    summary.scanned++;
+
+    let modified = false;
+    if (compactCommandArray(session)) modified = true;
+    if (session.turn_details && typeof session.turn_details === 'object' && !Array.isArray(session.turn_details)) {
+      for (const detail of Object.values(session.turn_details)) {
+        if (compactCommandArray(detail)) modified = true;
+      }
+    }
+    if (Array.isArray(session.turns)) {
+      for (const turn of session.turns) {
+        if (compactCommandArray(turn)) modified = true;
+      }
+    }
+    if (!modified) continue;
+    const beforeBytes = Buffer.byteLength(raw);
+    const nextJson = JSON.stringify(session) + '\n';
+    const afterBytes = Buffer.byteLength(nextJson);
+    if (afterBytes >= beforeBytes) continue;
+    summary.compacted++;
+    summary.saved_bytes += beforeBytes - afterBytes;
+    if (!dryRun) atomicJson(filePath, session);
+  }
+  return summary;
+}
+
+function isStaleLockFile(lockPath, stat, staleMs, nowMs) {
+  let content = '';
+  try { content = readFileSync(lockPath, 'utf8').trim(); } catch { return false; }
+  const match = /^([1-9]\d*):(\d+)$/.exec(content);
+  if (!match) return (nowMs - stat.mtimeMs) > staleMs;
+  const pid = Number(match[1]);
+  const createdMs = Number(match[2]);
+  if (pid > 0x7fffffff) return true;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error?.code === 'ESRCH') return true;
+    // EPERM means process exists under another user; fall through to age check.
+  }
+  if (pid === process.pid) return false;
+  const ageMs = nowMs - Math.max(Number.isFinite(createdMs) ? createdMs : 0, stat.mtimeMs);
+  return ageMs > staleMs;
+}
+
+export function pruneStaleLocks(sessionsDir, {
+  staleMs = DEFAULT_LOCK_STALE_MS,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const resolved = resolveSessionsDir(sessionsDir);
+  const summary = { scanned: 0, removed: 0, freed_bytes: 0 };
+  const dirs = [resolved, join(resolved, '.fresh-cursors')];
+  const runsDir = join(resolved, 'runs');
+  try {
+    for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) dirs.push(join(runsDir, entry.name));
+    }
+  } catch { /* runs dir may not exist */ }
+
+  for (const dir of dirs) {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.lock')) continue;
+      const fullPath = join(dir, entry.name);
+      const stat = statSync(fullPath, { throwIfNoEntry: false });
+      if (!stat) continue;
+      summary.scanned++;
+      if (!isStaleLockFile(fullPath, stat, staleMs, nowMs)) continue;
+      summary.removed++;
+      summary.freed_bytes += stat.size;
+      if (!dryRun) {
+        try { unlinkSync(fullPath); } catch { /* ignore concurrent removal */ }
+      }
+    }
+  }
+  return summary;
+}
+
+function directoryBytes(target) {
+  let total = 0;
+  let stat;
+  try { stat = lstatSync(target); } catch { return 0; }
+  if (stat.isSymbolicLink()) return 0;
+  if (stat.isFile()) return stat.size;
+  if (!stat.isDirectory()) return 0;
+  let entries;
+  try { entries = readdirSync(target, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    total += directoryBytes(join(target, entry.name));
+  }
+  return total;
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw < 1e12 ? raw * 1000 : raw;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function pruneStepHomeCaches(sessionsDir, {
+  minAgeMs = DEFAULT_STEP_HOME_MIN_AGE_MS,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const resolved = resolveSessionsDir(sessionsDir);
+  const runsDir = join(resolved, 'runs');
+  const summary = { scanned: 0, pruned: 0, skipped_active_or_recent: 0, freed_bytes: 0 };
+  let entries;
+  try { entries = readdirSync(runsDir, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const runDir = join(runsDir, entry.name);
+    const stepHome = join(runDir, 'step-home');
+    if (!existsSync(stepHome)) continue;
+    summary.scanned++;
+    const stateFile = join(runDir, 'state.json');
+    const stateStat = statSync(stateFile, { throwIfNoEntry: false });
+    let record = null;
+    if (stateStat) {
+      try { record = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { record = null; }
+    }
+    if (!record || !TERMINAL_STATES.has(record.state)) {
+      summary.skipped_active_or_recent++;
+      continue;
+    }
+    const runTs = parseTimestampMs(record.finished_at)
+      ?? parseTimestampMs(record.updated_at)
+      ?? parseTimestampMs(record.progress?.updated_at)
+      ?? stateStat?.mtimeMs
+      ?? nowMs;
+    if ((nowMs - runTs) < minAgeMs) {
+      summary.skipped_active_or_recent++;
+      continue;
+    }
+    let freedForRun = 0;
+    for (const relCache of STEP_HOME_CACHE_DIRS) {
+      const cachePath = join(stepHome, relCache);
+      if (!existsSync(cachePath)) continue;
+      const bytes = directoryBytes(cachePath);
+      freedForRun += bytes;
+      if (!dryRun) {
+        try { rmSync(cachePath, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+    if (freedForRun > 0) {
+      summary.pruned++;
+      summary.freed_bytes += freedForRun;
+    }
+  }
+  return summary;
+}
+
+export function compactRunsDatabase(sessionsDir, {
+  dryRun = false,
+  archiveCommands = true,
+  pruneSessions = true,
+  pruneCursors = true,
+  pruneLocks = true,
+  pruneStepHome = true,
+  cursorMaxAgeMs = DEFAULT_CURSOR_MAX_AGE_MS,
+  lockStaleMs = DEFAULT_LOCK_STALE_MS,
+  stepHomeMinAgeMs = DEFAULT_STEP_HOME_MIN_AGE_MS,
+  nowMs = Date.now(),
+} = /** @type {Record<string, any>} */ ({})) {
   const resolved = resolveSessionsDir(sessionsDir);
   const dbPath = resolveRunDbPath(resolved);
-  if (!existsSync(dbPath)) {
-    return {
-      ok: true,
-      db_path: dbPath,
-      missing: true,
-      dry_run: Boolean(dryRun),
-      rows_total: 0,
-      rows_compacted: 0,
-      before_bytes: 0,
-      after_bytes: 0,
-      saved_bytes: 0,
-      reduction_pct: 0,
-    };
-  }
-
-  closeRunStoreCache(resolved);
-  const beforeBytes = dbBytes(dbPath);
-  const db = dryRun
-    ? openDatabaseSync(dbPath)
-    : openRunStoreSync(resolved, { backfill: false });
+  const dbMissing = !existsSync(dbPath);
 
   let rowsTotal = 0;
   let rowsCompacted = 0;
-  let estimatedSavedBytes = 0;
-  try {
-    let lastRowId = 0;
-    while (true) {
-      const batch = db.all(
-        'SELECT rowid, run_id, state_json FROM runs WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
-        lastRowId,
-        BATCH_SIZE,
-      );
-      if (!batch.length) break;
-      lastRowId = batch.at(-1).rowid;
-      rowsTotal += batch.length;
+  let beforeBytes = 0;
+  let afterBytes = 0;
+  let savedBytes = 0;
+  let reductionPct = 0;
 
-      const updates = [];
-      for (const row of batch) {
-        let record;
-        try { record = JSON.parse(row.state_json); } catch { continue; }
-        const runDir = join(resolved, 'runs', row.run_id);
-        compactRecord(record, runDir, { dryRun, archiveCommands });
-        const nextJson = JSON.stringify(record);
-        if (nextJson !== row.state_json && Buffer.byteLength(nextJson) <= Buffer.byteLength(row.state_json)) {
-          rowsCompacted++;
-          estimatedSavedBytes += Math.max(0, Buffer.byteLength(row.state_json) - Buffer.byteLength(nextJson));
-          updates.push([nextJson, row.run_id]);
+  if (!dbMissing) {
+    closeRunStoreCache(resolved);
+    beforeBytes = dbBytes(dbPath);
+    const db = dryRun
+      ? openDatabaseSync(dbPath)
+      : openRunStoreSync(resolved, { backfill: false });
+
+    let estimatedSavedBytes = 0;
+    try {
+      let lastRowId = 0;
+      while (true) {
+        const batch = db.all(
+          'SELECT rowid, run_id, state_json FROM runs WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
+          lastRowId,
+          BATCH_SIZE,
+        );
+        if (!batch.length) break;
+        lastRowId = batch.at(-1).rowid;
+        rowsTotal += batch.length;
+
+        const updates = [];
+        for (const row of batch) {
+          let record;
+          try { record = JSON.parse(row.state_json); } catch { continue; }
+          const runDir = join(resolved, 'runs', row.run_id);
+          compactRecord(record, runDir, { dryRun, archiveCommands });
+          const nextJson = JSON.stringify(record);
+          if (nextJson !== row.state_json && Buffer.byteLength(nextJson) <= Buffer.byteLength(row.state_json)) {
+            rowsCompacted++;
+            estimatedSavedBytes += Math.max(0, Buffer.byteLength(row.state_json) - Buffer.byteLength(nextJson));
+            updates.push([nextJson, row.run_id]);
+          }
+        }
+        if (!dryRun && updates.length) {
+          db.transaction(() => {
+            for (const [nextJson, runId] of updates) {
+              db.run('UPDATE runs SET state_json = ? WHERE run_id = ?', nextJson, runId);
+            }
+          });
         }
       }
-      if (!dryRun && updates.length) {
-        db.transaction(() => {
-          for (const [nextJson, runId] of updates) {
-            db.run('UPDATE runs SET state_json = ? WHERE run_id = ?', nextJson, runId);
-          }
-        });
+
+      if (!dryRun) {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
       }
+    } finally {
+      try { db.close(); } catch { /* ignore */ }
+      closeRunStoreCache(resolved);
     }
 
-    if (!dryRun) {
-      db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
-    }
-  } finally {
-    try { db.close(); } catch { /* ignore */ }
-    closeRunStoreCache(resolved);
+    afterBytes = dryRun ? Math.max(0, beforeBytes - estimatedSavedBytes) : dbBytes(dbPath);
+    savedBytes = Math.max(0, beforeBytes - afterBytes);
+    reductionPct = beforeBytes > 0 ? Number(((savedBytes / beforeBytes) * 100).toFixed(2)) : 0;
   }
 
-  const afterBytes = dryRun ? Math.max(0, beforeBytes - estimatedSavedBytes) : dbBytes(dbPath);
-  const savedBytes = Math.max(0, beforeBytes - afterBytes);
-  const reductionPct = beforeBytes > 0 ? Number(((savedBytes / beforeBytes) * 100).toFixed(2)) : 0;
+  const sessions = pruneSessions ? compactSessionFiles(resolved, { dryRun }) : { scanned: 0, compacted: 0, saved_bytes: 0 };
+  const freshCursors = pruneCursors
+    ? pruneFreshCursors(resolved, { maxAgeMs: cursorMaxAgeMs, nowMs, dryRun })
+    : { dir: join(resolved, '.fresh-cursors'), scanned: 0, removed: 0, freed_bytes: 0, dry_run: Boolean(dryRun) };
+  const locks = pruneLocks
+    ? pruneStaleLocks(resolved, { staleMs: lockStaleMs, nowMs, dryRun })
+    : { scanned: 0, removed: 0, freed_bytes: 0 };
+  const stepHome = pruneStepHome
+    ? pruneStepHomeCaches(resolved, { minAgeMs: stepHomeMinAgeMs, nowMs, dryRun })
+    : { scanned: 0, pruned: 0, skipped_active_or_recent: 0, freed_bytes: 0 };
+
+  const totalSavedBytes = savedBytes + sessions.saved_bytes + freshCursors.freed_bytes + locks.freed_bytes + stepHome.freed_bytes;
   return {
     ok: true,
     db_path: dbPath,
+    ...(dbMissing ? { missing: true } : {}),
     dry_run: Boolean(dryRun),
     rows_total: rowsTotal,
     rows_compacted: rowsCompacted,
@@ -170,5 +391,10 @@ export function compactRunsDatabase(sessionsDir, { dryRun = false, archiveComman
     after_bytes: afterBytes,
     saved_bytes: savedBytes,
     reduction_pct: reductionPct,
+    sessions,
+    fresh_cursors: freshCursors,
+    locks,
+    step_home: stepHome,
+    total_saved_bytes: totalSavedBytes,
   };
 }

@@ -4,11 +4,20 @@ import { basename, dirname, join } from 'node:path';
 import { codexRequestContextTokens, normalizeUsage } from './token-usage.mjs';
 
 import { compactCommandsForPersistence } from './command-output.mjs';
+import { runStoreEnabled } from './run-store.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
+const TERMINAL_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled', 'outcome_unknown', 'stopped']);
+const RUN_ID_RE = /^[a-f0-9]{32}$/;
 const writeRetry = new Int32Array(new SharedArrayBuffer(4));
 const receiptJournals = new Map();
 const receiptIndexPath = runs => join(dirname(runs), '.fresh-cursors', 'run-receipts-v2.jsonl');
+
+function isDurableSave(record, options) {
+  if (typeof options?.flush === 'boolean') return options.flush;
+  if (typeof options?.durable === 'boolean') return options.durable;
+  return TERMINAL_STATES.has(record?.state);
+}
 
 function writeJson(path, record, flush) {
   for (let attempt = 0; ; attempt++) {
@@ -141,51 +150,60 @@ export function runReceiptJournalCurrent(journal) {
   return Boolean(current && sameJournalVersion(journal.version, current));
 }
 
-function appendReceiptGeneration(path, id, receipt) {
+function appendReceiptGeneration(path, id, receipt, flush = false) {
   const line = '\n' + JSON.stringify([id, receipt]);
-  const options = { mode: 0o600, flush: true };
-  if (receipt === null) appendFileSync(path, line + '\n', options);
+  if (receipt === null) appendFileSync(path, line + '\n', { mode: 0o600, flush: false });
   else {
-    appendFileSync(path, line, { mode: options.mode });
-    appendFileSync(path, '\n', options);
+    appendFileSync(path, line, { mode: 0o600 });
+    appendFileSync(path, '\n', { mode: 0o600, flush: Boolean(flush) });
   }
 }
 
-// Writers of managed state.json files must all use saveRun. The durable pending
-// event makes readers consult state.json until a writer publishes its projection.
-// A separate newline commits the clean payload after its staging write succeeds.
-// Keep existing receipts without a generation on the legacy path, even after a save.
-export function saveRun(file, record) {
+// Writers of managed state.json files must all use saveRun.
+// When the SQLite run index is enabled for standard 32-hex runs, runs.sqlite WAL
+// is the fast source of truth: skip the global receipt-journal lock entirely and
+// fsync state.json only on terminal state transitions (or explicit durable saves).
+// Legacy/non-indexed runs retain the pending/clean receipt-journal protocol without
+// per-tick fsync storms.
+export function saveRun(file, record, options = /** @type {Record<string, any>} */ ({})) {
   const directory = dirname(file);
   compactCommandsForPersistence(record, directory);
+  const durable = isDurableSave(record, options);
   const runs = dirname(directory);
-  if (basename(file) !== 'state.json' || basename(runs) !== 'runs') return writeJson(file, record, false);
+  if (basename(file) !== 'state.json' || basename(runs) !== 'runs') return writeJson(file, record, durable);
+  const id = basename(directory);
+  if (RUN_ID_RE.test(id) && runStoreEnabled() && options?.useReceiptJournal !== true) {
+    return writeJson(file, record, durable);
+  }
   const path = receiptIndexPath(runs);
   const index = dirname(path);
-  const id = basename(directory);
   withLockSync(path + '.lock', () => {
     let journal;
     try { journal = readRunReceiptJournal(runs); } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      writeJson(path, checkpointRecord([]), true);
-      syncDirectory(index);
+      writeJson(path, checkpointRecord([]), durable);
+      if (durable) syncDirectory(index);
     }
-    if (!journal?.entries.has(id) && statSync(file, { throwIfNoEntry: false })) return writeJson(file, record, false);
+    if (!journal?.entries.has(id) && statSync(file, { throwIfNoEntry: false })) return writeJson(file, record, durable);
     if (!journal || BigInt(journal.offset) < journal.version.size ||
         journal.version.size > BigInt(Math.max(262_144, journal.entries.size * 2048))) {
       const directories = journal && new Set(readdirSync(runs, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name));
       const checkpoint = journal ? [...journal.entries].filter(([name]) => directories.has(name)) : [];
-      writeJson(path, checkpointRecord(checkpoint), true);
-      syncDirectory(index);
-      if (!journal) syncDirectory(dirname(runs));
+      writeJson(path, checkpointRecord(checkpoint), durable);
+      if (durable) {
+        syncDirectory(index);
+        if (!journal) syncDirectory(dirname(runs));
+      }
     }
-    appendReceiptGeneration(path, id, null);
-    writeJson(file, record, true);
+    appendReceiptGeneration(path, id, null, false);
+    writeJson(file, record, durable);
     try {
-      syncDirectory(directory);
-      syncDirectory(runs);
+      if (durable) {
+        syncDirectory(directory);
+        syncDirectory(runs);
+      }
       const receipt = summarizeRunReceipt(record, statSync(file));
-      appendReceiptGeneration(path, id, receipt);
+      appendReceiptGeneration(path, id, receipt, durable);
     } catch { /* The canonical receipt is already published. Leave its generation pending. */ }
   });
 }

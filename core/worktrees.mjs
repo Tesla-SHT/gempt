@@ -1,10 +1,15 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { listActiveRoster } from './runs.mjs';
 import { resolveSessionsDir } from './config.mjs';
 import { atomicJson, resolvePath, validateSessionId, withLockSync, withinPath } from './state.mjs';
+import { computePortOffset, runWorktreeSetupHooks, runWorktreeTeardownHooks } from './worktree-hooks.mjs';
+
+const WORKTREE_META_FILE = 'gempt-meta.json';
+const OID_RE = /^[0-9a-f]{7,64}$/i;
 
 const sameOrWithin = (candidate, root) => {
   const fold = (p) => process.platform === 'win32' ? p.toLowerCase() : p;
@@ -97,17 +102,26 @@ export function workspaceFileRoots(record, roots, env = process.env) {
   return allowed;
 }
 
+function realUserHomedir() {
+  try {
+    const infoHome = userInfo().homedir;
+    if (typeof infoHome === 'string' && infoHome.trim()) return infoHome;
+  } catch { /* Fallback when userInfo() is unavailable (e.g. minimal container). */ }
+  return homedir();
+}
+
 export function worktreesRoot(env = process.env) {
   const override = env.GEMPT_WORKTREES_DIR?.trim();
-  const base = process.platform === 'win32' ? env.LOCALAPPDATA || tmpdir() : join(homedir(), '.cache');
+  const base = process.platform === 'win32' ? env.LOCALAPPDATA || tmpdir() : join(realUserHomedir(), '.cache');
   return resolvePath(override || join(base, 'gempt-worktrees'));
 }
 
-function git(cwd, args, env, timeout = 30_000, input = undefined) {
-  const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
+function git(cwd, args, env = process.env, timeout = 30_000, input = undefined, extraGitEnv = null) {
+  const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
+  const gitEnv = extraGitEnv ? { ...cleanEnv, ...extraGitEnv } : cleanEnv;
   const result = spawnSync('git', ['-C', cwd, '--no-optional-locks', '-c', 'core.fsmonitor=false',
     '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`, ...args], {
-    encoding: 'utf8', env: gitEnv, timeout, input, windowsHide: true,
+    encoding: 'utf8', env: gitEnv, timeout, input, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
   });
   if (result.error) throw result.error;
   return result;
@@ -116,6 +130,109 @@ function git(cwd, args, env, timeout = 30_000, input = undefined) {
 function gitPath(cwd, flag, env) {
   const result = git(cwd, ['rev-parse', '--path-format=absolute', flag], env);
   return result.status === 0 && result.stdout.trim() ? resolvePath(result.stdout.trim()) : null;
+}
+
+function worktreeMetaPath(worktreeRoot, env) {
+  const gitDir = gitPath(worktreeRoot, '--git-dir', env);
+  return gitDir ? join(gitDir, WORKTREE_META_FILE) : null;
+}
+
+export function readWorktreeMeta(worktreeRoot, env = process.env) {
+  const metaPath = worktreeMetaPath(worktreeRoot, env);
+  if (!metaPath) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWorktreeMeta(worktreeRoot, meta, env = process.env) {
+  const metaPath = worktreeMetaPath(worktreeRoot, env);
+  if (!metaPath) return;
+  try { atomicJson(metaPath, meta); } catch { /* Non-fatal if git admin dir is read-only. */ }
+}
+
+function resolveWorktreeBaseOid(worktreeRoot, sourceCwd, env, explicitBaseOid = null) {
+  if (typeof explicitBaseOid === 'string' && OID_RE.test(explicitBaseOid.trim())) {
+    const verify = git(worktreeRoot, ['rev-parse', '--verify', `${explicitBaseOid.trim()}^{commit}`], env);
+    if (verify.status === 0 && verify.stdout.trim()) return verify.stdout.trim();
+  }
+  const meta = readWorktreeMeta(worktreeRoot, env);
+  if (typeof meta?.base_oid === 'string' && OID_RE.test(meta.base_oid)) {
+    const verify = git(worktreeRoot, ['rev-parse', '--verify', `${meta.base_oid}^{commit}`], env);
+    if (verify.status === 0 && verify.stdout.trim()) return verify.stdout.trim();
+  }
+  if (sourceCwd) {
+    const sourceHead = git(sourceCwd, ['rev-parse', '--verify', 'HEAD'], env);
+    if (sourceHead.status === 0 && sourceHead.stdout.trim()) {
+      const mergeBase = git(worktreeRoot, ['merge-base', 'HEAD', sourceHead.stdout.trim()], env);
+      if (mergeBase.status === 0 && mergeBase.stdout.trim()) return mergeBase.stdout.trim();
+    }
+  }
+  const head = git(worktreeRoot, ['rev-parse', '--verify', 'HEAD'], env);
+  if (head.status !== 0 || !head.stdout.trim()) {
+    throw new Error(`Failed to resolve share worktree base revision: ${(head.stderr || head.stdout).trim()}`);
+  }
+  return head.stdout.trim();
+}
+
+function normalizeSelectedFiles(files) {
+  if (!Array.isArray(files) || !files.length) return null;
+  const normalized = [];
+  const seen = new Set();
+  for (const raw of files) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = raw.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!cleaned || isAbsolute(cleaned) || cleaned.split('/').includes('..')) {
+      throw new Error(`Invalid relative file path in worktree selection: ${raw}`);
+    }
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      normalized.push(cleaned);
+    }
+  }
+  return normalized.length ? normalized : null;
+}
+
+function listUntrackedPaths(root, env) {
+  const status = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], env);
+  if (status.status !== 0) throw new Error(`Failed to inspect share worktree: ${(status.stderr || status.stdout).trim()}`);
+  const untracked = [];
+  const entries = status.stdout.split('\0').filter(Boolean);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const code = entry.slice(0, 2);
+    const file = entry.slice(3);
+    if (code.includes('R') || code.includes('C')) i++;
+    if (code === '??' && file) untracked.push(file);
+  }
+  return untracked;
+}
+
+export function diffUntrackedFiles(worktreeRoot, untrackedFiles, env = process.env) {
+  if (!Array.isArray(untrackedFiles) || !untrackedFiles.length) return '';
+  const emptyTreeRes = git(worktreeRoot, ['hash-object', '-t', 'tree', '--stdin'], env, 10_000, '');
+  if (emptyTreeRes.status !== 0 || !emptyTreeRes.stdout.trim()) {
+    throw new Error(`Failed to compute empty Git tree OID: ${(emptyTreeRes.stderr || emptyTreeRes.stdout).trim()}`);
+  }
+  const emptyTree = emptyTreeRes.stdout.trim();
+  const tempIndex = join(tmpdir(), `gempt-wt-untracked-${randomUUID()}`);
+  const extraGitEnv = { GIT_INDEX_FILE: tempIndex };
+  try {
+    const add = git(worktreeRoot, ['add', '-f', '--', ...untrackedFiles], env, 30_000, undefined, extraGitEnv);
+    if (add.status !== 0) {
+      throw new Error(`Failed to stage untracked file(s) for diff: ${(add.stderr || add.stdout).trim()}`);
+    }
+    const diff = git(worktreeRoot, ['diff', '--binary', '--cached', emptyTree, '--', ...untrackedFiles], env, 30_000, undefined, extraGitEnv);
+    if (diff.status !== 0) {
+      throw new Error(`Failed to diff untracked file(s): ${(diff.stderr || diff.stdout).trim()}`);
+    }
+    return diff.stdout;
+  } finally {
+    rmSync(tempIndex, { force: true });
+  }
 }
 
 export function assertShareWorktree(sourceCwd, path, env = process.env) {
@@ -149,11 +266,56 @@ export function ensureShareWorktree(cwd, sessionId, env = process.env) {
   const worktreeRoot = join(root, sid);
   const existing = lstatSync(worktreeRoot, { throwIfNoEntry: false });
   if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) throw new Error('Invalid worktree target path.');
+  let baseOid = null;
+  let hookSummary = null;
   if (!existing) {
-    const add = git(repoRoot, ['worktree', 'add', '--detach', worktreeRoot, 'HEAD'], env, 60_000);
+    const head = git(repoRoot, ['rev-parse', '--verify', 'HEAD'], env);
+    if (head.status !== 0 || !head.stdout.trim()) {
+      throw new Error(`Failed to resolve source repository HEAD: ${(head.stderr || head.stdout).trim()}`);
+    }
+    baseOid = head.stdout.trim();
+    const add = git(repoRoot, ['worktree', 'add', '--detach', worktreeRoot, baseOid], env, 60_000);
     if (add.status !== 0) throw new Error(`Failed to create isolated git worktree: ${(add.stderr || add.stdout).trim()}`);
+    try {
+      assertShareWorktree(repoRoot, worktreeRoot, env);
+      const portOffset = computePortOffset(sid);
+      const hookResult = runWorktreeSetupHooks(repoRoot, worktreeRoot, sid, { env });
+      if (!hookResult.ok) {
+        throw new Error(hookResult.error || 'Worktree setup hook failed.');
+      }
+      if (hookResult.source) hookSummary = hookResult;
+      writeWorktreeMeta(worktreeRoot, {
+        base_oid: baseOid,
+        session_id: sid,
+        source_repo: repoRoot,
+        port_offset: portOffset,
+        created_at: new Date().toISOString(),
+        ...(hookSummary ? { hooks: hookSummary } : {}),
+      }, env);
+    } catch (error) {
+      // Never leave partial broken worktree state silently on bootstrap failure.
+      try { git(repoRoot, ['worktree', 'remove', '--force', worktreeRoot], env, 30_000); } catch { /* ignore */ }
+      try { rmSync(worktreeRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+      pruneWorktreeMetadata(repoRoot, env);
+      throw error;
+    }
+  } else {
+    assertShareWorktree(repoRoot, worktreeRoot, env);
+    const meta = readWorktreeMeta(worktreeRoot, env);
+    if (typeof meta?.base_oid === 'string' && OID_RE.test(meta.base_oid)) {
+      baseOid = meta.base_oid;
+      hookSummary = meta.hooks || null;
+    } else {
+      baseOid = resolveWorktreeBaseOid(worktreeRoot, repoRoot, env);
+      writeWorktreeMeta(worktreeRoot, {
+        base_oid: baseOid,
+        session_id: sid,
+        source_repo: repoRoot,
+        port_offset: computePortOffset(sid),
+        created_at: new Date().toISOString(),
+      }, env);
+    }
   }
-  assertShareWorktree(repoRoot, worktreeRoot, env);
   const sourceStatus = git(repoRoot, ['status', '--porcelain', '--untracked-files=all'], env);
   if (sourceStatus.status !== 0) throw new Error(`Failed to inspect source Git status: ${(sourceStatus.stderr || sourceStatus.stdout).trim()}`);
   const dirtyCount = sourceStatus.stdout.split(/\r?\n/).filter(Boolean).length;
@@ -161,9 +323,11 @@ export function ensureShareWorktree(cwd, sessionId, env = process.env) {
   const worktreeCwd = resolvePath(join(worktreeRoot, subdir));
   return {
     worktree_root: worktreeRoot,
+    worktree_base_oid: baseOid,
     cwd: withinPath(worktreeCwd, worktreeRoot) && statSync(worktreeCwd, { throwIfNoEntry: false })?.isDirectory() ? worktreeCwd : worktreeRoot,
     source_repo: repoRoot,
     source_cwd: sourceCwd,
+    ...(hookSummary ? { hooks: hookSummary } : {}),
     ...(dirtyCount ? { dirty_source_warning: `${dirtyCount} dirty source file(s); share checks out committed HEAD without uncommitted edits.` } : {}),
   };
 }
@@ -231,14 +395,42 @@ export function ownedPathSettings(args, prior, cwd, env) {
   };
 }
 
-export function checkOwnedPaths(worktreeDir, ownedPaths, baseRef, env = process.env, { baseline = null } = {}) {
+export function checkOwnedPaths(worktreeDir, ownedPaths, baseRefOrOptions, env = process.env, extraOptions = /** @type {Record<string, any>} */ ({})) {
+  let baseRef = baseRefOrOptions;
+  let resolvedEnv = env;
+  let options = extraOptions || {};
+  if (baseRefOrOptions && typeof baseRefOrOptions === 'object' && !Array.isArray(baseRefOrOptions)) {
+    options = baseRefOrOptions;
+    baseRef = options.baseRef;
+    resolvedEnv = options.env ?? process.env;
+  }
+  const { baseline = null, workspaceMode, touchedFiles } = options;
   const patterns = Array.isArray(ownedPaths) ? ownedPaths.filter((path) => typeof path === 'string' && path.trim()) : [];
   if (!patterns.length) return { ok: true, violations: [] };
-  const root = gitPath(worktreeDir, '--show-toplevel', env);
+  const root = gitPath(worktreeDir, '--show-toplevel', resolvedEnv);
   if (!root) throw new Error(`Owned-path check requires a Git worktree: ${worktreeDir}`);
-  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], env);
+  if (workspaceMode === 'inherit' && Array.isArray(touchedFiles)) {
+    const scopedFiles = new Set();
+    for (const raw of touchedFiles) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const trimmed = raw.trim();
+      const candidate = isAbsolute(trimmed) ? relative(root, resolvePath(trimmed)) : trimmed;
+      const relPath = candidate.replaceAll('\\', '/').replace(/^\.\//, '');
+      if (!relPath || relPath === '.') continue;
+      if (relPath.startsWith('../')) {
+        scopedFiles.add(trimmed.replaceAll('\\', '/'));
+        continue;
+      }
+      scopedFiles.add(relPath);
+    }
+    const violations = [...scopedFiles]
+      .filter((file) => !patterns.some((pattern) => ownedPathMatches(file, pattern)))
+      .sort();
+    return { ok: violations.length === 0, violations, scope: 'touched_files' };
+  }
+  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], resolvedEnv);
   if (changed.status !== 0) throw new Error(`Failed to inspect changed paths: ${(changed.stderr || changed.stdout).trim()}`);
-  const files = dirtyPaths(root, env);
+  const files = dirtyPaths(root, resolvedEnv);
   for (const file of changed.stdout.split('\0')) if (file) files.add(file);
   if (baseline) {
     for (const file of files) {
@@ -249,46 +441,251 @@ export function checkOwnedPaths(worktreeDir, ownedPaths, baseRef, env = process.
   return { ok: violations.length === 0, violations };
 }
 
-export function diffShareWorktree(worktreePath, sourceCwd, env = process.env) {
+export function diffShareWorktree(worktreePath, sourceCwd, envOrOptions = process.env, extraOptions = /** @type {Record<string, any>} */ ({})) {
+  let env = envOrOptions || process.env;
+  let options = extraOptions || {};
+  if (extraOptions && Object.keys(extraOptions).length === 0 && envOrOptions && typeof envOrOptions === 'object'
+      && ('files' in envOrOptions || 'includeUntrackedPatch' in envOrOptions || 'baseOid' in envOrOptions || 'env' in envOrOptions)
+      && !('PATH' in envOrOptions) && !('Path' in envOrOptions)) {
+    options = envOrOptions;
+    env = options.env || process.env;
+  }
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
-  const diff = git(root, ['diff', '--binary', 'HEAD', '--'], env);
+  const baseOid = resolveWorktreeBaseOid(root, sourceCwd, env, options.baseOid);
+  const selectedFiles = normalizeSelectedFiles(options.files);
+  const pathArgs = selectedFiles ? ['--', ...selectedFiles] : ['--'];
+  const diff = git(root, ['diff', '--binary', baseOid, ...pathArgs], env);
   if (diff.status !== 0) throw new Error(`Failed to diff share worktree: ${(diff.stderr || diff.stdout).trim()}`);
-  const status = git(root, ['status', '--porcelain', '--untracked-files=all'], env);
-  if (status.status !== 0) throw new Error(`Failed to inspect share worktree: ${(status.stderr || status.stdout).trim()}`);
-  const stat = git(root, ['diff', '--stat', 'HEAD', '--'], env);
+  const stat = git(root, ['diff', '--stat', baseOid, ...pathArgs], env);
   if (stat.status !== 0) throw new Error(`Failed to stat share worktree: ${(stat.stderr || stat.stdout).trim()}`);
-  const untrackedFiles = status.stdout.split(/\r?\n/).filter(Boolean)
-    .filter((line) => line.startsWith('??')).map((line) => line.slice(3));
-  return { diff: diff.stdout, stat: stat.stdout, untracked_files: untrackedFiles };
+  const allUntracked = listUntrackedPaths(root, env);
+  const selectedSet = selectedFiles ? new Set(selectedFiles) : null;
+  const untrackedFiles = selectedSet ? allUntracked.filter((file) => selectedSet.has(file)) : allUntracked;
+  const headRes = git(root, ['rev-parse', '--verify', 'HEAD'], env);
+  const headOid = headRes.status === 0 ? headRes.stdout.trim() : baseOid;
+  const aheadRes = git(root, ['rev-list', '--count', `${baseOid}..HEAD`], env);
+  const commitsAhead = aheadRes.status === 0 ? Number.parseInt(aheadRes.stdout.trim(), 10) || 0 : 0;
+  const untrackedDiff = options.includeUntrackedPatch && untrackedFiles.length
+    ? diffUntrackedFiles(root, untrackedFiles, env)
+    : undefined;
+  return {
+    diff: diff.stdout,
+    stat: stat.stdout,
+    untracked_files: untrackedFiles,
+    base_oid: baseOid,
+    head_oid: headOid,
+    commits_ahead: commitsAhead,
+    ...(untrackedDiff !== undefined ? { untracked_diff: untrackedDiff } : {}),
+  };
 }
 
-export function applyShareWorktree(worktreePath, sourceCwd, { checkOnly = false, includeUntracked = false, env = process.env } = /** @type {Record<string, any>} */ ({})) {
+export function exportShareWorktreeAsBranch(worktreePath, branchName, {
+  sourceCwd = null,
+  baseOid = null,
+  includeUntracked = true,
+  force = false,
+  checkOnly = false,
+  env = process.env,
+} = /** @type {Record<string, any>} */ ({})) {
+  if (typeof branchName !== 'string' || !branchName.trim()) {
+    throw new Error('Branch name is required to export a share worktree.');
+  }
+  const cleanBranch = branchName.trim();
+  const resolvedSource = sourceCwd
+    ? resolvePath(sourceCwd)
+    : (resolveExternalWorktreeSourceCwd(worktreePath) || dirname(worktreeCommonDir(worktreePath, env) || ''));
+  if (!resolvedSource) {
+    throw new Error(`Unable to determine source repository for worktree: ${worktreePath}`);
+  }
+  const root = shareWorktreeRoot(worktreePath, resolvedSource, env);
+  const source = gitPath(resolvedSource, '--show-toplevel', env);
+  if (!source) throw new Error(`Share worktree source is not a Git repository: ${resolvedSource}`);
+
+  const refCheck = git(source, ['check-ref-format', '--branch', cleanBranch], env);
+  if (refCheck.status !== 0) {
+    throw new Error(`Invalid Git branch name: ${cleanBranch}`);
+  }
+  const existingBranch = git(source, ['show-ref', '--verify', '--quiet', `refs/heads/${cleanBranch}`], env);
+  if (existingBranch.status === 0 && !force) {
+    throw new Error(`Branch '${cleanBranch}' already exists in source repository.`);
+  }
+
+  const resolvedBase = resolveWorktreeBaseOid(root, source, env, baseOid);
+  const headRes = git(root, ['rev-parse', '--verify', 'HEAD'], env);
+  if (headRes.status !== 0 || !headRes.stdout.trim()) {
+    throw new Error(`Failed to resolve worktree HEAD: ${(headRes.stderr || headRes.stdout).trim()}`);
+  }
+  const headOid = headRes.stdout.trim();
+  const status = git(root, ['status', '--porcelain=v1', '-z', ...(includeUntracked ? ['--untracked-files=all'] : ['--untracked-files=no'])], env);
+  if (status.status !== 0) {
+    throw new Error(`Failed to inspect worktree status: ${(status.stderr || status.stdout).trim()}`);
+  }
+  const hasWorkingChanges = status.stdout.length > 0;
+  if (!hasWorkingChanges && headOid === resolvedBase) {
+    return {
+      ok: true,
+      checked: true,
+      applied: false,
+      changed: false,
+      branch: cleanBranch,
+      base_oid: resolvedBase,
+      commit_oid: headOid,
+      source_repo: source,
+      worktree: root,
+    };
+  }
+  if (checkOnly) {
+    return {
+      ok: true,
+      checked: true,
+      applied: false,
+      changed: true,
+      branch: cleanBranch,
+      base_oid: resolvedBase,
+      commit_oid: headOid,
+      source_repo: source,
+      worktree: root,
+    };
+  }
+
+  let targetOid = headOid;
+  if (hasWorkingChanges) {
+    const tempIndex = join(tmpdir(), `gempt-wt-export-${randomUUID()}`);
+    const extraGitEnv = { GIT_INDEX_FILE: tempIndex };
+    try {
+      const readTree = git(root, ['read-tree', headOid], env, 30_000, undefined, extraGitEnv);
+      if (readTree.status !== 0) {
+        throw new Error(`Failed to read worktree HEAD tree: ${(readTree.stderr || readTree.stdout).trim()}`);
+      }
+      const add = git(root, ['add', includeUntracked ? '-A' : '-u'], env, 30_000, undefined, extraGitEnv);
+      if (add.status !== 0) {
+        throw new Error(`Failed to stage worktree changes for branch export: ${(add.stderr || add.stdout).trim()}`);
+      }
+      const treeRes = git(root, ['write-tree'], env, 30_000, undefined, extraGitEnv);
+      if (treeRes.status !== 0 || !treeRes.stdout.trim()) {
+        throw new Error(`Failed to write worktree export tree: ${(treeRes.stderr || treeRes.stdout).trim()}`);
+      }
+      const commitRes = git(root, [
+        '-c', 'user.name=GemPT',
+        '-c', 'user.email=worktree@gempt.local',
+        '-c', 'commit.gpgsign=false',
+        'commit-tree', treeRes.stdout.trim(),
+        '-p', headOid,
+        '-m', `GemPT worktree export (${basename(root)})`,
+      ], env);
+      if (commitRes.status !== 0 || !commitRes.stdout.trim()) {
+        throw new Error(`Failed to create worktree export commit: ${(commitRes.stderr || commitRes.stdout).trim()}`);
+      }
+      targetOid = commitRes.stdout.trim();
+    } finally {
+      rmSync(tempIndex, { force: true });
+    }
+  }
+
+  const branchArgs = force ? ['branch', '-f', cleanBranch, targetOid] : ['branch', cleanBranch, targetOid];
+  const created = git(source, branchArgs, env);
+  if (created.status !== 0) {
+    throw new Error(`Failed to create branch '${cleanBranch}': ${(created.stderr || created.stdout).trim()}`);
+  }
+  return {
+    ok: true,
+    checked: true,
+    applied: true,
+    changed: true,
+    branch: cleanBranch,
+    base_oid: resolvedBase,
+    commit_oid: targetOid,
+    source_repo: source,
+    worktree: root,
+  };
+}
+
+export function applyShareWorktree(worktreePath, sourceCwd, {
+  checkOnly = false,
+  includeUntracked = false,
+  threeWay = false,
+  files = null,
+  exportBranch = null,
+  baseOid = null,
+  forceBranch = false,
+  env = process.env,
+} = /** @type {Record<string, any>} */ ({})) {
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
-  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env);
+  if (typeof exportBranch === 'string' && exportBranch.trim()) {
+    return exportShareWorktreeAsBranch(root, exportBranch.trim(), {
+      sourceCwd,
+      baseOid,
+      includeUntracked,
+      force: forceBranch,
+      checkOnly,
+      env,
+    });
+  }
+  const selectedFiles = normalizeSelectedFiles(files);
+  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env, {
+    files: selectedFiles,
+    baseOid,
+  });
   if (untrackedFiles.length && !includeUntracked) {
     throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
   }
-  const additions = includeUntracked ? untrackedFiles.map((file) => {
-    const result = git(root, ['diff', '--binary', '--no-index', '--', '/dev/null', file], env);
-    if (![0, 1].includes(result.status)) throw new Error(`Failed to diff untracked file ${file}: ${result.stderr.trim()}`);
-    return result.stdout;
-  }).join('') : '';
+  const additions = includeUntracked ? diffUntrackedFiles(root, untrackedFiles, env) : '';
   const patchText = diff + additions;
   if (!patchText.trim()) return { ok: true, checked: true, applied: false, changed: false };
   const source = gitPath(sourceCwd, '--show-toplevel', env);
   if (!source) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
-  const patch = ['apply', ...(checkOnly ? ['--check'] : []), '-'];
+
   const checked = git(source, ['apply', '--check', '-'], env, 30_000, patchText);
-  if (checked.status !== 0) {
+  if (checked.status === 0) {
+    if (!checkOnly) {
+      const applied = git(source, ['apply', '-'], env, 30_000, patchText);
+      if (applied.status !== 0) {
+        throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
+      }
+    }
+    return {
+      ok: true,
+      checked: true,
+      applied: !checkOnly,
+      changed: true,
+      ...(selectedFiles ? { files: selectedFiles } : {}),
+    };
+  }
+
+  if (!threeWay) {
     throw new Error(`Share worktree changes conflict with the source working tree; no changes applied. ${(checked.stderr || checked.stdout).trim()}`);
   }
-  if (!checkOnly) {
-    const applied = git(source, patch, env, 30_000, patchText);
-    if (applied.status !== 0) {
-      throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
+
+  if (checkOnly) {
+    const check3 = git(source, ['apply', '--check', '--3way', '-'], env, 30_000, patchText);
+    if (check3.status !== 0) {
+      throw new Error(`Share worktree changes conflict with the source working tree even with 3-way merge; no changes applied. ${(check3.stderr || check3.stdout).trim()}`);
     }
+    return {
+      ok: true,
+      checked: true,
+      applied: false,
+      changed: true,
+      three_way: true,
+      ...(selectedFiles ? { files: selectedFiles } : {}),
+    };
   }
-  return { ok: true, checked: true, applied: !checkOnly, changed: true };
+
+  const applied3 = git(source, ['apply', '--3way', '-'], env, 30_000, patchText);
+  if (applied3.status !== 0) {
+    const unmerged = git(source, ['diff', '--name-only', '--diff-filter=U'], env);
+    const conflictFiles = unmerged.status === 0 ? unmerged.stdout.split(/\r?\n/).filter(Boolean) : [];
+    const detail = conflictFiles.length ? ` Conflicted file(s): ${conflictFiles.join(', ')}` : '';
+    throw new Error(`Share worktree 3-way merge reported conflicts; resolve conflicts in the source tree.${detail} ${(applied3.stderr || applied3.stdout).trim()}`.trim());
+  }
+  return {
+    ok: true,
+    checked: true,
+    applied: true,
+    changed: true,
+    three_way: true,
+    ...(selectedFiles ? { files: selectedFiles } : {}),
+  };
 }
 
 export function syncPrunedWorktreeSessions(sourceRepo, worktreeRoot, sessionsDir) {
@@ -357,12 +754,64 @@ export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env,
   const head = git(target, ['rev-parse', 'HEAD'], env);
   if (status.status !== 0 || status.stdout || head.status !== 0
       || git(source, ['merge-base', '--is-ancestor', head.stdout.trim(), 'HEAD'], env).status !== 0) return false;
+  const repoRoot = gitPath(source, '--show-toplevel', env) || source;
+  runWorktreeTeardownHooks(repoRoot, target, basename(target), { env });
   const removed = git(source, ['worktree', 'remove', target], env).status === 0;
   if (removed) {
-    const repoRoot = gitPath(source, '--show-toplevel', env) || source;
     syncPrunedWorktreeSessions(repoRoot, target, sessionsDir ?? resolveSessionsDir(env.GEMPT_SESSIONS_DIR));
   }
   return removed;
+}
+
+export function discardShareWorktree(worktreePath, sourceCwd, {
+  runHooks = true,
+  allowActive = false,
+  sessionsDir,
+  env = process.env,
+} = /** @type {Record<string, any>} */ ({})) {
+  const root = worktreesRoot(env);
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) {
+    return { ok: true, discarded: false, missing: true, worktree: resolvePath(worktreePath), updated_sessions: [] };
+  }
+  const target = resolvePath(worktreePath);
+  if (target === root || !withinPath(target, root)) {
+    throw new Error(`Refusing to discard path outside managed worktrees root: ${worktreePath}`);
+  }
+  const resolvedSource = resolvePath(sourceCwd);
+  assertShareWorktree(resolvedSource, target, env);
+  const repoRoot = gitPath(resolvedSource, '--show-toplevel', env) || resolvedSource;
+  const resolvedSessionsDir = sessionsDir ?? resolveSessionsDir(env.GEMPT_SESSIONS_DIR);
+
+  if (!allowActive) {
+    const active = listActiveRoster({ limit: Infinity, sessionsDir: resolvedSessionsDir, includeUnconfirmed: true })
+      .find(({ worktree_path: path, cwd: runCwd }) =>
+        (path && sameOrWithin(resolvePath(path), target)) || (runCwd && sameOrWithin(resolvePath(runCwd), target)));
+    if (active) {
+      throw Object.assign(
+        new Error(`Cannot discard share worktree while run '${active.run_id}' is active (${active.state}).`),
+        { code: 'worktree_active', status: 409 },
+      );
+    }
+  }
+
+  const teardown = runHooks ? runWorktreeTeardownHooks(repoRoot, target, basename(target), { env }) : null;
+  let removed = git(repoRoot, ['worktree', 'remove', '--force', target], env, 60_000).status === 0;
+  if (!removed && lstatSync(target, { throwIfNoEntry: false })) {
+    rmSync(target, { recursive: true, force: true });
+    pruneWorktreeMetadata(repoRoot, env);
+    removed = !lstatSync(target, { throwIfNoEntry: false });
+  } else if (removed) {
+    pruneWorktreeMetadata(repoRoot, env);
+  }
+  const updatedSessions = removed ? syncPrunedWorktreeSessions(repoRoot, target, resolvedSessionsDir) : [];
+  return {
+    ok: removed,
+    discarded: removed,
+    worktree: target,
+    source_repo: repoRoot,
+    updated_sessions: updatedSessions,
+    ...(teardown?.source ? { teardown } : {}),
+  };
 }
 
 export function pruneWorktreeMetadata(cwd, env = process.env) {

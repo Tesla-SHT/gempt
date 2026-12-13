@@ -1,11 +1,11 @@
-import { promises as fs, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { promises as fs, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { hash as digest } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { addReceipt, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
-import { indexedRunEntriesCurrent, listIndexedRunEntries } from './run-store.mjs';
+import { indexedRunEntriesCurrent, listIndexedRunEntries, resolveRunDbPath, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
 import { atomicJson, isValidSessionId } from './state.mjs';
 
 export { classifyRatioModel, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION } from './run-journal.mjs';
@@ -404,10 +404,75 @@ function isTerminalRun(receipt) {
 let lastHost, lastHostAsync, lastLegacyReceipts;
 const validatedWindowsReceipts = new WeakSet();
 const snapshotRows = new WeakMap();
+const lastCursorPrune = new Map();
+const RUN_ID_RE = /^[a-f0-9]{32}$/;
+const FRESH_CURSOR_DEFAULT_TTL_MS = 7 * 24 * 3600 * 1000;
+const FRESH_CURSOR_PRUNE_INTERVAL_MS = 3_600_000;
 const receiptVersion = receipt => [receipt.dev, receipt.ino, receipt.size, receipt.mtimeMs, receipt.ctimeMs].join(':');
 
+function isLiveLockFile(path) {
+  try {
+    const raw = readFileSync(path, 'utf8').trim();
+    const match = /^([1-9]\d*):\d+$/.exec(raw);
+    if (!match) return false;
+    const pid = Number(match[1]);
+    if (pid > 0x7fffffff) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+export function pruneFreshCursors(sessionsDir, {
+  maxAgeMs = FRESH_CURSOR_DEFAULT_TTL_MS,
+  nowMs = Date.now(),
+  dryRun = false,
+  keepPaths = new Set(),
+} = /** @type {Record<string, any>} */ ({})) {
+  const resolved = resolveSessionsDir(sessionsDir);
+  const dir = join(resolved, '.fresh-cursors');
+  const result = { dir, scanned: 0, removed: 0, freed_bytes: 0, dry_run: Boolean(dryRun) };
+  let dirEntries;
+  try { dirEntries = readdirSync(dir, { withFileTypes: true }); } catch { return result; }
+  const ttl = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : FRESH_CURSOR_DEFAULT_TTL_MS;
+  for (const entry of dirEntries) {
+    if (!entry.isFile()) continue;
+    const fullPath = join(dir, entry.name);
+    result.scanned++;
+    if (keepPaths.has(fullPath)) continue;
+    const stat = statSync(fullPath, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (nowMs - stat.mtimeMs <= ttl) continue;
+    if (entry.name.endsWith('.lock') && isLiveLockFile(fullPath)) continue;
+    result.removed++;
+    result.freed_bytes += stat.size;
+    if (!dryRun) {
+      try { unlinkSync(fullPath); } catch { /* ignore concurrent removal */ }
+    }
+  }
+  return result;
+}
+
+function maybePruneFreshCursors(cacheFilePath) {
+  try {
+    const cursorDir = dirname(cacheFilePath);
+    if (basename(cursorDir) !== '.fresh-cursors') return;
+    const sessionsDir = dirname(cursorDir);
+    const now = Date.now();
+    const last = lastCursorPrune.get(sessionsDir) || 0;
+    if (now - last < FRESH_CURSOR_PRUNE_INTERVAL_MS) return;
+    if (lastCursorPrune.size >= 32) lastCursorPrune.delete(lastCursorPrune.keys().next().value);
+    lastCursorPrune.set(sessionsDir, now);
+    pruneFreshCursors(sessionsDir, { nowMs: now, keepPaths: new Set([cacheFilePath]) });
+  } catch { /* Non-fatal background cache maintenance. */ }
+}
+
 function saveCache(path, data) {
-  try { atomicJson(path, cacheRecord(data)); } catch { /* A read-only session can still use the in-memory cache. */ }
+  try {
+    atomicJson(path, cacheRecord(data));
+    maybePruneFreshCursors(path);
+  } catch { /* A read-only session can still use the in-memory cache. */ }
 }
 
 function snapshotRow(id, source, receipt) {
@@ -426,10 +491,28 @@ function addLatest(latest, receipt) {
   if (latest.length > 10) latest.pop();
 }
 
+function hasIndexableRuns(sessions) {
+  if (existsSync(resolveRunDbPath(sessions))) return true;
+  const runs = join(sessions, 'runs');
+  let dirEntries;
+  try { dirEntries = readdirSync(runs, { withFileTypes: true }); } catch { return false; }
+  return dirEntries.some((entry) => entry.isDirectory() && RUN_ID_RE.test(entry.name));
+}
+
 function indexedReceiptSnapshot(sessions) {
-  if (existsSync(join(sessions, '.fresh-cursors', 'run-receipts-v2.jsonl'))) return null;
+  if (!runStoreEnabled() || !hasIndexableRuns(sessions)) return null;
   let entries;
   try { entries = listIndexedRunEntries({ sessionsDir: sessions, includeState: true }); } catch { return null; }
+  if (!entries) return null;
+  if (!entries.length || !indexedRunEntriesCurrent(sessions, entries)) {
+    try {
+      if (syncRunIndexWithDisk(sessions, { checkExisting: true })) {
+        entries = listIndexedRunEntries({ sessionsDir: sessions, includeState: true });
+      }
+    } catch {
+      return null;
+    }
+  }
   if (!entries?.length || !indexedRunEntriesCurrent(sessions, entries)) return null;
   const receipts = [], latest = [];
   const counts = { managed: entries.length, legacy: 0, pending: 0 };
