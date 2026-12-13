@@ -896,7 +896,7 @@ test('board-mcp stdio server exposes board_post, board_read, board_ask, and boar
   const init = await req('initialize', { protocolVersion: '2024-11-05' });
   assert.equal(init.result.serverInfo.name, 'gempt-board');
   const list = await req('tools/list');
-  assert.deepEqual(list.result.tools.map((x) => x.name), ['board_post', 'board_read', 'board_ask', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm']);
+  assert.deepEqual(list.result.tools.map((x) => x.name), ['board_post', 'board_read', 'board_ask', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm', 'board_task']);
 
   const posted = await req('tools/call', { name: 'board_post', arguments: { text: '@coordinator hello from helper' } });
   const postData = JSON.parse(posted.result.content[0].text);
@@ -1156,7 +1156,7 @@ test('runAppServer registers board_post/board_read/board_roster dynamic tools an
     swarmAgent: 'codex-a',
   });
 
-  assert.deepEqual(sawDynamicTools, ['ask_gemini', 'board_post', 'board_read', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm']);
+  assert.deepEqual(sawDynamicTools, ['ask_gemini', 'board_post', 'board_read', 'board_roster', 'board_wait', 'board_publish_view', 'board_join', 'board_swarm', 'board_task']);
   assert.match(res.text, /All native board tools succeeded/);
   const msgs = await readBoardMessages('sw-native', { since: 0, sessionsDir });
   assert.equal(msgs.length, 3);

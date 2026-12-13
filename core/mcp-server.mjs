@@ -13,7 +13,9 @@ import { scopedRunRecords } from './live-service.mjs';
 import { ACTIVE_STATES, buildWaitCommand, checkRunPolicy, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
 import { isPlainObject, lockStaleMsForBudget, parseToolArguments, resolvePath, validateSessionId, withLock } from './state.mjs';
 import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './swarm-engine.mjs';
-import { getSwarmOverview } from './swarm-bus.mjs';
+import { getSwarmOverview, resolveSwarmDbPath, resolveSwarmId } from './swarm-bus.mjs';
+import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from './swarm-tasks.mjs';
+import { runSwarmMergeQueue } from './swarm-merge-queue.mjs';
 import { startSwarmMonitor } from './swarm-monitor.mjs';
 import { TOOLS } from './tool-schemas.mjs';
 import { normalizeTitle } from '../magpie_plugin/lib/activity.mjs';
@@ -132,11 +134,107 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     return control(args, options);
   }
   if (name === 'gpt_swarm') {
+    const action = String(args.action || 'status').trim();
+    if (action === 'tasks' || action === 'merge_queue') {
+      const op = String(args.op || 'list').trim();
+      const isReadOnlyTasks = action === 'tasks' && op === 'list';
+      if (!isReadOnlyTasks) {
+        const policyHost = sessionPolicyHost(args);
+        const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
+        const policyCheck = checkWorkSplitDispatch(getWorkSplit(cfg), name, args, {
+          bypass: workSplitBypass(options.configPath, policyHost),
+        });
+        if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+      }
+      const swarmCwd = options.root && (args.cwd == null || typeof args.cwd === 'string')
+        ? resolve(options.root, args.cwd?.trim() || '.')
+        : typeof args.cwd === 'string' && args.cwd.trim() ? resolvePath(args.cwd.trim()) : undefined;
+      const context = readHostContext(options.configPath, swarmCwd);
+      const hostId = args.host_conversation_id || context.conversation_id || null;
+      const swarmId = await resolveSwarmId({
+        swarmId: args.swarm_id,
+        hostConversationId: hostId,
+        cwd: swarmCwd,
+        sessionsDir: options.sessionsDir,
+        workspaceRoots: options.root ? [options.root] : null,
+      });
+      const dbPath = resolveSwarmDbPath(options.sessionsDir);
+      let data;
+      if (action === 'tasks') {
+        if (op === 'list') {
+          data = listSwarmTasks(dbPath, swarmId, {
+            status: args.status,
+            owner: args.owner,
+            claimableOnly: Boolean(args.claimable_only),
+          });
+        } else if (op === 'create') {
+          const items = Array.isArray(args.tasks) && args.tasks.length
+            ? args.tasks
+            : [{
+              id: args.task_id,
+              title: args.title,
+              description: args.brief || args.notes,
+              status: args.status,
+              owner: args.owner || args.name,
+              owned_paths: args.owned_paths,
+              depends_on: args.depends_on,
+              worktree_run_id: args.worktree_run_id,
+              worktree_path: args.worktree_path,
+              verify_cmd: args.verify_cmd,
+              notes: args.notes,
+            }];
+          data = createSwarmTasks(dbPath, swarmId, items, { cwd: swarmCwd });
+        } else if (op === 'claim') {
+          if (!args.task_id) throw new Error('`task_id` is required for gpt_swarm(action="tasks", op="claim").');
+          data = claimSwarmTask(dbPath, swarmId, args.task_id, args.owner || args.name || 'coordinator');
+        } else if (op === 'update') {
+          if (!args.task_id) throw new Error('`task_id` is required for gpt_swarm(action="tasks", op="update").');
+          const patch = {};
+          for (const key of ['title', 'status', 'owner', 'owned_paths', 'depends_on',
+            'worktree_run_id', 'worktree_path', 'verify_cmd', 'notes']) {
+            if (Object.hasOwn(args, key) && args[key] !== undefined) patch[key] = args[key];
+          }
+          data = updateSwarmTask(dbPath, swarmId, args.task_id, patch);
+        } else if (op === 'complete') {
+          if (!args.task_id) throw new Error('`task_id` is required for gpt_swarm(action="tasks", op="complete").');
+          data = completeSwarmTask(dbPath, swarmId, args.task_id, {
+            owner: args.owner || args.name || 'coordinator',
+            status: args.status || 'review',
+            worktree_run_id: args.worktree_run_id,
+            worktree_path: args.worktree_path,
+            notes: args.notes,
+          });
+        } else {
+          throw new Error(`Unsupported tasks op '${op}'. Expected list, create, claim, update, or complete.`);
+        }
+      } else {
+        data = await runSwarmMergeQueue({
+          dbPath,
+          sessionsDir: options.sessionsDir,
+          swarmId,
+          cwd: swarmCwd,
+          dryRun: Boolean(args.dry_run),
+          threeWay: args.three_way !== false,
+          verifyCmd: args.verify_cmd,
+          postToBoard: true,
+          env,
+        });
+      }
+      const overview = await getSwarmOverview(swarmId, { sessionsDir: options.sessionsDir, messageLimit: 0 }).catch(() => null);
+      const roster = (overview?.roster ?? []).filter(({ state, role }) => state !== 'killed' && role !== 'coordinator');
+      return textResult(data, {
+        isError: data?.ok === false,
+        structuredContent: launcherSummary({
+          kind: 'swarm', action, title: overview?.swarm.title ?? null,
+          state: roster.some(({ state }) => state === 'working' || state === 'waiting_reply') ? 'working' : 'idle',
+          swarm_id: swarmId, member_count: roster.length, auto_open_panel: false,
+        }),
+      });
+    }
     const data = await handleSwarmAction(args, {
       ...options,
       agent: typeof callCtx?.agent === 'string' ? callCtx.agent : undefined,
     });
-    const action = String(args.action || 'status').trim();
     if (action === 'models') return textResult(data);
     const overview = action === 'status' ? null
       : await getSwarmOverview(data.swarm_id, { sessionsDir: options.sessionsDir, messageLimit: 0 }).catch(() => null);
@@ -181,6 +279,8 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     const controller = new AbortController();
     const execute = () => consult.execute({ goal, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
       ...(args.effort ? { reasoning_effort: args.effort } : {}),
+      ...(args.mode ? { mode: args.mode } : {}),
+      ...(Array.isArray(args.models) && args.models.length ? { models: args.models } : {}),
       session_id: sessionId, gemini_family: family, mcp: true, host_conversation_id: hostId },
       { ...(callCtx || {}), consultSessionId, signal: controller.signal });
     const consultBudgetSec = configuredConsultTimeoutSec(cfg?.limits);

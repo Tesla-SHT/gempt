@@ -9,8 +9,8 @@ import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
 import { probeLiveConsole, resolveLiveConsoleInfo, runDoctor } from '../core/cli-doctor.mjs';
 import {
-  createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatRootHelp,
-  formatRunLogs, formatRunReceipt, formatTimelineRow, formatUnifiedDiff, formatWorktreeApply,
+  createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatMergeQueueResult, formatRootHelp,
+  formatRunLogs, formatRunReceipt, formatSwarmTasks, formatTimelineRow, formatUnifiedDiff, formatWorktreeApply,
   formatWorktreeDiscard, formatWorktreeList, formatWorktreePrune, resolveOutputMode, supportsColor,
 } from '../core/cli-format.mjs';
 import { runWatch } from '../core/cli-watch.mjs';
@@ -26,8 +26,10 @@ import {
   tryDelegateDispatch, validateExecTimeoutSec,
 } from '../core/runs.mjs';
 import { resolvePath } from '../core/state.mjs';
-import { resolveSwarmId } from '../core/swarm-bus.mjs';
+import { resolveSwarmDbPath, resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
+import { runSwarmMergeQueue } from '../core/swarm-merge-queue.mjs';
+import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from '../core/swarm-tasks.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
 import {
   applyShareWorktree, assertShareWorktree, diffShareWorktree, pruneShareWorktrees,
@@ -77,7 +79,11 @@ const commands = {
     reason: string, context: string, media: { ...string, multiple: true }, 'args-json': string },
   swarm: { swarm: string, cwd: string, title: string, brief: string, 'brief-file': string, access: string, workspace: string,
     cli: string, model: string, tier: string, n: string, task: { ...string, multiple: true }, reason: string,
-    'goal-title': string, 'goal-line': string, 'plan-json': string, host: string, family: string, timeout: string },
+    'goal-title': string, 'goal-line': string, 'plan-json': string, host: string, family: string, timeout: string,
+    claim: string, owner: string, create: string, complete: string, update: string, id: string, description: string,
+    status: string, notes: string, 'owned-paths': string, 'depends-on': string, 'worktree-run-id': string,
+    'worktree-path': string, claimable: flag, 'strict-paths': flag, 'dry-run': flag, verify: string,
+    'no-3way': flag, 'no-board': flag },
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
@@ -118,6 +124,7 @@ const usages = {
     'publish-view': '[- | --args-json JSON|-]',
     join: '[--worker-context PATH]',
     swarm: '<status|add|kill|model|models|channel> [--args-json JSON|-]',
+    task: '<list|create|claim|update|complete> [--args-json JSON|-]',
   },
   swarm: {
     title: '[TITLE | --title TITLE]',
@@ -127,6 +134,8 @@ const usages = {
     status: '',
     kill: 'NAME',
     model: 'NAME [--model MODEL] [--tier TIER] [--cli CLI] [--reason TEXT]',
+    tasks: '[SWARM_ID] [--claim ID --owner NAME] [--create TITLE|JSON|-] [--complete ID --owner NAME] [--status STATUS] [--owner NAME] [--claimable]',
+    'merge-queue': '[SWARM_ID] [--cwd DIR] [--dry-run] [--verify CMD] [--no-3way] [--no-board]',
   },
 };
 
@@ -282,6 +291,11 @@ async function boardToolArgs(action, operand, values) {
       if (!operand) throw new Error('A swarm action is required.');
       const args = values['args-json'] === undefined ? {} : await readBoardJson(values['args-json']);
       return { ...args, action: operand };
+    }
+    case 'task': {
+      const actionName = operand || 'list';
+      const args = values['args-json'] === undefined ? {} : await readBoardJson(values['args-json']);
+      return { ...args, action: actionName };
     }
   }
 }
@@ -869,14 +883,100 @@ async function main([command, ...args]) {
       if (process.env.GEMPT_RUN_ID && process.env.GEMPT_SWARM_ID) {
         throw new Error('Worker Swarm commands use gempt board swarm with the current worker context.');
       }
-      const sub = choose(value, ['title', 'plan', 'add', 'status', 'kill', 'model'], 'swarm action');
+      const sub = choose(value, ['title', 'plan', 'add', 'status', 'kill', 'model', 'tasks', 'merge-queue'], 'swarm action');
       const requiresName = ['add', 'kill', 'model'].includes(sub);
-      if ((requiresName && !second) || (!requiresName && second !== undefined && (sub !== 'title' || values.title !== undefined))) {
+      const allowsPositionalSwarm = ['tasks', 'merge-queue'].includes(sub);
+      if ((requiresName && !second)
+        || (!requiresName && !allowsPositionalSwarm && second !== undefined && (sub !== 'title' || values.title !== undefined))
+        || (allowsPositionalSwarm && second !== undefined && values.swarm !== undefined)) {
         throw new Error(`Unexpected arguments for gempt swarm ${sub}.`);
       }
-      const swarmId = values.swarm || process.env.GEMPT_SWARM_ID;
+      const swarmId = (allowsPositionalSwarm ? (second || values.swarm) : values.swarm) || process.env.GEMPT_SWARM_ID;
       const cwd = values.cwd ? resolvePath(values.cwd) : process.cwd();
-      if (sub === 'title') {
+      if (sub === 'tasks') {
+        const hostConversationId = values.host || (!swarmId ? readHostContext(configPath, cwd).conversation_id : undefined);
+        const resolvedSwarmId = await resolveSwarmId({ swarmId, hostConversationId, cwd, sessionsDir });
+        const dbPath = resolveSwarmDbPath(sessionsDir);
+        const splitCsv = (raw) => typeof raw === 'string' && raw.trim()
+          ? raw.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        if (values.create !== undefined) {
+          const rawCreate = values.create === '-' ? (await readStdin()).trim() : String(values.create).trim();
+          let items;
+          if (rawCreate.startsWith('[') || rawCreate.startsWith('{')) {
+            const parsed = JSON.parse(rawCreate);
+            items = Array.isArray(parsed) ? parsed : [parsed];
+          } else {
+            items = [{
+              id: values.id,
+              title: rawCreate,
+              description: values.description,
+              status: values.status,
+              owner: values.owner,
+              owned_paths: splitCsv(values['owned-paths']),
+              depends_on: splitCsv(values['depends-on']),
+              worktree_run_id: values['worktree-run-id'],
+              worktree_path: values['worktree-path'],
+              verify_cmd: values.verify,
+              notes: values.notes,
+            }];
+          }
+          result = createSwarmTasks(dbPath, resolvedSwarmId, items, { cwd });
+        } else if (values.claim !== undefined) {
+          if (!values.owner?.trim()) throw new Error('gempt swarm tasks --claim requires --owner NAME.');
+          result = claimSwarmTask(dbPath, resolvedSwarmId, values.claim, values.owner, {
+            strictPaths: Boolean(values['strict-paths']),
+          });
+        } else if (values.complete !== undefined) {
+          result = completeSwarmTask(dbPath, resolvedSwarmId, values.complete, {
+            owner: values.owner,
+            status: values.status || 'review',
+            worktree_run_id: values['worktree-run-id'],
+            worktree_path: values['worktree-path'],
+            notes: values.notes,
+          });
+        } else if (values.update !== undefined) {
+          const patch = {};
+          if (values.title !== undefined) patch.title = values.title;
+          if (values.description !== undefined) patch.description = values.description;
+          if (values.status !== undefined) patch.status = values.status;
+          if (values.owner !== undefined) patch.owner = values.owner;
+          if (values['owned-paths'] !== undefined) patch.owned_paths = splitCsv(values['owned-paths']) || [];
+          if (values['depends-on'] !== undefined) patch.depends_on = splitCsv(values['depends-on']) || [];
+          if (values['worktree-run-id'] !== undefined) patch.worktree_run_id = values['worktree-run-id'];
+          if (values['worktree-path'] !== undefined) patch.worktree_path = values['worktree-path'];
+          if (values.verify !== undefined) patch.verify_cmd = values.verify;
+          if (values.notes !== undefined) patch.notes = values.notes;
+          result = updateSwarmTask(dbPath, resolvedSwarmId, values.update, patch);
+        } else {
+          result = listSwarmTasks(dbPath, resolvedSwarmId, {
+            status: values.status,
+            owner: values.owner,
+            claimableOnly: Boolean(values.claimable),
+          });
+        }
+        if (mode === 'json') printJson(result);
+        else console.log(formatSwarmTasks(result, { color }));
+        return 0;
+      } else if (sub === 'merge-queue') {
+        const hostConversationId = values.host || (!swarmId ? readHostContext(configPath, cwd).conversation_id : undefined);
+        const resolvedSwarmId = await resolveSwarmId({ swarmId, hostConversationId, cwd, sessionsDir });
+        const dbPath = resolveSwarmDbPath(sessionsDir);
+        result = await runSwarmMergeQueue({
+          dbPath,
+          sessionsDir,
+          swarmId: resolvedSwarmId,
+          cwd: values.cwd ? resolvePath(values.cwd) : undefined,
+          fallbackCwd: process.cwd(),
+          dryRun: Boolean(values['dry-run']),
+          threeWay: !values['no-3way'],
+          verifyCmd: values.verify || null,
+          postToBoard: !values['no-board'],
+        });
+        if (mode === 'json') printJson(result);
+        else console.log(formatMergeQueueResult(result, { color }));
+        return result.ok ? 0 : 1;
+      } else if (sub === 'title') {
         result = await handleSwarmAction({ action: 'title', swarm_id: swarmId, cwd, host_conversation_id: values.host,
           title: values.title ?? second }, { configPath });
       } else if (sub === 'plan') {

@@ -104,10 +104,10 @@ export function formatRelativeTime(value, nowMs = Date.now()) {
 
 export function stateBadge(state, style = createStyle(false)) {
   const s = String(state || 'unknown').toLowerCase();
-  if (['finished', 'ready', 'pass', 'ok', 'online', 'completed'].includes(s)) return style.green(s);
-  if (['running', 'working', 'queued', 'active', 'in_progress'].includes(s)) return style.cyan(s);
-  if (['waiting_gemini', 'waiting', 'warn', 'unauthenticated', 'degraded', 'paused'].includes(s)) return style.yellow(s);
-  if (['failed', 'fail', 'error', 'interrupted', 'killed', 'unsupported', 'offline'].includes(s)) return style.red(s);
+  if (['finished', 'ready', 'pass', 'ok', 'online', 'completed', 'merged', 'dry_run_ok'].includes(s)) return style.green(s);
+  if (['running', 'working', 'queued', 'active', 'in_progress', 'claimed', 'open'].includes(s)) return style.cyan(s);
+  if (['waiting_gemini', 'waiting', 'warn', 'unauthenticated', 'degraded', 'paused', 'review', 'skipped'].includes(s)) return style.yellow(s);
+  if (['failed', 'fail', 'error', 'interrupted', 'killed', 'unsupported', 'offline', 'blocked', 'conflict'].includes(s)) return style.red(s);
   return style.dim(s);
 }
 
@@ -169,7 +169,9 @@ export function formatRootHelp({ version = '', color = supportsColor() } = {}) {
     row('prune-worktrees [REPO]', 'Legacy alias for worktree prune'),
     sec('Swarm & Board'),
     row('swarm <add|status|kill|model|...>', 'Manage multi-agent swarms and worker models'),
-    row('board <post|read|wait|ask|...>', 'Read/post messages on the shared swarm board'),
+    row('swarm tasks [SWARM_ID] [options]', 'List, create, claim, or complete Swarm ledger tasks'),
+    row('swarm merge-queue [SWARM_ID]', 'Run serialized DAG Refinery merge queue for review tasks'),
+    row('board <post|read|wait|ask|task|...>', 'Read/post messages and claim tasks on the swarm board'),
     sec('Settings & Maintenance'),
     row('tier [TIER]', 'View or set default routing tier'),
     row('sandbox [MODE]', 'View or set default Codex sandbox mode'),
@@ -515,12 +517,120 @@ export function formatSwarmStatus(status, { color = supportsColor() } = {}) {
   return lines.join('\n');
 }
 
+export function formatSwarmTasks(payload, { color = supportsColor() } = {}) {
+  const st = createStyle(color);
+  const swarmId = payload?.swarm_id || '—';
+  const list = Array.isArray(payload?.tasks)
+    ? payload.tasks
+    : (payload?.task ? [payload.task] : []);
+  const s = payload?.summary;
+  const counts = s
+    ? st.dim(`(total=${s.total ?? list.length}, open=${s.open ?? 0}, claimed=${s.claimed ?? 0}, review=${s.review ?? 0}, merged=${s.merged ?? 0}, blocked=${s.blocked ?? 0})`)
+    : st.dim(`(${list.length} task${list.length === 1 ? '' : 's'})`);
+  const lines = [`${st.bold('Swarm Tasks')} ${st.cyan(swarmId)}  ${counts}`];
+
+  if (Array.isArray(payload?.warnings) && payload.warnings.length) {
+    for (const warning of payload.warnings) {
+      lines.push(`  ${st.yellow('!')} ${warning}`);
+    }
+  }
+  if (Array.isArray(payload?.newly_unblocked) && payload.newly_unblocked.length) {
+    lines.push(`  ${st.green('→')} Newly unblocked: ${payload.newly_unblocked.join(', ')}`);
+  }
+
+  if (!list.length) {
+    lines.push(st.dim('  No tasks found.'));
+    return lines.join('\n');
+  }
+
+  const rows = list.map((t) => {
+    const ready = t.status === 'merged'
+      ? st.green('done')
+      : t.unblocked
+        ? st.green('yes')
+        : st.yellow(`blocked (${(t.blocking_dependencies || []).map((d) => d.id).join(',') || 'deps'})`);
+    const deps = Array.isArray(t.depends_on) && t.depends_on.length ? t.depends_on.join(',') : st.dim('—');
+    const paths = Array.isArray(t.owned_paths) && t.owned_paths.length
+      ? truncateText(t.owned_paths.join(', '), 28)
+      : st.dim('—');
+    const conflictCount = Array.isArray(t.path_conflicts) ? t.path_conflicts.length : 0;
+    const conflicts = conflictCount > 0 ? st.red(`${conflictCount} overlap`) : st.dim('—');
+    return [
+      st.bold(t.id || '—'),
+      stateBadge(t.status, st),
+      t.owner ? `@${t.owner}` : st.dim('—'),
+      ready,
+      truncateText(deps, 20),
+      paths,
+      conflicts,
+      truncateText(t.title || '', 42),
+    ];
+  });
+  lines.push(
+    '',
+    formatTable(['ID', 'Status', 'Owner', 'Ready', 'Depends', 'Owned Paths', 'Conflicts', 'Title'], rows, { style: st, indent: '  ' }),
+  );
+  return lines.join('\n');
+}
+
+export function formatMergeQueueResult(payload, { color = supportsColor() } = {}) {
+  const st = createStyle(color);
+  const modeLabel = payload?.dry_run ? st.yellow('dry-run') : st.cyan('apply');
+  const s = payload?.summary || {};
+  const statusLine = payload?.ok
+    ? st.green('OK')
+    : st.red(payload?.error || 'FAILED');
+  const lines = [
+    `${st.bold('Swarm Merge Queue')} ${st.cyan(payload?.swarm_id || '—')}  [${modeLabel}]  ${statusLine}`,
+    `  ${st.dim('Repo:')}   ${payload?.cwd || '—'}  ${st.dim(`(3-way=${payload?.three_way !== false ? 'on' : 'off'})`)}`,
+    `  ${st.dim('Counts:')} queued=${s.queued ?? 0}, merged=${st.green(s.merged ?? 0)}, blocked=${(s.blocked ?? 0) > 0 ? st.red(s.blocked) : st.dim(0)}, dry_run_ok=${s.dry_run_ok ?? 0}, conflicts=${(s.conflicts ?? 0) > 0 ? st.red(s.conflicts) : st.dim(0)}, skipped=${s.skipped ?? 0}`,
+  ];
+  if (Array.isArray(payload?.order) && payload.order.length) {
+    lines.push(`  ${st.dim('Order:')}  ${payload.order.join(' → ')}`);
+  }
+
+  const allItems = [...(payload?.results || []), ...(payload?.skipped || [])];
+  if (!allItems.length) {
+    lines.push('', st.dim('  No review tasks with worktrees to integrate.'));
+    return lines.join('\n');
+  }
+
+  const rows = allItems.map((item) => {
+    const verifyCell = item.verify
+      ? (item.verify.ok ? st.green(`pass (${item.verify.elapsed_ms}ms)`) : st.red(`exit ${item.verify.exit_code ?? 'err'}`))
+      : st.dim('—');
+    const detail = item.error
+      || (item.reason === 'unmet_dependency'
+        ? `waiting on ${(item.blocking_dependencies || []).map((d) => `${d.id}(${d.status})`).join(', ')}`
+        : item.reason === 'no_worktree'
+          ? 'no worktree attached'
+          : item.board_seq
+            ? `board #${item.board_seq}`
+            : (item.changed === false ? 'no diff' : 'clean'));
+    return [
+      st.bold(item.task_id || '—'),
+      item.owner ? `@${item.owner}` : st.dim('—'),
+      stateBadge(item.outcome, st),
+      item.three_way ? '3-way' : st.dim('patch'),
+      verifyCell,
+      truncateText(detail, 56),
+    ];
+  });
+  lines.push(
+    '',
+    formatTable(['Task', 'Owner', 'Outcome', 'Mode', 'Verify', 'Details'], rows, { style: st, indent: '  ' }),
+  );
+  return lines.join('\n');
+}
+
 export function formatGenericResult(command, result, { color = supportsColor() } = {}) {
   const st = createStyle(color);
   if (result == null) return '';
   if (typeof result !== 'object') return String(result);
   if (command === 'status' && !result.run_id) return formatStatusOverview(result, { color });
   if (command === 'discover') return formatDiscoverOverview(result, { color });
+  if (command === 'swarm' && result.merge_queue) return formatMergeQueueResult(result, { color });
+  if (command === 'swarm' && (Array.isArray(result.tasks) || result.task)) return formatSwarmTasks(result, { color });
   if (command === 'swarm' && Array.isArray(result.roster)) return formatSwarmStatus(result, { color });
   if (command === 'prune-worktrees') return formatWorktreePrune(result, { color });
   if (command === 'install-agy') {

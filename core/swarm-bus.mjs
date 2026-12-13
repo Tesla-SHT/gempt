@@ -92,9 +92,29 @@ CREATE TABLE IF NOT EXISTS deliveries (
   PRIMARY KEY (seq, target_agent),
   FOREIGN KEY (seq) REFERENCES messages(seq) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS swarm_tasks (
+  id TEXT NOT NULL,
+  swarm_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  owner TEXT,
+  owned_paths_json TEXT NOT NULL DEFAULT '[]',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  worktree_run_id TEXT,
+  worktree_path TEXT,
+  verify_cmd TEXT,
+  notes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (swarm_id, id),
+  FOREIGN KEY (swarm_id) REFERENCES swarms(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS idx_messages_swarm_seq ON messages(swarm_id, seq);
 CREATE INDEX IF NOT EXISTS idx_roster_swarm_state ON roster(swarm_id, state);
 CREATE INDEX IF NOT EXISTS idx_swarms_host_conv ON swarms(host_conversation_id);
+CREATE INDEX IF NOT EXISTS idx_swarm_tasks_swarm_status ON swarm_tasks(swarm_id, status);
+CREATE INDEX IF NOT EXISTS idx_swarm_tasks_swarm_owner ON swarm_tasks(swarm_id, owner);
 `;
 
 const migrations = {
@@ -143,35 +163,44 @@ function hasMissingMigrationColumn(db) {
   return false;
 }
 
-function openSwarmDbSync(sessionsDir) {
-  const db = openDatabaseSync(resolveSwarmDbPath(sessionsDir));
-  try {
-    const { user_version } = db.get('PRAGMA user_version');
-    if (user_version < SCHEMA_VERSION || !db.get("SELECT 1 FROM sqlite_master WHERE name='swarm_monitor_ticks'")
-        || !db.get("SELECT 1 FROM sqlite_master WHERE name='idx_swarm_request_id'")
-        || hasMissingMigrationColumn(db)) {
-      db.transaction(() => {
-        db.exec(SCHEMA_SQL);
-        for (const [table, columns] of Object.entries(migrations)) {
-          const existing = new Set(db.all(`PRAGMA table_info(${table})`).map((c) => c.name));
-          for (const [column, type] of Object.entries(columns)) {
-            if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-          }
+export function ensureSwarmDbSchema(db) {
+  const { user_version } = db.get('PRAGMA user_version');
+  if (user_version < SCHEMA_VERSION || !db.get("SELECT 1 FROM sqlite_master WHERE name='swarm_monitor_ticks'")
+      || !db.get("SELECT 1 FROM sqlite_master WHERE name='swarm_tasks'")
+      || !db.get("SELECT 1 FROM sqlite_master WHERE name='idx_swarm_request_id'")
+      || hasMissingMigrationColumn(db)) {
+    db.transaction(() => {
+      db.exec(SCHEMA_SQL);
+      for (const [table, columns] of Object.entries(migrations)) {
+        const existing = new Set(db.all(`PRAGMA table_info(${table})`).map((c) => c.name));
+        for (const [column, type] of Object.entries(columns)) {
+          if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
         }
-        db.exec(`CREATE TABLE IF NOT EXISTS post_window (swarm_id TEXT, agent TEXT, posted_ms INTEGER);
-          CREATE INDEX IF NOT EXISTS idx_post_window ON post_window(swarm_id, agent, posted_ms);
-          CREATE UNIQUE INDEX IF NOT EXISTS idx_swarm_request_id ON messages(swarm_id, request_id) WHERE request_id IS NOT NULL`);
-        db.exec(`INSERT OR IGNORE INTO roster (swarm_id, name, role, state, channels_json, session_id, created_at, updated_at)
-          SELECT id, 'coordinator', 'coordinator', 'waiting', '["*"]', host_conversation_id, created_at, updated_at FROM swarms`);
-        db.exec("UPDATE roster SET role='coordinator', channels_json='[\"*\"]' WHERE name='coordinator'");
-        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      });
-    }
-    return db;
+      }
+      db.exec(`CREATE TABLE IF NOT EXISTS post_window (swarm_id TEXT, agent TEXT, posted_ms INTEGER);
+        CREATE INDEX IF NOT EXISTS idx_post_window ON post_window(swarm_id, agent, posted_ms);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_swarm_request_id ON messages(swarm_id, request_id) WHERE request_id IS NOT NULL`);
+      db.exec(`INSERT OR IGNORE INTO roster (swarm_id, name, role, state, channels_json, session_id, created_at, updated_at)
+        SELECT id, 'coordinator', 'coordinator', 'waiting', '["*"]', host_conversation_id, created_at, updated_at FROM swarms`);
+      db.exec("UPDATE roster SET role='coordinator', channels_json='[\"*\"]' WHERE name='coordinator'");
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+  }
+  return db;
+}
+
+export function openSwarmDbAtPath(dbPath) {
+  const db = openDatabaseSync(dbPath);
+  try {
+    return ensureSwarmDbSchema(db);
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+function openSwarmDbSync(sessionsDir) {
+  return openSwarmDbAtPath(resolveSwarmDbPath(sessionsDir));
 }
 
 async function withDb(sessionsDir, fn, existingDb) {

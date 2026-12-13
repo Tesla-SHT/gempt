@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { GEMPT_VERSION } from './config.mjs';
 import { isPlainObject, parseToolArguments, resolvePath } from './state.mjs';
-import { getWorker, getSwarmOverview, postBoardMessage, withLiveNarrator } from './swarm-bus.mjs';
+import { getWorker, getSwarmOverview, postBoardMessage, resolveSwarmDbPath, withLiveNarrator } from './swarm-bus.mjs';
+import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from './swarm-tasks.mjs';
 import { TOOLS } from './tool-schemas.mjs';
 import { publishNarratorView } from './swarm-narrator.mjs';
 import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './swarm-engine.mjs';
@@ -65,6 +66,26 @@ export const BOARD_TOOLS = [
       .filter(([key]) => ['action', 'op', 'channel', 'channels', 'topic', 'targets', 'name', 'brief', 'role', 'fork', 'tasks',
         'n', 'all', 'model', 'tier', 'workspace', 'access', 'cli', 'reason', 'timeout_sec'].includes(key))
       .map(([key, schema]) => [key, key === 'action' ? { type: 'string', enum: ['status', 'add', 'kill', 'model', 'models', 'channel'] } : schema])), ['action']),
+  tool('board_task',
+    'Manage tasks in the shared SQLite Swarm task ledger (list, create, claim, update, complete).',
+    {
+      action: { type: 'string', enum: ['list', 'create', 'claim', 'update', 'complete'], default: 'list' },
+      task_id: { type: 'string', description: 'Task ID for claim, update, or complete.' },
+      tasks: { type: 'array', items: { type: 'object' }, description: 'Task definitions array for create.' },
+      title: { type: 'string', description: 'Task title for single-task create or update.' },
+      description: { type: 'string', description: 'Task description.' },
+      status: { type: 'string', enum: ['open', 'claimed', 'review', 'merged', 'blocked'] },
+      owner: { type: 'string', description: 'Task owner (defaults to current agent on claim/complete).' },
+      owned_paths: { type: 'array', items: { type: 'string' } },
+      depends_on: { type: 'array', items: { type: 'string' } },
+      worktree_run_id: { type: 'string' },
+      worktree_path: { type: 'string' },
+      verify_cmd: { type: 'string' },
+      notes: { type: 'string' },
+      claimable_only: { type: 'boolean', description: 'Return only open unblocked tasks when listing.' },
+      strict_paths: { type: 'boolean', description: 'Reject claim on owned_paths overlap instead of warning.' },
+      allow_review_deps: { type: 'boolean', description: 'Treat review-stage dependencies as ready.' },
+    }, ['action']),
 ];
 
 const textResult = (data, extras) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], ...extras });
@@ -93,9 +114,11 @@ export async function handleBoardMcpTool(name, args = /** @type {Record<string, 
     const view = await withLiveNarrator(swarmId, agentName, () => publishNarratorView(sessionsDir, swarmId, args), options);
     return textResult({ ok: true, view });
   }
-  if (['board_post', 'board_ask', 'board_swarm'].includes(name)) {
+  if (['board_post', 'board_ask', 'board_swarm', 'board_task'].includes(name)) {
     const member = await getWorker(swarmId, agentName, { sessionsDir }).catch(() => null);
-    if (member?.role === 'narrator' && (name !== 'board_swarm' || !['status', 'models'].includes(args.action))) {
+    const readOnlyAllowed = (name === 'board_swarm' && ['status', 'models'].includes(args.action))
+      || (name === 'board_task' && String(args.action || 'list').trim() === 'list');
+    if (member?.role === 'narrator' && !readOnlyAllowed) {
       throw new Error('Narrator is read-only except for publishing the view.');
     }
   }
@@ -139,6 +162,66 @@ export async function handleBoardMcpTool(name, args = /** @type {Record<string, 
   }
   if (name === 'board_roster') {
     return textResult(await handleBoardAction({ action: 'roster', swarm_id: swarmId }, options));
+  }
+  if (name === 'board_task') {
+    const action = String(args.action || 'list').trim();
+    const dbPath = resolveSwarmDbPath(sessionsDir);
+    if (action === 'list') {
+      return textResult(listSwarmTasks(dbPath, swarmId, {
+        status: args.status,
+        owner: args.owner,
+        claimableOnly: Boolean(args.claimable_only),
+        allowReviewDeps: Boolean(args.allow_review_deps),
+      }));
+    }
+    if (action === 'create') {
+      const items = Array.isArray(args.tasks) && args.tasks.length
+        ? args.tasks
+        : [{
+          id: args.task_id,
+          title: args.title,
+          description: args.description,
+          status: args.status,
+          owner: args.owner,
+          owned_paths: args.owned_paths,
+          depends_on: args.depends_on,
+          worktree_run_id: args.worktree_run_id,
+          worktree_path: args.worktree_path,
+          verify_cmd: args.verify_cmd,
+          notes: args.notes,
+        }];
+      return textResult(createSwarmTasks(dbPath, swarmId, items));
+    }
+    if (action === 'claim') {
+      if (!args.task_id) throw new Error('`task_id` is required for board_task(action="claim").');
+      const owner = args.owner || (agentName === 'coordinator' ? options.defaultFrom || agentName : agentName);
+      return textResult(claimSwarmTask(dbPath, swarmId, args.task_id, owner, {
+        strictPaths: Boolean(args.strict_paths),
+        allowReviewDeps: Boolean(args.allow_review_deps),
+      }));
+    }
+    if (action === 'update') {
+      if (!args.task_id) throw new Error('`task_id` is required for board_task(action="update").');
+      const patch = {};
+      for (const key of ['title', 'description', 'status', 'owner', 'owned_paths', 'depends_on',
+        'worktree_run_id', 'worktree_path', 'verify_cmd', 'notes']) {
+        if (Object.hasOwn(args, key) && args[key] !== undefined) patch[key] = args[key];
+      }
+      return textResult(updateSwarmTask(dbPath, swarmId, args.task_id, patch));
+    }
+    if (action === 'complete') {
+      if (!args.task_id) throw new Error('`task_id` is required for board_task(action="complete").');
+      const owner = args.owner || (agentName === 'coordinator' ? options.defaultFrom || agentName : agentName);
+      const member = await getWorker(swarmId, owner, { sessionsDir }).catch(() => null);
+      return textResult(completeSwarmTask(dbPath, swarmId, args.task_id, {
+        owner,
+        status: args.status || 'review',
+        worktree_run_id: args.worktree_run_id !== undefined ? args.worktree_run_id : (runId || member?.run_id || undefined),
+        worktree_path: args.worktree_path !== undefined ? args.worktree_path : (member?.worktree_path || undefined),
+        notes: args.notes,
+      }));
+    }
+    throw new Error(`Unsupported board_task action '${action}'. Expected list, create, claim, update, or complete.`);
   }
   throw new Error(`Unknown board tool: ${name}`);
 }
