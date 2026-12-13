@@ -23,7 +23,7 @@ import { acquirePooledWorker } from './exec-pool.mjs';
 import { evaluateEconomist } from './economist.mjs';
 import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
-  ACTIVE_STATES, WARM_SESSION_TTL_MS, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
+  ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
   buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
   dispatchHostContext, dispatchPolicyHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
   loadState, nextPollDelay, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
@@ -69,64 +69,37 @@ export function runnerCanReconcile(record) {
 }
 
 // Commit final identity before exposing a terminal receipt to waiters or recovery readers.
-export function saveCompletedRun(file, record, sessionsDir) {
+export function saveCompletedRun(file, record, sessionsDir, { runQualityGates = true } = /** @type {Record<string, any>} */ ({})) {
+  const resolvedSessions = sessionsDir ?? dirname(dirname(dirname(file)));
   delete record.pending_tool_calls;
-  if (record.state === 'finished' && hasQualityGates(record) && record.quality_gates_complete !== true) {
+  if (runQualityGates && record.state === 'finished' && hasQualityGates(record) && record.quality_gates_complete !== true) {
     try { Object.assign(record, finalizeQualityGates(record, { file })); }
     finally { removeVerificationPacket(file); }
   }
   const result = record.result;
   const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
+  const model = result?.model || record.model || '';
   if (['finished', 'failed', 'interrupted'].includes(record.state)) {
     const qualityFailure = ['verify_failed', 'owned_paths_violation'].includes(record.error_reason);
     recordRunOutcome(cli, {
-      runId: record.run_id,
-      turnId: turnOf(record),
+      runId: record.run_id, turnId: turnOf(record), model, sessionsDir: resolvedSessions,
       error: record.state === 'failed' && !qualityFailure ? record.error || new Error('Runner turn failed.') : null,
       interrupted: record.state === 'interrupted',
     });
   }
   if (record.swarm_id || record.fork_mode || record.parent_run_id) {
     upsertRunLineage({ run_id: record.run_id, session_id: record.session_id, swarm_id: record.swarm_id,
-      worker_name: record.swarm_agent, cli, model: result?.model || record.model,
+      worker_name: record.swarm_agent, cli, model: model || undefined,
       native_session_id: nativeSessionId({ ...record, ...result }),
       fork_mode: result?.fork_mode || record.fork_mode, source_cwd: record.source_cwd || record.cwd,
       worktree_path: record.worktree_path }, { sessionsDir });
   }
   const usage = result?.usage ?? record.progress?.token_usage;
-  if (usage) updateEconomistActualUsage(sessionsDir ?? dirname(dirname(dirname(file))), record.run_id, usage);
+  if (usage) {
+    const executedEffort = result?.applied_effort || result?.reasoning_effort || record.applied_effort || record.effective_effort || record.effort || null;
+    updateEconomistActualUsage(resolvedSessions, record.run_id, usage, { executedModel: model || null, executedEffort });
+  }
   saveRun(file, record);
-}
-
-function applyTerminal(record, turn, evidence = /** @type {Record<string, any>} */ ({})) {
-  record.state = turn.status === 'completed' ? 'finished' : turn.status;
-  record.finished_at = Number.isFinite(turn.completedAt) ? new Date(turn.completedAt * 1000).toISOString()
-    : record.finished_at || new Date().toISOString();
-  record.waiting_since = record.pending_tool_call = null;
-  delete record.pending_tool_calls;
-  record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
-  if (record.transport === 'app-server' && evidence.contextTokens !== undefined) {
-    record.progress.context_tokens = evidence.contextTokens;
-  }
-  if (record.state === 'finished') {
-    const text = turn.items?.filter((item) => item.type === 'agentMessage').map((item) => item.text).filter(Boolean).join('\n\n')
-      || turn.text || evidence.text || record.result?.text || record.progress.last_message || '';
-    record.result = { cli: record.cli || 'codex', model: record.model, ...record.result,
-      transport: record.transport ?? record.result?.transport,
-      applied_effort: record.applied_effort ?? record.result?.applied_effort ?? null,
-      applied_read_only: record.applied_read_only ?? record.result?.applied_read_only ?? null,
-      runtime_capabilities: runtimeCapabilities(record), native_session_id: nativeSessionId(record),
-      runner_session_id: record.runner_session_id, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
-      text, usage: evidence.usage ?? turn.usage ?? record.result?.usage ?? record.progress.token_usage ?? {} };
-    delete record.error;
-  } else {
-    record.error = (typeof turn.error === 'string' ? turn.error : turn.error?.message)
-      || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
-  }
-  delete record.remote_turn_unconfirmed;
-  delete record.unconfirmed_at;
-  delete record.worker_pid_exited;
-  return record;
 }
 
 export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegacyId = false } = /** @type {Record<string, any>} */ ({})) {
@@ -146,9 +119,9 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
   let record = readonly ? { ...data } : structuredClone(data);
   reconcileRunState(record, () => stat?.mtimeMs, true);
   const changed = record.state !== data.state || record.remote_turn_unconfirmed !== data.remote_turn_unconfirmed;
+  let reconciledTerminal = null;
   if (changed && !(ACTIVE_STATES.has(data.state) && pidAlive(data.pid))) {
-    // Once the process is dead its final atomic rename is visible, even if the
-    // caller supplied an earlier stat. Serialize competing recovery readers.
+    // Once the process is dead its final atomic rename is visible; serialize recovery readers.
     record = withLockSync(join(dirname(path), 'reconcile.lock'), () => {
       const fresh = loadState(path, runId, allowLegacyId);
       const before = fresh.state;
@@ -160,10 +133,14 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
         if (fresh.state !== 'outcome_unknown') fresh.finished_at ||= new Date().toISOString();
         attachPartialEvidence(fresh, sessionsDir);
         fresh.waiting_since = null;
-        saveCompletedRun(path, fresh, sessionsDir);
+        saveCompletedRun(path, fresh, sessionsDir, { runQualityGates: false });
+        if (fresh.state !== 'outcome_unknown' && !ACTIVE_STATES.has(fresh.state) && fresh.swarm_id && fresh.swarm_agent) {
+          reconciledTerminal = fresh;
+        }
       }
       return fresh;
     });
+    if (reconciledTerminal) scheduleRecoveredNotification(reconciledTerminal, sessionsDir);
   }
   const source = recordSourceCwd(record);
   if (source) record.source_cwd = source;
@@ -233,6 +210,15 @@ export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
   return record;
 }
 
+const pendingRecoveries = new Map();
+
+function scheduleRecoveredNotification(record, sessionsDir) {
+  if (!record?.swarm_id || !record?.swarm_agent || pendingRecoveries.has(record.run_id)) return;
+  if (!existsSync(join(resolveSessionsDir(sessionsDir), 'swarm.sqlite'))) return;
+  const task = notifyRecovered(record, { sessionsDir }).catch(() => {}).finally(() => pendingRecoveries.delete(record.run_id));
+  pendingRecoveries.set(record.run_id, task);
+}
+
 async function notifyRecovered(record, options) {
   if (!record.swarm_id || !record.swarm_agent) return;
   const { onWorkerTurnFinished } = await import('./swarm-engine.mjs');
@@ -242,11 +228,8 @@ async function notifyRecovered(record, options) {
     outcome: record, result: record.result, error: record.error, recovered: true,
     beforeDelivery(boardStats) {
       if (!existsSync(file)) return;
-      updateRunState(file, (latest) => ({
-        ...latest,
-        ...boardStats,
-        ...(latest.result ? { result: { ...latest.result, ...boardStats } } : {}),
-      }), { sessionsDir: options.sessionsDir });
+      updateRunState(file, (latest) => ({ ...latest, ...boardStats, ...(latest.result ? { result: { ...latest.result, ...boardStats } } : {}) }),
+        { sessionsDir: options.sessionsDir });
     } });
 }
 
@@ -267,7 +250,7 @@ async function settleTurn(record, turn, options, evidence) {
     const outcome = { ...turn, id: turn.turnId ?? expectedTurnId };
     applyTerminal(fresh, terminalTurn(evidence.terminal) ? { ...outcome, ...evidence.terminal } : outcome, evidence);
     if (options.interruptConfirmed) fresh.interrupt_confirmed_at = new Date().toISOString();
-    saveCompletedRun(path, fresh, options.sessionsDir);
+    saveCompletedRun(path, fresh, options.sessionsDir, { runQualityGates: false });
     return fresh;
   });
   if (updated) await notifyRecovered(updated, options);
@@ -278,6 +261,7 @@ const pendingProbes = new Map();
 const retryAfter = new Map();
 
 export async function refreshRun(record, options = /** @type {Record<string, any>} */ ({})) {
+  if (pendingRecoveries.has(record.run_id)) await pendingRecoveries.get(record.run_id);
   if (!ACTIVE_STATES.has(record.state) && record.swarm_id && !record.parent_run_id && !record.implicit_swarm_worker) {
     await cascadeChildRuns(record, options);
   }
@@ -629,12 +613,12 @@ export async function dispatchRun(args, {
       }
     }
   }
-  let cwd = requestedCwd;
-  let sourceCwd = requestedCwd;
-  let worktreePath = null;
-  let record;
-  let autoWarmFork = null;
-  let economistDecision = null;
+  const callerPinned = Boolean(
+    (typeof args.model === 'string' && args.model.trim())
+    || (typeof args.tier === 'string' && args.tier.trim())
+    || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
+  );
+  let cwd = requestedCwd, sourceCwd = requestedCwd, worktreePath = null, record, autoWarmFork = null, economistDecision = null;
   try {
     if (args.session_id) {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
@@ -683,11 +667,12 @@ export async function dispatchRun(args, {
           goal: args.goal, context: args.context, constraints: args.constraints,
           access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: getWorkSplit(preCfg),
           allowUpgrade: !legacyNative, explicitSessionId: resume, explicitFresh: Boolean(args.fresh),
-          explicitTier: args.tier || (args.gemini_family ? 'family' : undefined), explicitModel: args.model || undefined,
+          explicitTier: args.tier || undefined, explicitModel: args.model || undefined,
           explicitEffort: args.reasoning_effort || undefined,
           fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
           target, candidates, priorsBySession, cfg: preCfg, sessionsDir: sessions,
         });
+        if (economistDecision) economistDecision.caller_pinned = callerPinned;
       }
     }
     const claim = (candidate, { forkOnly = false } = {}) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
@@ -879,12 +864,11 @@ export async function dispatchRun(args, {
     removeRunIndex(id, { sessionsDir: sessions });
     throw error;
   }
-  const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true },
+  const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true }, callerPinned,
     probeTimeoutMs, swarmFork: swarmFork || autoWarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
-    gptLead: record.gpt_lead,
-    ...(economistDecision ? { economistDecision } : {}),
+    gptLead: record.gpt_lead, ...(economistDecision ? { economistDecision } : {}),
     ...(record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
-  const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined,
+  const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined, caller_pinned: callerPinned,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
   const launchEnv = { ...env };

@@ -509,8 +509,9 @@ export async function handle(payload) {
   const scoped = Boolean(cfg.scope_meta.profile || cfg.scope_meta.has_overrides);
   const scopeSource = cfg.scope_meta.sources?.['routing_policy.work_split'] || 'global';
   const scopeTag = scoped ? ` [scope=${conversationId ? 'conversation' : 'workspace'}; work_split_source=${scopeSource}]` : '';
-  const bindingHint = scoped ? ' Include host_conversation_id=' + JSON.stringify(conversationId)
-    + (family ? ' and gemini_family=' + JSON.stringify(family) : '') + ' on new GemPT dispatches.' + scopeTag : '';
+  const bindingHint = scoped
+    ? ' Include host_conversation_id=' + JSON.stringify(conversationId) + ' on new GemPT dispatches.' + scopeTag
+    : '';
   const guidance = leadMode ? `${autopilotBanner} ${waitHint}${bindingHint}`
     : ordinary === 'copilot' ? `${copilotBanner} ${waitHint}${bindingHint}`
     : execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';

@@ -107,6 +107,18 @@ async function pairedModel(runtime, args, session, probeTimeoutMs) {
   return { model, execModel: model, tier, failoverMode: 'paired', fallbackModels };
 }
 
+const API_BILLED_FALLBACK_PREFIXES = new Set(['openai', 'openrouter', 'azure', 'bedrock', 'vertex']);
+
+function isSubscriptionCompatibleFallback(primaryModel, fallbackModel) {
+  const fb = String(fallbackModel || '').trim();
+  if (!fb || !isPairingModelId(fb)) return false;
+  const primaryPrefix = String(primaryModel || '').trim().split('/')[0].toLowerCase();
+  const fbPrefix = fb.split('/')[0].toLowerCase();
+  if (fbPrefix === primaryPrefix && !API_BILLED_FALLBACK_PREFIXES.has(fbPrefix)) return true;
+  if (API_BILLED_FALLBACK_PREFIXES.has(fbPrefix)) return false;
+  return true;
+}
+
 function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride } = /** @type {Record<string, any>} */ ({})) {
   const policy = cfg?.routing_policy || {};
   const failoverMode = String(policy.failover_mode || 'subscription_only').trim() || 'subscription_only';
@@ -153,15 +165,20 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
     throw new Error(`Unsupported target model '${model}' for tier '${effectiveTier}'.`);
   }
 
+  const excluded = resolveExcludedTokens(cfg);
   const seenFallbacks = new Set([model]);
   const fallbackModels = [];
-  if (failoverMode === 'api_fallback' && Array.isArray(tierCfg.fallback_models)) {
-    for (const item of tierCfg.fallback_models) {
-      const fb = String(item || '').trim();
-      if (!fb || seenFallbacks.has(fb)) continue;
-      seenFallbacks.add(fb);
-      fallbackModels.push(fb);
-    }
+  const rawFallbacks = [
+    ...(Array.isArray(tierCfg.fallback_models) ? tierCfg.fallback_models : []),
+    ...(Array.isArray(policy.fallback_models) ? policy.fallback_models : []),
+  ];
+  for (const item of rawFallbacks) {
+    const fb = String(item || '').trim();
+    if (!fb || seenFallbacks.has(fb) || !isPairingModelId(fb)) continue;
+    if (excluded.some((token) => fb.toLowerCase().includes(token))) continue;
+    if (failoverMode !== 'api_fallback' && !isSubscriptionCompatibleFallback(model, fb)) continue;
+    seenFallbacks.add(fb);
+    fallbackModels.push(fb);
   }
 
   return {

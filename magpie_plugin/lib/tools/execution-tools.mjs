@@ -13,7 +13,8 @@ import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
 import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
 import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
 import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
-import { getSharedBreaker, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
+import { getSharedBreaker, isQuotaLimitError, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
+import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
   CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
@@ -60,6 +61,7 @@ export function createExecutionTools({
   hostCwdBound,
   policyConversationId, dispatchPolicy,
   economistDecision,
+  callerPinned: callerPinnedOpt,
   env = process.env,
   probeTimeoutMs = 2000,
 } = /** @type {Record<string, any>} */ ({})) {
@@ -251,11 +253,27 @@ export function createExecutionTools({
         const sessionId = priorSession?.session_id || callCtx?.consultSessionId || generateSessionId('consult');
         const keyParts = blocks.length ? [validatedCwd, ...blocks.map((block) => block.path)] : sessionId;
         const cacheKey = priorSession?.prompt_cache_key || createHash('sha256').update(JSON.stringify(keyParts)).digest('hex');
-        const candidates = [resolved.model, ...(resolved.fallbackModels || [])];
+        const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
+        const rawCandidates = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
+        const candidates = [];
+        const skippedCooldown = [];
+        for (const cand of rawCandidates) {
+          if (!args.model && sharedBreaker.isOpen(modelBreakerKey(cand))) {
+            skippedCooldown.push(cand);
+            continue;
+          }
+          candidates.push(cand);
+        }
+        if (!candidates.length && rawCandidates.length) {
+          const primary = rawCandidates[0];
+          const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(primary)) / 1000));
+          const snap = sharedBreaker.snapshot(modelBreakerKey(primary));
+          throw new Error(`Model '${primary}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Configure fallback_models or wait for cooldown.`);
+        }
         const attemptedModels = [];
         const t0 = Date.now();
         let reply = null;
-        let usedModel = resolved.model;
+        let usedModel = candidates[0] || resolved.model;
         let lastErr = null;
         for (let idx = 0; idx < candidates.length; idx += 1) {
           const cand = candidates[idx];
@@ -274,9 +292,14 @@ export function createExecutionTools({
               signal: callCtx?.signal || null,
             });
             usedModel = cand;
+            const mKey = modelBreakerKey(cand);
+            if (sharedBreaker.getState(mKey) !== 'closed') sharedBreaker.recordSuccess(mKey);
             break;
           } catch (err) {
             lastErr = err;
+            if (isQuotaLimitError(err)) {
+              sharedBreaker.recordQuotaLimit(modelBreakerKey(cand), err);
+            }
             if (idx + 1 >= candidates.length || !shouldRetryFallback(err)) {
               const hint = buildEscalationSuggestion({
                 mode: 'consult',
@@ -525,12 +548,19 @@ export function createExecutionTools({
         const rawEconomistDecision = economistDecision
           ?? (execRunFile ? readJsonSafe(execRunFile)?.economist_decision : null)
           ?? null;
-        const callerPinned = Boolean(
-          (typeof args.model === 'string' && args.model.trim())
-          || (typeof args.tier === 'string' && args.tier.trim())
-          || (typeof args.gemini_family === 'string' && args.gemini_family.trim())
-          || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
-        );
+        const explicitCallerPin = typeof callerPinnedOpt === 'boolean'
+          ? callerPinnedOpt
+          : (typeof rawEconomistDecision?.caller_pinned === 'boolean'
+            ? rawEconomistDecision.caller_pinned
+            : (typeof args.caller_pinned === 'boolean' ? args.caller_pinned : null));
+        const callerPinned = explicitCallerPin !== null
+          ? explicitCallerPin
+          : Boolean(
+              (typeof args.model === 'string' && args.model.trim())
+              || (typeof args.tier === 'string' && args.tier.trim())
+              || (typeof args.gemini_family === 'string' && args.gemini_family.trim())
+              || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
+            );
         const economistDeferBaseline = new Set([
           'fresh_baseline', 'complexity_requires_baseline', 'caller_pinned_fresh', 'economist_disabled',
         ]);
@@ -731,6 +761,15 @@ export function createExecutionTools({
           ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
           tier: effectiveTier, model: targetModel, effort, sandbox: effectiveSandbox, network_access: networkAccess });
+        if (rawEconomistDecision && rawEconomistDecision.mode !== 'off' && args.run_id) {
+          syncEconomistExecution(resolvedSessionsDir, args.run_id, {
+            executedModel: targetModel,
+            executedEffort: effort,
+            requestedModel: baseEffectiveRoute?.model || resolved.execModel || resolved.model,
+            requestedEffort: baseEffectiveRoute?.effort || resolved.effort,
+            quotaFailover,
+          });
+        }
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let fellBack = false;
         function freshPrompt() {

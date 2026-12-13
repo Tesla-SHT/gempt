@@ -1,5 +1,22 @@
+import { estimateTelemetryRowUsd, modelUnitWeight, roundUsd } from './pricing.mjs';
 import { withRunStoreSync } from './run-store.mjs';
 import { cacheHitRatio, normalizeUsage } from './token-usage.mjs';
+
+const EFFORT_WEIGHTS = Object.freeze({
+  none: 0.70,
+  minimal: 0.70,
+  low: 0.70,
+  medium: 1.00,
+  high: 1.45,
+  xhigh: 2.10,
+  max: 2.10,
+  ultra: 2.10,
+});
+
+function effortWeight(effort) {
+  const clean = String(effort || 'medium').trim().toLowerCase();
+  return EFFORT_WEIGHTS[clean] ?? 1.0;
+}
 
 const TELEMETRY_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS economist_telemetry (
@@ -54,6 +71,9 @@ function emptySummary() {
     avg_cache_hit_ratio: null,
     total_actual_cached_tokens: 0,
     total_actual_fresh_tokens: 0,
+    est_cost_usd: 0,
+    est_savings_usd: 0,
+    total_baseline_cost_usd: 0,
     classifier_calls: 0,
     classifier_fallbacks: 0,
   };
@@ -177,7 +197,96 @@ export function recordEconomistDecision(sessionsDir, decisionRecord, { db } = /*
   }, db, { retryOnReset: true });
 }
 
-export function updateEconomistActualUsage(sessionsDir, runId, usage, { db } = /** @type {Record<string, any>} */ ({})) {
+export function syncEconomistExecution(sessionsDir, runId, {
+  executedModel = null,
+  executedEffort = null,
+  requestedModel = null,
+  requestedEffort = null,
+  reason = null,
+  quotaFailover = null,
+  db,
+} = /** @type {Record<string, any>} */ ({})) {
+  if (typeof runId !== 'string' || !runId.trim()) return null;
+  const cleanId = runId.trim();
+  const cleanModel = typeof executedModel === 'string' && executedModel.trim() ? executedModel.trim() : null;
+  const cleanEffort = typeof executedEffort === 'string' && executedEffort.trim() ? executedEffort.trim().toLowerCase() : null;
+  if (!cleanModel && !cleanEffort) return null;
+
+  return withRunStoreSync(sessionsDir, (conn) => {
+    ensureEconomistTelemetrySchema(conn);
+    const row = conn.get('SELECT * FROM economist_telemetry WHERE run_id = ?', cleanId);
+    if (!row) return null;
+
+    const reqModel = (typeof requestedModel === 'string' && requestedModel.trim()) || row.requested_model || cleanModel || '';
+    const reqEffort = (typeof requestedEffort === 'string' && requestedEffort.trim().toLowerCase()) || String(row.requested_effort || 'medium').toLowerCase();
+    const nextModel = cleanModel || row.selected_model || reqModel;
+    const nextEffort = cleanEffort || row.selected_effort || reqEffort;
+
+    let nextChosenCost = finiteOrZero(row.chosen_est_cost);
+    let nextSavingsTokens = finiteOrZero(row.est_savings_tokens);
+    let nextSavingsRatio = finiteOrZero(row.est_savings_ratio);
+    let nextReason = typeof reason === 'string' && reason.trim() ? reason.trim() : row.reason;
+
+    const changedRoute = nextModel !== row.selected_model || nextEffort !== row.selected_effort;
+    if (changedRoute && String(row.applied_action || 'fresh') === 'fresh') {
+      const baselineCost = finiteOrZero(row.baseline_fresh_cost);
+      if (nextModel === reqModel && nextEffort === reqEffort) {
+        nextChosenCost = baselineCost;
+        nextSavingsTokens = 0;
+        nextSavingsRatio = 0;
+        if (quotaFailover) nextReason = 'quota_failover';
+        else if (/^fresh_(?:cheaper|lower)/i.test(String(nextReason || ''))) nextReason = 'baseline_executed';
+      } else if (baselineCost > 0) {
+        const reqUnit = modelUnitWeight(reqModel) * effortWeight(reqEffort);
+        const execUnit = modelUnitWeight(nextModel) * effortWeight(nextEffort);
+        const scale = reqUnit > 0 ? execUnit / reqUnit : 1;
+        nextChosenCost = Math.round(baselineCost * scale);
+        nextSavingsTokens = Math.max(0, Math.round(baselineCost - nextChosenCost));
+        nextSavingsRatio = Number((nextSavingsTokens / baselineCost).toFixed(4));
+        if (quotaFailover) nextReason = 'quota_failover';
+      }
+    }
+
+    const res = conn.run(
+      `UPDATE economist_telemetry
+       SET requested_model = COALESCE(requested_model, ?),
+           requested_effort = COALESCE(requested_effort, ?),
+           selected_model = ?,
+           selected_effort = ?,
+           chosen_est_cost = ?,
+           est_savings_tokens = ?,
+           est_savings_ratio = ?,
+           reason = ?
+       WHERE run_id = ?`,
+      reqModel || null,
+      reqEffort || null,
+      nextModel || null,
+      nextEffort || null,
+      nextChosenCost,
+      nextSavingsTokens,
+      nextSavingsRatio,
+      nextReason ?? null,
+      cleanId,
+    );
+    return res.changes > 0
+      ? {
+          ok: true,
+          run_id: cleanId,
+          selected_model: nextModel,
+          selected_effort: nextEffort,
+          chosen_est_cost: nextChosenCost,
+          est_savings_tokens: nextSavingsTokens,
+          est_savings_ratio: nextSavingsRatio,
+        }
+      : null;
+  }, db, { retryOnReset: true });
+}
+
+export function updateEconomistActualUsage(sessionsDir, runId, usage, {
+  executedModel = null,
+  executedEffort = null,
+  db,
+} = /** @type {Record<string, any>} */ ({})) {
   if (typeof runId !== 'string' || !runId.trim() || !usage || typeof usage !== 'object') return null;
   const norm = normalizeUsage(usage);
   if (!Object.keys(norm).length) return null;
@@ -189,6 +298,11 @@ export function updateEconomistActualUsage(sessionsDir, runId, usage, { db } = /
     ? Math.max(0, actualInput - (actualCached ?? 0)) + (actualOutput ?? 0)
     : null;
   const hitRatio = cacheHitRatio(norm);
+  const cleanId = runId.trim();
+
+  if (executedModel || executedEffort) {
+    syncEconomistExecution(sessionsDir, cleanId, { executedModel, executedEffort, db });
+  }
 
   return withRunStoreSync(sessionsDir, (conn) => {
     ensureEconomistTelemetrySchema(conn);
@@ -205,9 +319,9 @@ export function updateEconomistActualUsage(sessionsDir, runId, usage, { db } = /
       actualOutput,
       actualFresh,
       hitRatio,
-      runId.trim(),
+      cleanId,
     );
-    return res.changes > 0 ? { ok: true, run_id: runId.trim(), updated: res.changes } : null;
+    return res.changes > 0 ? { ok: true, run_id: cleanId, updated: res.changes } : null;
   }, db, { retryOnReset: true });
 }
 
@@ -216,12 +330,15 @@ export function queryEconomistAnalytics(sessionsDir, {
   hostConversationId = null,
   limit = 25,
   nowMs = Date.now(),
+  pricing = null,
+  cfg = null,
   db,
 } = /** @type {Record<string, any>} */ ({})) {
   const cleanRange = String(range || '7d').trim().toLowerCase() || '7d';
   const cleanLimit = Number.isFinite(Number(limit)) ? Math.max(0, Math.min(200, Math.trunc(Number(limit)))) : 25;
   const sinceIso = rangeSinceIso(cleanRange, nowMs);
   const hostFilter = typeof hostConversationId === 'string' && hostConversationId.trim() ? hostConversationId.trim() : null;
+  const pricingConfig = pricing ?? cfg ?? null;
 
   const result = withRunStoreSync(sessionsDir, (conn) => {
     ensureEconomistTelemetrySchema(conn);
@@ -245,6 +362,7 @@ export function queryEconomistAnalytics(sessionsDir, {
     let ratioSum = 0;
     let cacheRatioSum = 0;
     let cacheRatioCount = 0;
+    const rowUsd = new Map();
 
     for (const row of rows) {
       summary.total_decisions += 1;
@@ -257,6 +375,12 @@ export function queryEconomistAnalytics(sessionsDir, {
       summary.total_chosen_cost += finiteOrZero(row.chosen_est_cost);
       summary.total_est_savings_tokens += finiteOrZero(row.est_savings_tokens);
       ratioSum += finiteOrZero(row.est_savings_ratio);
+
+      const usd = estimateTelemetryRowUsd(row, pricingConfig);
+      rowUsd.set(row.run_id, usd);
+      summary.est_cost_usd += usd.est_cost_usd;
+      summary.est_savings_usd += usd.est_savings_usd;
+      summary.total_baseline_cost_usd += usd.baseline_cost_usd;
 
       if (row.actual_cached_tokens != null) summary.total_actual_cached_tokens += Number(row.actual_cached_tokens) || 0;
       if (row.actual_fresh_tokens != null) summary.total_actual_fresh_tokens += Number(row.actual_fresh_tokens) || 0;
@@ -277,13 +401,21 @@ export function queryEconomistAnalytics(sessionsDir, {
     summary.total_baseline_cost = Math.round(summary.total_baseline_cost);
     summary.total_chosen_cost = Math.round(summary.total_chosen_cost);
     summary.total_est_savings_tokens = Math.round(summary.total_est_savings_tokens);
+    summary.est_cost_usd = roundUsd(summary.est_cost_usd);
+    summary.est_savings_usd = roundUsd(summary.est_savings_usd);
+    summary.total_baseline_cost_usd = roundUsd(summary.total_baseline_cost_usd);
 
-    const recent = cleanLimit > 0 ? rows.slice(0, cleanLimit).map((row) => ({
-      ...row,
-      classifier_used: Boolean(row.classifier_used),
-      classifier_fallback: Boolean(row.classifier_fallback),
-      candidates: parseJsonSafe(row.candidates_json) ?? [],
-    })) : [];
+    const recent = cleanLimit > 0 ? rows.slice(0, cleanLimit).map((row) => {
+      const usd = rowUsd.get(row.run_id) ?? { est_cost_usd: 0, est_savings_usd: 0 };
+      return {
+        ...row,
+        est_cost_usd: usd.est_cost_usd,
+        est_savings_usd: usd.est_savings_usd,
+        classifier_used: Boolean(row.classifier_used),
+        classifier_fallback: Boolean(row.classifier_fallback),
+        candidates: parseJsonSafe(row.candidates_json) ?? [],
+      };
+    }) : [];
 
     return {
       range: cleanRange,

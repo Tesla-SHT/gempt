@@ -59,7 +59,7 @@ function markQualityFailure(record, reason, message) {
 export function runVerificationCommand(record, { env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const { command } = verificationSpec(record);
   if (!command) return null;
-  const result = spawnSync(command, { cwd: record.cwd, env, shell: true, encoding: 'utf8',
+  const result = spawnSync(command, { cwd: record.worktree_path || record.cwd, env, shell: true, encoding: 'utf8',
     timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
   const output = tailOutput(`${result.stdout || ''}${result.stderr || ''}${result.error?.message || ''}`);
   return { command, exit_code: result.status, signal: result.signal || null, output, ok: result.status === 0 };
@@ -78,7 +78,11 @@ function retryVerificationWorker(record, file, failure, env) {
   delete queued.error_reason;
   atomicJson(file, queued);
   packet.record = queued;
-  packet.args = { ...packet.args, goal: `${packet.args.goal}\n\n${feedback}` };
+  packet.args = {
+    ...packet.args,
+    ...(record.session_id ? { session_id: record.session_id } : {}),
+    goal: `${packet.args.goal}\n\n${feedback}`,
+  };
   atomicJson(packetPath, packet);
   const result = spawnSync(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
     cwd: process.cwd(), env, encoding: 'utf8', maxBuffer: 1024 * 1024, windowsHide: true,
@@ -122,9 +126,19 @@ export function finalizeQualityGates(record, { env = process.env, file, retryTur
   }
   if (Array.isArray(current.owned_paths) && current.owned_paths.length) {
     let owned;
+    const touchedFiles = Array.isArray(current.touched_files)
+      ? current.touched_files
+      : (Array.isArray(current.progress?.touched_files)
+        ? current.progress.touched_files
+        : (Array.isArray(current.result?.touched_files) ? current.result.touched_files : undefined));
+    const workspaceMode = current.workspace_mode || current.workspace || (current.worktree_path ? 'share' : 'inherit');
+    const ownedOpts = {
+      baseline: current.owned_paths_baseline,
+      ...(touchedFiles ? { touchedFiles } : {}),
+      workspaceMode,
+    };
     try {
-      owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env,
-        { baseline: current.owned_paths_baseline });
+      owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env, ownedOpts);
     } catch (error) {
       return markQualityFailure(current, 'owned_paths_violation', `Owned-path check failed: ${error.message}`);
     }

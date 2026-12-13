@@ -100,9 +100,17 @@ function unlinkOwnedLock(path, owner) {
 }
 
 function staleLock(fd, info, staleMs) {
-  const record = /^([1-9]\d*):\d+$/.exec(readFileSync(fd, 'utf8').trim());
+  const record = /^([1-9]\d*):(\d+)$/.exec(readFileSync(fd, 'utf8').trim());
   const pid = Number(record?.[1]);
+  const recordedAt = Number(record?.[2]);
   if (!record || pid > 0x7fffffff) return true;
+  if (Number.isFinite(staleMs) && staleMs >= 0) {
+    const nowMs = Date.now();
+    const lockTimestamp = Number.isFinite(recordedAt) && recordedAt > 0 && recordedAt <= nowMs + 60_000
+      ? recordedAt
+      : (Number.isFinite(info?.mtimeMs) ? info.mtimeMs : NaN);
+    if (Number.isFinite(lockTimestamp) && nowMs - lockTimestamp >= staleMs) return true;
+  }
   try {
     process.kill(pid, 0);
     return false;

@@ -2,6 +2,7 @@ import {
   DEFAULT_UTILITY, EFFORT_RANK, getEconomistConfig, isCodexModelId, isPairingModelId,
 } from './config.mjs';
 import { resolveExcludedTokens, resolveMagpieApiKey, defaultGatewayFromEnv } from './magpie.mjs';
+import { estimateWeightedTokensUsd, modelUnitWeight } from './pricing.mjs';
 import { getSharedBreaker, modelBreakerKey } from './runners/circuit-breaker.mjs';
 import { nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
 import { estimateSessionContextTokens, evaluateSessionLifecycle } from './runs-io.mjs';
@@ -15,7 +16,7 @@ const BASE_OUTPUT_TOKENS = 2000;
 const K_BASE_FRESH = 1200;
 const ACTION_TIE_ORDER = Object.freeze({ continue: 0, fork: 1, compact: 2, fresh: 3 });
 
-const EFFORT_MULTIPLIERS = Object.freeze({
+export const EFFORT_MULTIPLIERS = Object.freeze({
   none: 0.70,
   minimal: 0.70,
   low: 0.70,
@@ -27,12 +28,7 @@ const EFFORT_MULTIPLIERS = Object.freeze({
 });
 
 function modelUnitCost(modelId) {
-  const lower = String(modelId || '').trim().toLowerCase();
-  if (!lower) return 0.75;
-  if (lower.includes('astra')) return 1.0;
-  if (lower.includes('sol')) return 0.45;
-  if (lower.includes('deepseek') || lower.includes('flash') || lower.includes('chore') || lower.includes('free')) return 0.05;
-  return 0.75;
+  return modelUnitWeight(modelId);
 }
 
 function effortMultiplier(effort) {
@@ -841,7 +837,8 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
 
   // 4. Evaluate `fresh` (with optional cheaper model/effort tuning)
   const scopedEffortSource = cfg?.scope_meta?.sources?.['routing_policy.mcp_effort'];
-  const hasScopedEffortPin = scopedEffortSource === 'conversation' || scopedEffortSource === 'profile';
+  const hasScopedEffortPin = scopedEffortSource === 'conversation' || scopedEffortSource === 'profile'
+    || cfg?.routing_policy?.auto_effort === false;
   const warmContinueActive = continueCandidate.feasible && continuePriorTokens <= compactThreshold;
   const warmPriorTokens = warmContinueActive
     ? continuePriorTokens
@@ -946,6 +943,8 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   const estSavingsRatio = baselineFreshCost > 0
     ? Number((estSavingsTokens / baselineFreshCost).toFixed(4))
     : 0;
+  const estCostUsd = estimateWeightedTokensUsd(winner.est_cost, baseModel, cfg);
+  const estSavingsUsd = estimateWeightedTokensUsd(estSavingsTokens, baseModel, cfg);
 
   return {
     chosen_action: winner.action,
@@ -962,6 +961,8 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     chosen_est_cost: winner.est_cost,
     est_savings_tokens: estSavingsTokens,
     est_savings_ratio: estSavingsRatio,
+    est_cost_usd: estCostUsd,
+    est_savings_usd: estSavingsUsd,
     baseline_decision: baselineDecision,
   };
 }
@@ -999,6 +1000,8 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
       chosen_est_cost: scoredOff.baseline_fresh_cost,
       est_savings_tokens: 0,
       est_savings_ratio: 0,
+      est_cost_usd: estimateWeightedTokensUsd(scoredOff.baseline_fresh_cost, baseModel, cfg),
+      est_savings_usd: 0,
       classifier: {
         enabled: false,
         used: false,
@@ -1046,6 +1049,8 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
     chosen_est_cost: scored.chosen_est_cost,
     est_savings_tokens: scored.est_savings_tokens,
     est_savings_ratio: scored.est_savings_ratio,
+    est_cost_usd: isShadow ? estimateWeightedTokensUsd(scored.baseline_fresh_cost, baseModel, cfg) : scored.est_cost_usd,
+    est_savings_usd: scored.est_savings_usd,
     classifier,
   };
 }

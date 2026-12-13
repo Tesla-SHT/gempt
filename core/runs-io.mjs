@@ -286,14 +286,16 @@ function failedCommands(commands) {
       output_tail: fitString(entry.output_tail || entry.output, 240, true) }));
 }
 
-function sessionHoldRemainingSec(record, nowMs = Date.now()) {
+export function sessionHoldRemainingSec(record, nowMs = Date.now()) {
   if (record.deadline != null && Number.isFinite(record.deadline)) {
     return Math.max(0, Math.ceil(record.deadline - nowMs / 1000));
   }
   const ts = [record.unconfirmed_at, record.finished_at, record.progress?.updated_at, record.started_at, record.created_at]
     .map(value => typeof value === 'string' ? Date.parse(value) : (typeof value === 'number' ? value * (value < 1e12 ? 1000 : 1) : NaN))
     .find(Number.isFinite);
-  return Number.isFinite(ts) ? Math.max(0, Math.ceil(UNCONFIRMED_HOLD_MS - (nowMs - ts))) : Math.ceil(UNCONFIRMED_HOLD_MS / 1000);
+  return Number.isFinite(ts)
+    ? Math.max(0, Math.ceil((UNCONFIRMED_HOLD_MS - (nowMs - ts)) / 1000))
+    : Math.ceil(UNCONFIRMED_HOLD_MS / 1000);
 }
 
 export function compactRunReceipt(record, stall) {
@@ -831,6 +833,37 @@ export async function tryDelegateDispatch(args, {
     }
   }
   return null;
+}
+
+export function applyTerminal(record, turn, evidence = /** @type {Record<string, any>} */ ({})) {
+  record.state = turn.status === 'completed' ? 'finished' : turn.status;
+  record.finished_at = Number.isFinite(turn.completedAt) ? new Date(turn.completedAt * 1000).toISOString()
+    : record.finished_at || new Date().toISOString();
+  record.waiting_since = record.pending_tool_call = null;
+  delete record.pending_tool_calls;
+  record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
+  if (record.transport === 'app-server' && evidence.contextTokens !== undefined) {
+    record.progress.context_tokens = evidence.contextTokens;
+  }
+  if (record.state === 'finished') {
+    const text = turn.items?.filter((item) => item.type === 'agentMessage').map((item) => item.text).filter(Boolean).join('\n\n')
+      || turn.text || evidence.text || record.result?.text || record.progress.last_message || '';
+    record.result = { cli: record.cli || 'codex', model: record.model, ...record.result,
+      transport: record.transport ?? record.result?.transport,
+      applied_effort: record.applied_effort ?? record.result?.applied_effort ?? null,
+      applied_read_only: record.applied_read_only ?? record.result?.applied_read_only ?? null,
+      runtime_capabilities: runtimeCapabilities(record), native_session_id: nativeSessionId(record),
+      runner_session_id: record.runner_session_id, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
+      text, usage: evidence.usage ?? turn.usage ?? record.result?.usage ?? record.progress.token_usage ?? {} };
+    delete record.error;
+  } else {
+    record.error = (typeof turn.error === 'string' ? turn.error : turn.error?.message)
+      || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
+  }
+  delete record.remote_turn_unconfirmed;
+  delete record.unconfirmed_at;
+  delete record.worker_pid_exited;
+  return record;
 }
 
 export { dispatchHostContext, dispatchPolicyHost };
