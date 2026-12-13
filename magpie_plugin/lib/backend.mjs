@@ -333,12 +333,31 @@ export async function currentRunState(options) {
 }
 
 export function warmPageTelemetry(options = /** @type {Record<string, any>} */ ({})) {
-  setImmediate(() => {
+  let cancelled = false;
+  let started = false;
+  let resolveDone;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+  const immediate = setImmediate(() => {
+    if (cancelled) {
+      resolveDone();
+      return;
+    }
+    started = true;
     void Promise.allSettled([
       Promise.resolve().then(() => readRatio(options)),
       Promise.resolve().then(() => readOverviewActivity(options.sessionsDir, options.magpieConfigDir, options.configPath)),
-    ]);
-  }).unref();
+    ]).finally(() => resolveDone());
+  });
+  immediate.unref?.();
+  return {
+    cancel() {
+      cancelled = true;
+      clearImmediate(immediate);
+      if (!started) resolveDone();
+      return done;
+    },
+    done,
+  };
 }
 
 export function readOverview(options = /** @type {Record<string, any>} */ ({})) {

@@ -104,9 +104,11 @@ function journalHeartbeat({ journal, stats }, cache) {
         }
       }
       tail.error = undefined;
+      tail.willRetry = false;
       if ((method ?? event.type) === 'error') {
         const detail = params?.error ?? event.error ?? params ?? event;
         tail.error = detail.message ?? (typeof detail === 'string' ? detail : JSON.stringify(detail));
+        tail.willRetry = Boolean(params?.willRetry ?? event.willRetry);
       }
     });
   } catch (error) {
@@ -122,12 +124,19 @@ function preview(value) {
   return line.length <= 80 ? line : `${line.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '')}…`;
 }
 
-export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = false) {
+export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = false, options = /** @type {Record<string, any>} */ ({})) {
   const started = performance.now();
   const wallStart = Date.now();
   const journalCache = new Map();
   const warnedStale = new Set();
   const warnedRepeatFail = new Map();
+  const stallWarningSince = new Map();
+  const hardStallEnabled = options.hardStall ?? (String(process.env.GEMPT_WAIT_HARD_STALE || '1').trim() !== '0');
+  const hardMultiplier = Number(options.hardMultiplier) > 1 ? Number(options.hardMultiplier) : 2;
+  const hardStaleSec = staleSec > 0 ? staleSec * hardMultiplier : 0;
+  const stallWarningPersistSec = Number.isFinite(options.stallWarningPersistSec)
+    ? options.stallWarningPersistSec
+    : Math.min(staleSec, 60);
   let nextHeartbeat = heartbeatSec * 1000;
   let previousSummary;
   return {
@@ -147,17 +156,50 @@ export function waitMonitor(heartbeatSec, staleSec, sessionsDir, warnOnly = fals
         if (!active) continue;
         const info = record ? activity(record, sessionsDir, updated) : { updated };
         const age = Math.max(0, now - (info.updated || wallStart));
+        const tail = journalHeartbeat(info, journalCache);
         if (staleSec > 0 && age >= staleSec * 1000) {
-          if (!warnOnly) stalls.set(label, { stalled: true, stale_sec: staleSec, reason: 'no_progress' });
-          if (warnOnly && Number.isSafeInteger(record?.pid) && record.pid > 0 && !warnedStale.has(label)) {
-            warnedStale.add(label);
-            const liveness = Number.isSafeInteger(record?.pid) && record.pid > 0 ? (pidAlive(record.pid) ? 'alive' : 'dead') : 'unknown';
-            console.error(`[gempt-wait] stale: ${label || record?.run_id || 'worker'} has no progress for ${Math.floor(age / 1000)}s (threshold=${staleSec}s, worker_pid=${liveness})`);
+          if (!warnOnly) {
+            stalls.set(label, { stalled: true, stale_sec: staleSec, reason: 'no_progress' });
+          } else {
+            if (!warnedStale.has(label)) {
+              warnedStale.add(label);
+              const liveness = Number.isSafeInteger(record?.pid) && record.pid > 0 ? (pidAlive(record.pid) ? 'alive' : 'dead') : 'unknown';
+              console.error(`[gempt-wait] stale: ${label || record?.run_id || 'worker'} has no progress for ${Math.floor(age / 1000)}s (threshold=${staleSec}s, hard_threshold=${hardStaleSec}s, worker_pid=${liveness})`);
+            }
+            if (hardStallEnabled && hardStaleSec > 0 && age >= hardStaleSec * 1000
+                && !(tail.willRetry && elapsed < staleSec * 1000)) {
+              stalls.set(label, {
+                stalled: true,
+                stale_sec: staleSec,
+                hard_stale_sec: hardStaleSec,
+                elapsed_stale_sec: Math.floor(age / 1000),
+                reason: 'no_progress',
+              });
+            }
           }
         } else if (age < staleSec * 1000) {
           warnedStale.delete(label);
         }
-        const tail = journalHeartbeat(info, journalCache);
+        const stallWarning = record?.progress?.stall_warning;
+        if (staleSec > 0 && hardStallEnabled && stallWarning) {
+          const observed = stallWarningSince.get(label);
+          const reportedSince = timestamp(record?.progress?.stall_warning_since);
+          const since = observed ? observed.since : (reportedSince > 0 ? Math.min(reportedSince, now) : now);
+          if (!observed) {
+            stallWarningSince.set(label, { text: stallWarning, since });
+            console.error(`[gempt-wait] stall_warning: ${label || record?.run_id || 'worker'} ${stallWarning}`);
+          }
+          if (!stalls.has(label) && now - since >= Math.max(0, stallWarningPersistSec) * 1000) {
+            stalls.set(label, {
+              stalled: true,
+              stale_sec: staleSec,
+              reason: 'stall_warning',
+              stall_warning: stallWarning,
+            });
+          }
+        } else if (!stallWarning) {
+          stallWarningSince.delete(label);
+        }
         const failStreak = tail.consecutiveFailures || 0;
         const sameStreak = tail.sameCmdFailStreak || 0;
         const hitRepeat = (REPEAT_FAIL_THRESHOLD > 0 && failStreak >= REPEAT_FAIL_THRESHOLD) || sameStreak >= 5;

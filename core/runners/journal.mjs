@@ -1,5 +1,7 @@
+import { configuredStallLimits } from '../config.mjs';
 import { deadlineForTimeout } from '../timeout.mjs';
 import { cacheHitRatio, normalizeUsage, outputTokensPerSec } from '../token-usage.mjs';
+import { terminateProcessTree } from './detect.mjs';
 
 export function extractTextOutput(value) {
   if (typeof value === 'string') return value;
@@ -90,6 +92,9 @@ export function createRunJournal({
   threadId = null,
   turnId = null,
   onIdentity,
+  limits = undefined,
+  maxFreshTokens = undefined,
+  onGuard = undefined,
 }) {
   const startMs = Date.now();
   const directory = dirname(runFile);
@@ -109,6 +114,11 @@ export function createRunJournal({
   record.native_session_id = threadId || null;
   record.turn_id = resolvedTurnId;
 
+  const resolvedLimits = limits ?? record.limits;
+  const { stallWarningSec, stallFails, autoInterruptFails } = configuredStallLimits(resolvedLimits);
+  const autoInterruptIdleSec = Number(resolvedLimits?.auto_interrupt_idle_sec);
+  const resolvedMaxFreshTokens = maxFreshTokens ?? record.max_fresh_tokens;
+
   const progress = {
     phase: 'running',
     cli,
@@ -118,6 +128,10 @@ export function createRunJournal({
     recent_commands: [],
     touched_files: [],
     token_usage: {},
+    consecutive_failed_commands: 0,
+    last_progress_at: new Date(startMs).toISOString(),
+    stall_warning: null,
+    stall_warning_since: null,
   };
 
   const messages = new Map();
@@ -125,6 +139,20 @@ export function createRunJournal({
   const touched = new Set();
   let usage = {};
   let lastWrite = 0;
+  let lastProgress = startMs;
+  let lastProgressMessageId;
+  let lastProgressMessage = '';
+  let guardHandler = typeof onGuard === 'function' ? onGuard : null;
+  let guardError = null;
+  let finished = false;
+  let idleTimer = null;
+
+  const dispose = () => {
+    if (idleTimer) {
+      clearInterval(idleTimer);
+      idleTimer = null;
+    }
+  };
 
   const save = (force = false) => {
     const now = Date.now();
@@ -133,6 +161,71 @@ export function createRunJournal({
     progress.updated_at = new Date(now).toISOString();
     saveRun(runFile, { ...record, session_id: sessionId, progress });
   };
+
+  const updateStallWarning = () => {
+    const count = progress.consecutive_failed_commands;
+    const previous = progress.stall_warning;
+    progress.stall_warning = stallFails > 0 && count >= stallFails
+      ? `${count} consecutive failed commands`
+      : stallWarningSec > 0 && Date.now() - lastProgress >= stallWarningSec * 1000
+        ? `No progress for at least ${stallWarningSec}s`
+        : null;
+    if (progress.stall_warning && !previous) {
+      progress.stall_warning_since = new Date().toISOString();
+    } else if (!progress.stall_warning && previous) {
+      progress.stall_warning_since = null;
+    }
+    return previous !== progress.stall_warning;
+  };
+
+  const markProgress = () => {
+    lastProgress = Date.now();
+    progress.last_progress_at = new Date(lastProgress).toISOString();
+  };
+
+  const observeMessage = (id, text) => {
+    if (!text || (id === lastProgressMessageId && text.length - lastProgressMessage.length < 32)) return;
+    if (text === lastProgressMessage || text.trim().length < 32) return;
+    lastProgressMessageId = id;
+    lastProgressMessage = text;
+    markProgress();
+    updateStallWarning();
+  };
+
+  const triggerGuard = (err) => {
+    if (guardError || finished) return;
+    guardError = err;
+    dispose();
+    save(true);
+    if (guardHandler) {
+      try { guardHandler(err); } catch { /* Best effort guard notification. */ }
+    } else if (record.runner_pid) {
+      terminateProcessTree(record.runner_pid);
+    }
+  };
+
+  const watchIntervalMs = stallWarningSec > 0
+    ? Math.min(Math.max(50, Math.floor((stallWarningSec * 1000) / 4)), 15_000)
+    : (Number.isFinite(autoInterruptIdleSec) && autoInterruptIdleSec > 0
+      ? Math.min(Math.max(50, Math.floor((autoInterruptIdleSec * 1000) / 4)), 15_000)
+      : 0);
+  if (watchIntervalMs > 0) {
+    idleTimer = setInterval(() => {
+      if (finished || guardError) {
+        dispose();
+        return;
+      }
+      if (updateStallWarning()) save(true);
+      if (Number.isFinite(autoInterruptIdleSec) && autoInterruptIdleSec > 0
+          && Date.now() - lastProgress >= autoInterruptIdleSec * 1000) {
+        triggerGuard(Object.assign(
+          new Error(`Run stalled with no progress for at least ${autoInterruptIdleSec}s.`),
+          { code: 'RUN_STALLED' },
+        ));
+      }
+    }, watchIntervalMs);
+    idleTimer.unref?.();
+  }
 
   const emit = (method, params = /** @type {Record<string, any>} */ ({}), fields = /** @type {Record<string, any>} */ ({})) => {
     const line = JSON.stringify({
@@ -192,6 +285,7 @@ export function createRunJournal({
     const next = (messages.get(id) || '') + delta;
     messages.set(id, next);
     progress.last_message = next;
+    observeMessage(id, next);
     emit('item/agentMessage/delta', { itemId: id, delta });
     save(false);
   };
@@ -202,6 +296,7 @@ export function createRunJournal({
     const id = String(itemId || `msg-${messages.size + 1}`);
     messages.set(id, clean);
     progress.last_message = clean;
+    observeMessage(id, clean);
     emit('item/completed', { item: { id, type: 'agentMessage', text: clean } });
     save(true);
   };
@@ -216,6 +311,7 @@ export function createRunJournal({
   const recordCommand = (id, command, exitCode = null, output = '') => {
     const cmdId = String(id || `cmd-${commands.size + 1}`);
     const prev = commands.get(cmdId) || { command: '', exit_code: null, output: '' };
+    const prevExitCode = prev.exit_code;
     const textOutput = extractTextOutput(output);
     const next = {
       command: String(command || prev.command || ''),
@@ -223,6 +319,15 @@ export function createRunJournal({
       output: textOutput || prev.output || '',
     };
     commands.set(cmdId, next);
+    if (Number.isInteger(next.exit_code) && !Number.isInteger(prevExitCode)) {
+      if (next.exit_code === 0) {
+        if (progress.consecutive_failed_commands) markProgress();
+        progress.consecutive_failed_commands = 0;
+      } else {
+        progress.consecutive_failed_commands += 1;
+      }
+      updateStallWarning();
+    }
     progress.recent_commands = [...commands.values()].slice(-5);
     progress.command_count = commands.size;
     progress.failed_command_count = [...commands.values()].filter((c) => Number.isInteger(c.exit_code) && c.exit_code !== 0).length;
@@ -236,6 +341,12 @@ export function createRunJournal({
       },
     });
     save(true);
+    if (autoInterruptFails > 0 && progress.consecutive_failed_commands >= autoInterruptFails && !guardError && !finished) {
+      triggerGuard(Object.assign(
+        new Error(`Run stalled after ${progress.consecutive_failed_commands} consecutive failed commands.`),
+        { code: 'RUN_STALLED' },
+      ));
+    }
   };
 
   const recordStderr = (text) => {
@@ -254,6 +365,9 @@ export function createRunJournal({
     if (!clean.length) return;
     for (const p of clean) touched.add(p);
     progress.touched_files = [...touched].slice(-50);
+    progress.consecutive_failed_commands = 0;
+    markProgress();
+    updateStallWarning();
     emit('item/completed', {
       item: {
         id: String(id || `files-${Date.now()}`),
@@ -295,9 +409,24 @@ export function createRunJournal({
       },
     }, { runUsage: usage });
     save(false);
+    const freshIn = Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0));
+    if (!finished && !guardError && Number.isFinite(resolvedMaxFreshTokens) && resolvedMaxFreshTokens > 0 && freshIn >= resolvedMaxFreshTokens) {
+      record.budget_guard = {
+        triggered: true,
+        limit_fresh_tokens: resolvedMaxFreshTokens,
+        observed_fresh_tokens: freshIn,
+        triggered_at: new Date().toISOString(),
+      };
+      triggerGuard(Object.assign(
+        new Error(`Run exceeded fresh-token budget (${freshIn} >= ${resolvedMaxFreshTokens}); interrupted cleanly to protect quota. Resume or fork from this checkpoint if more work is needed.`),
+        { code: 'FRESH_TOKEN_BUDGET_EXCEEDED', budget_guard: record.budget_guard },
+      ));
+    }
   };
 
   const finish = (status = 'completed', errorMessage = '') => {
+    finished = true;
+    dispose();
     progress.phase = status;
     emit('turn/completed', {
       turn: {
@@ -320,6 +449,9 @@ export function createRunJournal({
     setIdentity,
     setRuntimeMeta,
     setRunnerPid,
+    setGuardHandler: (fn) => { guardHandler = typeof fn === 'function' ? fn : null; },
+    getGuardError: () => guardError,
+    dispose,
     appendDelta,
     completeMessage,
     recordReasoning,

@@ -1,5 +1,6 @@
 import { scheduleTimeout } from '../timeout.mjs';
 import { normalizeUsage, cacheHitRatio } from '../token-usage.mjs';
+import { resolveNodeExecutable } from '../node-executable.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
@@ -167,6 +168,15 @@ function openCodePoolDir(env) {
   return override || join(env?.XDG_CACHE_HOME || join(env?.HOME || env?.USERPROFILE || homedir(), '.cache'), 'gempt', 'opencode-servers');
 }
 
+function poolIdleMs(env) {
+  const configured = Number(env?.GEMPT_OPENCODE_POOL_IDLE_MS);
+  return Number.isFinite(configured) && configured > 0 ? Math.max(1000, configured) : 300_000;
+}
+
+function poolWatchdogPath(env) {
+  return join(openCodePoolDir(env), '.watchdog.json');
+}
+
 function poolPath(fingerprint, env) {
   return join(openCodePoolDir(env), createHash('sha256').update(fingerprint).digest('hex') + '.json');
 }
@@ -194,13 +204,148 @@ function removePoolRecord(path) {
   try { unlinkSync(path); } catch {}
 }
 
-function stopPoolServer(entry, path, child) {
-  if (path && entry?.pid && entry.pid !== child?.pid) {
-    try { process.kill(-entry.pid, 'SIGTERM'); } catch {}
-    try { process.kill(entry.pid, 'SIGTERM'); } catch {}
+function activeLeasePids(entry, excludePid = null) {
+  const raw = Array.isArray(entry?.lease_pids) ? entry.lease_pids : [];
+  const unique = new Set();
+  for (const value of raw) {
+    const pid = Number(value);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === excludePid) continue;
+    if (isLocalPidAlive(pid)) unique.add(pid);
   }
+  return [...unique];
+}
+
+function forceKillPid(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  if (process.platform === 'win32') {
+    terminateProcessTree(pid);
+    return;
+  }
+  try { process.kill(-pid, 'SIGKILL'); } catch {}
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+}
+
+async function terminatePoolPidAsync(pid, graceMs = 600) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  terminateProcessTree(pid);
+  if (!isLocalPidAlive(pid)) return;
+  const deadline = Date.now() + Math.max(50, graceMs);
+  while (isLocalPidAlive(pid) && Date.now() < deadline) {
+    await sleep(40);
+  }
+  if (isLocalPidAlive(pid)) {
+    forceKillPid(pid);
+    const killDeadline = Date.now() + 200;
+    while (isLocalPidAlive(pid) && Date.now() < killDeadline) {
+      await sleep(25);
+    }
+  }
+}
+
+function stopPoolServer(entry, path, child) {
+  const pid = child?.pid || entry?.pid;
   if (child) terminateProcessTree(child);
+  else if (pid) terminateProcessTree(pid);
   if (path && readPoolRecord(path)?.pid === entry?.pid) removePoolRecord(path);
+}
+
+const OPENCODE_POOL_WATCHDOG_SCRIPT = `
+const { readdirSync, readFileSync, unlinkSync } = require('node:fs');
+const { join } = require('node:path');
+const { spawnSync } = require('node:child_process');
+const poolDir = process.argv[1];
+const defaultIdleMs = Math.max(1000, Number(process.argv[2]) || 300000);
+const checkMs = Math.min(Math.max(250, Number(process.argv[3]) || 15000), 15000);
+const watchdogFile = join(poolDir, '.watchdog.json');
+function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err && err.code === 'EPERM'; }
+}
+function killTree(pid, sig) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync(join(process.env.SystemRoot || 'C:\\\\Windows', 'System32', 'taskkill.exe'),
+        ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 4000 });
+    } catch {}
+    return;
+  }
+  try { process.kill(-pid, sig); } catch {}
+  try { process.kill(pid, sig); } catch {}
+}
+function exitClean() {
+  try {
+    const rec = JSON.parse(readFileSync(watchdogFile, 'utf8'));
+    if (rec && rec.pid === process.pid) unlinkSync(watchdogFile);
+  } catch {}
+  process.exit(0);
+}
+const pendingKills = new Set();
+function sweep() {
+  let names;
+  try { names = readdirSync(poolDir); } catch {
+    if (pendingKills.size === 0) exitClean();
+    return;
+  }
+  let live = 0;
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.endsWith('.json') || name === '.watchdog.json') continue;
+    const file = join(poolDir, name);
+    let entry;
+    try { entry = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (!entry || !entry.pid || !alive(entry.pid)) {
+      try { unlinkSync(file); } catch {}
+      continue;
+    }
+    if (pendingKills.has(entry.pid)) continue;
+    const leases = Array.isArray(entry.lease_pids) ? entry.lease_pids.filter((p) => alive(Number(p))) : [];
+    const ttl = Math.max(1000, Number(entry.idle_ttl_ms) || defaultIdleMs);
+    if (leases.length === 0 && now - Number(entry.last_used_at || 0) >= ttl) {
+      const targetPid = entry.pid;
+      pendingKills.add(targetPid);
+      killTree(targetPid, 'SIGTERM');
+      setTimeout(() => {
+        if (alive(targetPid)) killTree(targetPid, 'SIGKILL');
+        try {
+          const cur = JSON.parse(readFileSync(file, 'utf8'));
+          if (cur && cur.pid === targetPid) unlinkSync(file);
+        } catch {}
+        pendingKills.delete(targetPid);
+        if (pendingKills.size === 0) sweep();
+      }, 500);
+      continue;
+    }
+    live += 1;
+  }
+  if (live === 0 && pendingKills.size === 0) exitClean();
+}
+setInterval(sweep, checkMs);
+`;
+
+function ensurePoolWatchdog(env) {
+  if (String(env?.GEMPT_OPENCODE_POOL_WATCHDOG || '1').trim() === '0') return;
+  const directory = openCodePoolDir(env);
+  const wdFile = poolWatchdogPath(env);
+  const existing = readPoolRecord(wdFile);
+  if (existing?.pid && isLocalPidAlive(existing.pid)) return;
+  const idleMs = poolIdleMs(env);
+  const checkMs = Math.min(Math.max(250, Math.floor(idleMs / 2)), 15_000);
+  try {
+    mkdirSync(directory, { recursive: true });
+    const nodeBin = resolveNodeExecutable({ env });
+    const wd = spawn(nodeBin, ['-e', OPENCODE_POOL_WATCHDOG_SCRIPT, directory, String(idleMs), String(checkMs)], {
+      cwd: directory,
+      env,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: 'ignore',
+    });
+    if (wd.pid) {
+      writePoolRecord(wdFile, { pid: wd.pid, started_at: Date.now(), idle_ttl_ms: idleMs });
+    }
+    wd.unref();
+  } catch { /* Best effort watchdog; reaper.mjs still reaps expired servers. */ }
 }
 
 async function detectOpenCodeApiVersion(baseUrl, headers, signal) {
@@ -300,8 +445,11 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
       return null;
     }
     const acquired = { ...entry, api_version: apiVersion, fingerprint, headers, child: livePoolChildren.get(entry.pid) || null };
+    const idleMs = poolIdleMs(childEnv);
     acquired.last_used_at = Date.now();
-    writePoolRecord(path, { ...entry, api_version: apiVersion, last_used_at: acquired.last_used_at });
+    const leases = [...new Set([...activeLeasePids(entry), process.pid])];
+    writePoolRecord(path, { ...entry, api_version: apiVersion, last_used_at: acquired.last_used_at, idle_ttl_ms: idleMs, lease_pids: leases, version: 3 });
+    ensurePoolWatchdog(childEnv);
     return acquired;
   };
   const reused = await reuse();
@@ -315,7 +463,9 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
       },
       release() {
         const current = readPoolRecord(path);
-        if (current?.pid === reused.pid) writePoolRecord(path, { ...current, last_used_at: Date.now() });
+        if (current?.pid === reused.pid) {
+          writePoolRecord(path, { ...current, last_used_at: Date.now(), lease_pids: activeLeasePids(current, process.pid) });
+        }
       },
     };
   }
@@ -333,6 +483,7 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
   const child = spawn(invocation.command, invocation.buildArgs(serveArgs), {
     cwd, env: serveEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore'], ...invocation.options,
   });
+  const idleMs = poolIdleMs(childEnv);
   const entry = {
     fingerprint,
     pid: child.pid,
@@ -341,7 +492,9 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
     password,
     api_version: null,
     last_used_at: Date.now(),
-    version: 2,
+    idle_ttl_ms: idleMs,
+    lease_pids: [process.pid],
+    version: 3,
   };
   livePoolChildren.set(child.pid, child);
   child.once('exit', () => {
@@ -361,6 +514,7 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
   child.unref();
   entry.api_version = apiVersion;
   writePoolRecord(path, entry);
+  ensurePoolWatchdog(childEnv);
   const acquired = { ...entry, fingerprint, headers, child };
   return {
     ...acquired,
@@ -371,38 +525,53 @@ async function acquireOpenCodeServer({ cliPath, cwd, childEnv, configContent }) 
     },
     release() {
       const current = readPoolRecord(path);
-      if (current?.pid === acquired.pid) writePoolRecord(path, { ...current, last_used_at: Date.now() });
+      if (current?.pid === acquired.pid) {
+        writePoolRecord(path, { ...current, last_used_at: Date.now(), lease_pids: activeLeasePids(current, process.pid) });
+      }
     },
   };
 }
 
-async function reapOpenCodePool(env = process.env) {
-  if (!poolEnabled(env)) return;
+export async function reapOpenCodePool(env = process.env, { nowMs = Date.now(), force = false } = /** @type {Record<string, any>} */ ({})) {
+  const result = { scanned: 0, reaped: 0, removed_stale: 0 };
   const directory = openCodePoolDir(env);
   let names;
-  try { names = readdirSync(directory); } catch { return; }
+  try { names = readdirSync(directory); } catch { return result; }
+  const defaultIdleMs = poolIdleMs(env);
+  let remainingLive = 0;
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
+    if (!name.endsWith('.json') || name === '.watchdog.json') continue;
+    result.scanned += 1;
     const path = join(directory, name);
     const entry = readPoolRecord(path);
-    if (!entry?.pid) { removePoolRecord(path); continue; }
-    const idleMs = Date.now() - Number(entry.last_used_at || 0);
-    if (!isLocalPidAlive(entry.pid)) { removePoolRecord(path); continue; }
-    if (idleMs > Math.max(1000, Number(env.GEMPT_OPENCODE_POOL_IDLE_MS) || 300000)) {
-      stopPoolServer(entry, path);
-      await new Promise((resolveStop) => {
-        let done = false;
-        const finish = () => { if (!done) { done = true; resolveStop(undefined); } };
-        const timer = setTimeout(finish, 1000);
-        childAlive(entry.pid, () => { clearTimeout(timer); finish(); });
-      });
+    if (!entry?.pid) {
+      removePoolRecord(path);
+      result.removed_stale += 1;
+      continue;
+    }
+    if (!isLocalPidAlive(entry.pid)) {
+      removePoolRecord(path);
+      result.removed_stale += 1;
+      continue;
+    }
+    const leases = activeLeasePids(entry);
+    const ttlMs = Math.max(1000, Number(entry.idle_ttl_ms) || defaultIdleMs);
+    const idleMs = nowMs - Number(entry.last_used_at || 0);
+    if (force || (leases.length === 0 && idleMs >= ttlMs)) {
+      await terminatePoolPidAsync(entry.pid);
+      if (readPoolRecord(path)?.pid === entry.pid) removePoolRecord(path);
+      result.reaped += 1;
+    } else {
+      remainingLive += 1;
     }
   }
-}
-
-function childAlive(pid, callback) {
-  const timer = setInterval(() => { if (!isLocalPidAlive(pid)) { clearInterval(timer); callback(); } }, 50);
-  timer.unref();
+  if (remainingLive === 0) {
+    const wdFile = poolWatchdogPath(env);
+    const wd = readPoolRecord(wdFile);
+    if (wd?.pid && isLocalPidAlive(wd.pid)) await terminatePoolPidAsync(wd.pid, 300);
+    removePoolRecord(wdFile);
+  }
+  return result;
 }
 
 const reaperTimers = new Set();
@@ -414,23 +583,49 @@ function schedulePoolReaper(env) {
   if (reaperTimers.size === 1) process.once('exit', () => { for (const entry of reaperTimers) clearInterval(entry); });
 }
 
-export async function closeOpenCodePool({ all = false, env = process.env } = {}) {
+export async function closeOpenCodePool({ all = false, env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const directory = openCodePoolDir(env);
-  let names;
-  try { names = await (await import('node:fs/promises')).readdir(directory); } catch { return; }
+  const killedPids = new Set();
+  let names = [];
+  try { names = await (await import('node:fs/promises')).readdir(directory); } catch {}
+  let remainingLive = 0;
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
+    if (!name.endsWith('.json') || name === '.watchdog.json') continue;
     const path = join(directory, name);
     const entry = readPoolRecord(path);
-    if (!entry?.pid || (!all && entry.owner_pid !== process.pid)) continue;
-    stopPoolServer(entry, path);
+    if (!entry?.pid) { removePoolRecord(path); continue; }
+    if (!all && entry.owner_pid !== process.pid) {
+      if (isLocalPidAlive(entry.pid)) remainingLive += 1;
+      continue;
+    }
+    killedPids.add(entry.pid);
+    await terminatePoolPidAsync(entry.pid);
+    if (readPoolRecord(path)?.pid === entry.pid) removePoolRecord(path);
+  }
+  if (all) {
+    for (const [pid] of [...livePoolChildren.entries()]) {
+      if (killedPids.has(pid)) continue;
+      await terminatePoolPidAsync(pid);
+      livePoolChildren.delete(pid);
+    }
+  }
+  if (all || remainingLive === 0) {
+    const wdFile = poolWatchdogPath(env);
+    const wd = readPoolRecord(wdFile);
+    if (wd?.pid && isLocalPidAlive(wd.pid)) await terminatePoolPidAsync(wd.pid, 300);
+    removePoolRecord(wdFile);
   }
 }
 
 export async function openCodePoolDiagnostics(env = process.env) {
   const directory = openCodePoolDir(env);
   let entries = [];
-  try { entries = readdirSync(directory).filter((name) => name.endsWith('.json')).map((name) => readPoolRecord(join(directory, name))).filter(Boolean); } catch {}
+  try {
+    entries = readdirSync(directory)
+      .filter((name) => name.endsWith('.json') && name !== '.watchdog.json')
+      .map((name) => readPoolRecord(join(directory, name)))
+      .filter(Boolean);
+  } catch {}
   return entries;
 }
 
@@ -710,6 +905,18 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
 
 
   const abortController = new AbortController();
+  let activeSessionId = '';
+  journal.setGuardHandler?.((err) => {
+    if (activeSessionId && baseUrl) {
+      const abortUrl = apiVersion === 'v2'
+        ? `${baseUrl}/api/session/${encodeURIComponent(activeSessionId)}/interrupt`
+        : `${baseUrl}/session/${encodeURIComponent(activeSessionId)}/abort`;
+      void requestOpenCode(abortUrl, { method: 'POST', headers, signal: AbortSignal.timeout(2000) })
+        .then((res) => res?.body?.cancel?.())
+        .catch(() => {});
+    }
+    abortController.abort(err);
+  });
   const timeoutTimer = scheduleTimeout(() => {
     abortController.abort(new Error(`OpenCode turn timed out after ${ctx.timeoutSec}s.`));
   }, ctx.timeoutSec);
@@ -820,6 +1027,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
     }
 
     journal.record.server_url = baseUrl;
+    activeSessionId = ocSessionId;
     // OpenCode sorts native IDs by a six-byte timestamp/sequence prefix.
     const prefix = BigInt.asUintN(48, BigInt(Date.now()) << 12n).toString(16).padStart(12, '0');
     const messageId = 'msg_' + prefix + randomBytes(7).toString('hex');
@@ -1005,6 +1213,11 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
       abortController.signal.removeEventListener('abort', onAbort);
     }
   } catch (err) {
+    const guardErr = journal.getGuardError?.();
+    if (guardErr) {
+      journal.finish('interrupted', guardErr.message);
+      throw guardErr;
+    }
     if (err instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
       journal.finish('interrupted', 'OpenCode turn interrupted.');
       throw new TurnInterrupted('OpenCode turn interrupted.');
@@ -1020,6 +1233,7 @@ async function runViaServe({ cliPath, ctx, journal, childEnv, configContent }) {
     journal.finish('failed', String(err?.message || err));
     throw err;
   } finally {
+    journal.setGuardHandler?.(null);
     timeoutTimer?.();
     if (pooledPidWatch) clearInterval(pooledPidWatch);
     watchedChild?.off('exit', onServerExit);
@@ -1064,6 +1278,9 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
     ...invocation.options,
   });
   journal.setRunnerPid(child.pid);
+  journal.setGuardHandler?.(() => {
+    terminateProcessTree(child);
+  });
 
   let timedOut = false;
   let stderr = '';
@@ -1125,10 +1342,16 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
     });
     child.once('close', (code, signal) => resolveExit({ code, signal }));
   }).finally(() => {
+    journal.setGuardHandler?.(null);
     timer?.();
   });
   await rlClosed;
 
+  const guardErr = journal.getGuardError?.();
+  if (guardErr) {
+    journal.finish('interrupted', guardErr.message);
+    throw guardErr;
+  }
   if (isRunInterruptRequested(journal.directory)) {
     journal.finish('interrupted', 'OpenCode turn interrupted.');
     throw new TurnInterrupted('OpenCode turn interrupted.');
@@ -1236,6 +1459,8 @@ export const opencodeRunner = {
       timeoutSec: ctx.timeoutSec ?? null,
       threadId: ctx.nativeFork?.id ? null : ctx.runnerSessionId || ctx.threadId,
       onIdentity: ctx.onIdentity,
+      limits: ctx.limits,
+      maxFreshTokens: ctx.maxFreshTokens,
     });
 
     const configContent = buildOpenCodeConfigContent({

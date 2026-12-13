@@ -35,6 +35,7 @@ export async function runRpcTurn(options) {
     return await withTransportRetry(async (attempt) => {
       if (attempt > 0) {
         const previous = active.journal;
+        previous.dispose?.();
         active = {
           ...active,
           journal: createRunJournal({
@@ -47,13 +48,16 @@ export async function runRpcTurn(options) {
             threadId: previous.getThreadId(),
             turnId: previous.getTurnId(),
             onIdentity: active.ctx.onIdentity,
+            limits: active.ctx.limits,
+            maxFreshTokens: active.ctx.maxFreshTokens,
           }),
         };
       }
       return runRpcAttempt(active);
     }, { signal: options.ctx.signal });
   } catch (error) {
-    if (!(error instanceof TurnInterrupted) && !isRunInterruptRequested(active.journal.directory)) {
+    const isGuardError = error?.code === 'RUN_STALLED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
+    if (!(error instanceof TurnInterrupted) && !isGuardError && !isRunInterruptRequested(active.journal.directory)) {
       active.journal.finish('failed', error.message);
     }
     throw error;
@@ -283,6 +287,11 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
   });
   const child = duplex.child;
   journal.setRunnerPid(child.pid);
+  journal.setGuardHandler?.((err) => {
+    try { send('abort').catch(() => {}); } catch {}
+    duplex.rejectPending(err);
+    finishTerminal(err);
+  });
 
   try {
     server = createServer(async (req, res) => {
@@ -320,7 +329,13 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     const controlUrl = `http://127.0.0.1:${server.address().port}`;
     journal.setIdentity(null, null, { control_url: controlUrl, control_token: token });
 
-    startupTimer = duplex.armTimeout('startup', () => finishTerminal(new Error(`${runnerLabel} RPC startup timed out.`)), 5000);
+    const configuredStartupSec = Number(ctx.startupTimeoutSec ?? ctx.env?.GEMPT_RPC_STARTUP_SEC);
+    const startupTimeoutSec = Number.isFinite(configuredStartupSec) && configuredStartupSec > 0 ? configuredStartupSec : 5;
+    startupTimer = duplex.armTimeout('startup', () => {
+      const err = new Error(`${runnerLabel} RPC startup timed out.`);
+      duplex.rejectPending(err);
+      finishTerminal(err);
+    }, startupTimeoutSec);
     const state = await send('get_state');
     startupTimer?.();
     const stateSid = state.sessionId || state.session_id;
@@ -338,10 +353,14 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     }
     turnTimer = duplex.armTimeout('turn', () => {
       timedOut = true;
+      const err = new Error(`${runnerLabel} turn timed out after ${ctx.timeoutSec}s.`);
       send('abort').catch(() => {});
-      finishTerminal(new Error(`${runnerLabel} turn timed out after ${ctx.timeoutSec}s.`));
+      duplex.rejectPending(err);
+      finishTerminal(err);
     }, ctx.timeoutSec ?? null);
     await terminalPromise;
+    const guardError = journal.getGuardError?.();
+    if (guardError) throw guardError;
     if (isRunInterruptRequested(journal.directory)) throw new TurnInterrupted(`${runnerLabel} turn interrupted.`);
     if (timedOut) throw new Error(`${runnerLabel} turn timed out after ${ctx.timeoutSec}s.`);
     if (failure) throw failure;
@@ -366,17 +385,24 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     journal.finish('completed');
     return { fallback: false, result };
   } catch (error) {
-    duplex.rejectPending(error);
-    if (!promptSent) return { fallback: true };
+    const guardErr = journal.getGuardError?.();
+    const effectiveError = guardErr || error;
+    duplex.rejectPending(effectiveError);
+    if (!promptSent && !guardErr) return { fallback: true };
     if (stderr.trim()) journal.recordStderr(stderr);
-    if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
+    if (effectiveError?.code === 'RUN_STALLED' || effectiveError?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED') {
+      journal.finish('interrupted', effectiveError.message);
+      throw effectiveError;
+    }
+    if (effectiveError instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
       journal.finish('interrupted', `${runnerLabel} turn interrupted.`);
       throw new TurnInterrupted(`${runnerLabel} turn interrupted.`);
     }
-    if (isTransientTransportError(error)) throw error;
-    journal.finish('failed', error.message);
-    throw error;
+    if (isTransientTransportError(effectiveError)) throw effectiveError;
+    journal.finish('failed', effectiveError.message);
+    throw effectiveError;
   } finally {
+    journal.setGuardHandler?.(null);
     startupTimer?.();
     turnTimer?.();
     await closeServer();

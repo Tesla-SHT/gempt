@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hookStatePath, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { listActiveRunRecords, listRecentSourceCwds, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
+import { getRunner } from './runners/registry.mjs';
+import { reapOpenCodePool } from './runners/opencode.mjs';
 import { saveRun } from './runs-io.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
@@ -31,14 +33,32 @@ function heartbeatMs(record, stat) {
     .map(timestampMs).find(Number.isFinite);
 }
 
-function isRemoteRun(record) {
+export function isRemoteRun(record, options = /** @type {Record<string, any>} */ ({})) {
   const source = String(record.source || '').toLowerCase();
   const transport = String(record.transport || '').toLowerCase();
-  const turnId = record.turn_id || record.progress?.turn_id;
-  const threadId = record.codex_thread_id || record.thread_id || record.progress?.thread_id;
-  return Boolean(record.remote_turn_unconfirmed || record.remote === true || record.ssh === true
+  if (Boolean(record.remote_turn_unconfirmed || record.remote === true || record.ssh === true
     || record.remote_host || record.ssh_host || record.runner_meta?.remote === true || record.runner_meta?.ssh === true
-    || ['remote', 'ssh'].includes(source) || ['remote', 'ssh'].includes(transport) || turnId || threadId);
+    || ['remote', 'ssh'].includes(source) || ['remote', 'ssh'].includes(transport))) {
+    return true;
+  }
+  const cli = String(record.cli || '').trim().toLowerCase();
+  if (!cli) return false;
+  const runner = getRunner(cli);
+  if (!runner?.capabilities?.reconcile || record.runtime_capabilities?.reconcile === false) return false;
+  const checkAlive = options.isAlive || isPidAlive;
+  if (cli === 'opencode') {
+    if (!runner.canReconcile?.(record)) return false;
+    const localServerPid = record.runner_meta?.server_pool_pid || record.runner_pid;
+    if (Number.isSafeInteger(localServerPid) && localServerPid > 0) return checkAlive(localServerPid);
+    return true;
+  }
+  if (cli === 'codex') {
+    if (transport !== 'app-server') return false;
+    const turnId = record.turn_id || record.progress?.turn_id;
+    const threadId = record.codex_thread_id || record.thread_id || record.progress?.thread_id || record.native_session_id;
+    return Boolean(threadId && turnId);
+  }
+  return Boolean(runner.canReconcile?.(record));
 }
 
 function deadReason(record, stat, options) {
@@ -64,13 +84,13 @@ function releaseInspectReservation(record, sessionsDir) {
 
 async function releaseWorkerStatus(record, options) {
   releaseInspectReservation(record, options.sessionsDir);
-  if (!record.swarm_id || !record.swarm_agent || record.implicit_swarm_worker) return;
+  if (!record.swarm_id || !record.swarm_agent) return;
   const { onWorkerTurnFinished } = await import('./swarm-engine.mjs');
   const file = join(options.sessionsDir, 'runs', record.run_id, 'state.json');
   await onWorkerTurnFinished({
     swarmId: record.swarm_id, swarmAgent: record.swarm_agent, runId: record.run_id,
     sessionId: record.session_id, startedAt: record.started_at, outcome: record,
-    result: record.result, error: REAP_ERROR, recovered: true,
+    result: record.result, error: record.error || REAP_ERROR, recovered: true,
     sessionsDir: options.sessionsDir, configPath: record.config_path || options.configPath, env: options.env,
     beforeDelivery(boardStats) {
       if (!record.run_id) return;
@@ -78,6 +98,55 @@ async function releaseWorkerStatus(record, options) {
       if (latest) saveRun(file, { ...latest, ...boardStats }, { sessionsDir: options.sessionsDir });
     },
   });
+}
+
+async function sweepOrphanedWorkingRoster({ sessionsDir, configPath, env }) {
+  try {
+    const { openSwarmDb, resolveSwarmDbPath } = await import('./swarm-bus.mjs');
+    const dbPath = resolveSwarmDbPath(sessionsDir);
+    if (!existsSync(dbPath)) return 0;
+    const db = await openSwarmDb(sessionsDir);
+    let workingRows = [];
+    try {
+      workingRows = db.all(
+        "SELECT swarm_id, name, run_id, session_id, updated_at FROM roster WHERE state = 'working' AND name != 'coordinator' AND run_id IS NOT NULL",
+      );
+    } finally {
+      db.close();
+    }
+    if (!workingRows.length) return 0;
+    const { onWorkerTurnFinished } = await import('./swarm-engine.mjs');
+    let reconciled = 0;
+    for (const row of workingRows) {
+      const file = join(sessionsDir, 'runs', row.run_id, 'state.json');
+      const runRecord = readJsonSafe(file);
+      if (runRecord && (ACTIVE_STATES.has(runRecord.state) || runRecord.remote_turn_unconfirmed)) continue;
+      const outcome = runRecord || {
+        run_id: row.run_id,
+        session_id: row.session_id,
+        state: 'failed',
+        error: REAP_ERROR,
+      };
+      await onWorkerTurnFinished({
+        swarmId: row.swarm_id,
+        swarmAgent: row.name,
+        runId: row.run_id,
+        sessionId: outcome.session_id || row.session_id,
+        startedAt: outcome.started_at || row.updated_at,
+        outcome,
+        result: outcome.result,
+        error: outcome.error || REAP_ERROR,
+        recovered: true,
+        sessionsDir,
+        configPath: outcome.config_path || configPath,
+        env,
+      });
+      reconciled += 1;
+    }
+    return reconciled;
+  } catch {
+    return 0;
+  }
 }
 
 const lastSweep = new Map();
@@ -132,8 +201,18 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
   const settings = { sessionsDir, nowMs, maxHeartbeatAgeMs, isAlive: options.isAlive || isPidAlive,
     configPath: options.configPath, env: options.env || process.env };
   const result = { scanned: 0, reaped: [], dead_local_runs: [], skipped_remote: 0, errors: [] };
+  const maybeReapOpenCode = async () => {
+    if (options.reapOpenCode === false) return;
+    try {
+      const oc = await reapOpenCodePool(settings.env, { nowMs: settings.nowMs });
+      if (oc.reaped > 0) result.opencode_servers_reaped = oc.reaped;
+    } catch { /* Best effort OpenCode pool cleanup. */ }
+  };
   const runsDir = join(sessionsDir, 'runs');
-  if (!statSync(runsDir, { throwIfNoEntry: false })) return result;
+  if (!statSync(runsDir, { throwIfNoEntry: false })) {
+    await maybeReapOpenCode();
+    return result;
+  }
   const sources = new Set();
   const processCandidate = async (runId) => {
     const directory = join(runsDir, runId);
@@ -144,7 +223,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
       if (typeof record.source_cwd === 'string' && record.source_cwd) sources.add(record.source_cwd);
       if (!ACTIVE_STATES.has(record.state)) return;
       result.scanned++;
-      if (!settings.includeRemote && isRemoteRun(record)) {
+      if (!settings.includeRemote && isRemoteRun(record, settings)) {
         result.skipped_remote++;
         return;
       }
@@ -152,7 +231,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
       const reaped = withLockSync(join(directory, 'reconcile.lock'), () => {
         const latest = JSON.parse(readFileSync(file, 'utf8'));
         if (!ACTIVE_STATES.has(latest.state)) return null;
-        if (!settings.includeRemote && isRemoteRun(latest)) return null;
+        if (!settings.includeRemote && isRemoteRun(latest, settings)) return null;
         const latestStat = statSync(file);
         if (!deadReason(latest, latestStat, settings)) return null;
         const finishedAt = new Date(nowMs).toISOString();
@@ -170,7 +249,6 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
       });
       if (!reaped) return;
       result.reaped.push(reaped);
-      await releaseWorkerStatus(reaped, settings);
     } catch (error) {
       if (error.code === 'ENOENT') return;
       result.errors.push({ run_id: runId, error: error.message });
@@ -195,9 +273,19 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
       await processCandidate(entry.name);
     }
   }
+  for (const reaped of result.reaped) {
+    try {
+      await releaseWorkerStatus(reaped, settings);
+    } catch (error) {
+      result.errors.push({ run_id: reaped.run_id, error: error.message });
+    }
+  }
   await sweepWorktreeMetadata(sources, settings);
+  const orphanedWorkingReaped = await sweepOrphanedWorkingRoster(settings);
+  if (orphanedWorkingReaped > 0) result.orphaned_working_reaped = orphanedWorkingReaped;
   const staleWaitingReaped = await sweepStaleWaitingRoster(settings);
   if (staleWaitingReaped > 0) result.stale_waiting_reaped = staleWaitingReaped;
+  await maybeReapOpenCode();
   result.dead_local_runs = result.reaped.map(({ run_id, state, error, finished_at }) =>
     ({ run_id, state, error, finished_at }));
   return result;

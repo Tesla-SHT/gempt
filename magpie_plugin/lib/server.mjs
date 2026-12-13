@@ -1,6 +1,8 @@
 import { startSwarmMonitor } from '../../core/swarm-monitor.mjs';
 import { routeBoardDeliveries } from '../../core/swarm-engine.mjs';
 import { shutdownExecPool, warmExecPool } from '../../core/exec-pool.mjs';
+import { reapDeadLocalRuns } from '../../core/reaper.mjs';
+import { closeRunStoreCache } from '../../core/run-store.mjs';
 /**
  * Local HTTP page service for the GemPT Magpie Page Plugin.
  *
@@ -121,11 +123,13 @@ export async function startServer({
   probeTimeoutMs = 2000,
   manageAppServer,
   appServerOptions,
+  reaperIntervalMs,
 } = {}) {
   const KEY = randomBytes(24).toString('base64url');
   const IPC_TOKEN = randomBytes(24).toString('base64url');
   const proxyToken = loadOrCreateProxyToken(configPath);
-  const threadCacheKeys = createThreadCacheKeys({ sessionsDir: resolveSessionsDir(sessionsDir) });
+  const resolvedSessionsDir = resolveSessionsDir(sessionsDir);
+  const threadCacheKeys = createThreadCacheKeys({ sessionsDir: resolvedSessionsDir });
   let proxyTarget = resolveProxyTarget(readJsonSafe(resolveConfigPath(configPath)) || {});
   const INSTANCE_ID = randomBytes(16).toString('hex');
   const resolvedConfigDir = dirname(resolveConfigPath(configPath));
@@ -496,9 +500,31 @@ export async function startServer({
   });
 
   let stopMonitor;
+  let warmTelemetry = null;
+  let reaperTimer = null;
+  let activeReap = null;
+  const configuredReaperMs = Number(reaperIntervalMs ?? process.env.GEMPT_REAPER_INTERVAL_MS);
+  const effectiveReaperMs = Number.isFinite(configuredReaperMs) ? configuredReaperMs : 60_000;
+  const runPeriodicReap = () => {
+    if (closed || activeReap) return;
+    const env = appServerOptions?.env || process.env;
+    activeReap = (async () => {
+      try {
+        return await reapDeadLocalRuns({ sessionsDir: resolvedSessionsDir, configPath, env });
+      } catch {
+        return null;
+      } finally {
+        activeReap = null;
+      }
+    })();
+  };
   const startManager = () => {
-    stopMonitor ??= startSwarmMonitor({ sessionsDir: resolveSessionsDir(sessionsDir),
+    stopMonitor ??= startSwarmMonitor({ sessionsDir: resolvedSessionsDir,
       dispatchAlert: (id) => routeBoardDeliveries(id, pageOptions()) });
+    if (!reaperTimer && effectiveReaperMs > 0) {
+      reaperTimer = setInterval(runPeriodicReap, effectiveReaperMs);
+      reaperTimer.unref?.();
+    }
     if (manageAppServer ?? target !== 0) {
       appServer = createAppServerManager({ configPath, sessionsDir, ...appServerOptions,
         proxyBaseUrl: `http://127.0.0.1:${actualPort}${PROXY_PATH}`, proxyToken,
@@ -511,7 +537,7 @@ export async function startServer({
   };
   const result = (listening, reused) => {
     if (listening) startManager();
-    if (listening) warmPageTelemetry(pageOptions());
+    if (listening) warmTelemetry = warmPageTelemetry(pageOptions());
     return {
       port: actualPort,
       get listening() { return server.listening; },
@@ -521,6 +547,10 @@ export async function startServer({
       async close() {
         closed = true;
         stopMonitor?.();
+        if (reaperTimer) {
+          clearInterval(reaperTimer);
+          reaperTimer = null;
+        }
         if (takeoverTimer) {
           clearTimeout(takeoverTimer);
           takeoverTimer = null;
@@ -538,6 +568,8 @@ export async function startServer({
         shutdownExecPool();
         await Promise.all([
           appServer?.stop(),
+          warmTelemetry?.cancel(),
+          activeReap,
           new Promise((done) => {
             if (!server.listening) return done();
             server.close(done);
@@ -545,6 +577,7 @@ export async function startServer({
             server.closeAllConnections?.();
           }),
         ]);
+        closeRunStoreCache(resolvedSessionsDir);
       },
     };
   };
@@ -563,7 +596,7 @@ export async function startServer({
         try {
           if (await bindOnce(p)) {
             startManager();
-            warmPageTelemetry(pageOptions());
+            warmTelemetry = warmPageTelemetry(pageOptions());
             console.log(`[gempt-magpie-plugin] took over port ${p} (build ${BUILD_ID})`);
             return;
           }

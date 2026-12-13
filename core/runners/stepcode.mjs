@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'no
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { buildRunnerBaseEnv, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
+import { buildRunnerBaseEnv, cliSupportsFlag, findExecutable, isExecutableFile, resolveExecutableInvocation, terminateProcessTree } from './detect.mjs';
 import { createRunJournal, extractTextOutput, getBoardMcpSpec, TurnInterrupted, isRunInterruptRequested } from './journal.mjs';
 import { interruptRpcRun, runRpcTurn, steerRpcRun, supportsRpcMode } from './pi-rpc.mjs';
 import { withTransportRetry } from './retry.mjs';
@@ -40,6 +40,36 @@ function writeStepConfig(stepHome, spec, sandbox = 'workspace-write') {
   writeFileSync(join(configDir, 'config.toml'), lines.join('\n'), { mode: 0o600 });
 }
 
+export function resolveStepSessionStoreDir({ sessionsDir = '', previousRunDir = '' } = /** @type {Record<string, any>} */ ({})) {
+  const cleanSessions = String(sessionsDir || '').trim();
+  if (cleanSessions) return join(cleanSessions, 'step-home', '.stepcode', 'agent', 'sessions');
+  const cleanPrev = String(previousRunDir || '').trim();
+  if (cleanPrev) return join(cleanPrev, 'step-home', '.stepcode', 'agent', 'sessions');
+  return '';
+}
+
+function linkSharedStepSessions(stepHome, sharedSessionsDir, platform = process.platform) {
+  if (!sharedSessionsDir) return;
+  mkdirSync(sharedSessionsDir, { recursive: true, mode: 0o700 });
+  const agentDir = join(stepHome, '.stepcode', 'agent');
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  const linkPath = join(agentDir, 'sessions');
+  if (lstatSync(linkPath, { throwIfNoEntry: false })) return;
+  try {
+    symlinkSync(sharedSessionsDir, linkPath, platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+  }
+}
+
+function safeUserHomedir() {
+  try {
+    return userInfo().homedir || homedir();
+  } catch {
+    return homedir();
+  }
+}
+
 export function buildStepChildEnv({
   env = process.env,
   stepHome,
@@ -51,7 +81,7 @@ export function buildStepChildEnv({
   configPath = '',
   sandbox = 'workspace-write',
   platform = process.platform,
-  realHome = userInfo().homedir,
+  realHome = safeUserHomedir(),
 } = /** @type {Record<string, any>} */ ({})) {
   const preset = sandbox === 'read-only' ? 'ask' : sandbox === 'danger-full-access' ? 'full-access' : 'approve-for-me';
   const extra = {
@@ -68,6 +98,16 @@ export function buildStepChildEnv({
     ['XDG_CONFIG_HOME', join(realHome, '.config')],
   ]) {
     if (!String(env[key] || '').trim() && existsSync(candidate)) extra[key] = candidate;
+  }
+  const realCacheHome = String(env.XDG_CACHE_HOME || '').trim() || join(realHome, '.cache');
+  for (const [key, fallback] of [
+    ['XDG_CACHE_HOME', realCacheHome],
+    ['UV_CACHE_DIR', join(realCacheHome, 'uv')],
+    ['PIP_CACHE_DIR', join(realCacheHome, 'pip')],
+    ['NPM_CONFIG_CACHE', join(realHome, '.npm')],
+    ['CUDA_CACHE_PATH', join(realHome, '.nv', 'ComputeCache')],
+  ]) {
+    if (!String(env[key] || '').trim()) extra[key] = fallback;
   }
   const realSsh = join(realHome, '.ssh');
   const stepSsh = join(stepHome, '.ssh');
@@ -94,6 +134,7 @@ async function runJsonTurn(options) {
     return await withTransportRetry(async (attempt) => {
       if (attempt > 0) {
         const previous = active.journal;
+        previous.dispose?.();
         active = {
           ...active,
           journal: createRunJournal({
@@ -106,13 +147,16 @@ async function runJsonTurn(options) {
             threadId: previous.getThreadId(),
             turnId: previous.getTurnId(),
             onIdentity: active.ctx.onIdentity,
+            limits: active.ctx.limits,
+            maxFreshTokens: active.ctx.maxFreshTokens,
           }),
         };
       }
       return runJsonAttempt(active);
     }, { signal: active.ctx.signal });
   } catch (error) {
-    if (!(error instanceof TurnInterrupted) && !isRunInterruptRequested(active.journal.directory)) {
+    const isGuardError = error?.code === 'RUN_STALLED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
+    if (!(error instanceof TurnInterrupted) && !isGuardError && !isRunInterruptRequested(active.journal.directory)) {
       active.journal.finish('failed', error.message);
     }
     throw error;
@@ -130,6 +174,9 @@ async function runJsonAttempt({ runner, ctx, journal, childEnv, args, fork, boar
     ...invocation.options,
   });
   journal.setRunnerPid(child.pid);
+  journal.setGuardHandler?.(() => {
+    terminateProcessTree(child);
+  });
   let timedOut = false;
   let stderr = '';
   let error = '';
@@ -194,8 +241,17 @@ async function runJsonAttempt({ runner, ctx, journal, childEnv, args, fork, boar
   const exit = await new Promise((resolve, reject) => {
     child.once('error', (cause) => { rl.close(); reject(cause); });
     child.once('close', (code, signal) => resolve({ code, signal }));
-  }).finally(() => timer?.());
+  }).finally(() => {
+    journal.setGuardHandler?.(null);
+    timer?.();
+  });
   await closed;
+  const guardErr = journal.getGuardError?.();
+  if (guardErr) {
+    if (stderr.trim()) journal.recordStderr(stderr);
+    journal.finish('interrupted', guardErr.message);
+    throw guardErr;
+  }
   if (isRunInterruptRequested(journal.directory)) {
     if (stderr.trim()) journal.recordStderr(stderr);
     journal.finish('interrupted', 'Step turn interrupted.');
@@ -294,6 +350,8 @@ export const stepcodeRunner = {
       timeoutSec: ctx.timeoutSec ?? null,
       threadId: ctx.nativeFork?.id ? null : ctx.runnerSessionId || ctx.threadId,
       onIdentity: ctx.onIdentity,
+      limits: ctx.limits,
+      maxFreshTokens: ctx.maxFreshTokens,
     });
     const cleanGateway = String(ctx.gatewayUrl || '').replace(/\/+$/, '');
     const token = String(ctx.apiKey || '').trim() || 'gempt-local';
@@ -301,6 +359,8 @@ export const stepcodeRunner = {
     const stepHome = join(journal.directory, 'step-home');
     mkdirSync(stepHome, { recursive: true, mode: 0o700 });
     writeStepConfig(stepHome, boardSpec, sandbox);
+    const sharedSessionsDir = resolveStepSessionStoreDir({ sessionsDir: ctx.sessionsDir, previousRunDir: ctx.previousRunDir });
+    linkSharedStepSessions(stepHome, sharedSessionsDir);
     const childEnv = buildStepChildEnv({
       env,
       stepHome,
@@ -321,6 +381,8 @@ export const stepcodeRunner = {
       '--non-interactive-approval', sandbox === 'read-only' ? 'deny' : 'allow',
       ...(sandbox === 'read-only' ? ['--tools', 'read,grep,find,ls'] : []),
       ...(EFFORT_LEVELS.includes(level) ? ['--thinking', level] : []),
+      ...(sharedSessionsDir && cliSupportsFlag(ctx.cliPath, /--session-dir\b/, [], { cwd: ctx.cwd, env })
+        ? ['--session-dir', sharedSessionsDir] : []),
       '--no-update-check',
       '--no-approve',
     ];
