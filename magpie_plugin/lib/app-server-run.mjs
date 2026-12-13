@@ -16,7 +16,7 @@ import { readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 export { TurnInterrupted };
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
-  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, sandboxUpgraded, interruptConfirmMs = 3000,
+  effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens, sandboxUpgraded, interruptConfirmMs = 3000,
   sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
@@ -76,6 +76,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   const checkAcl = commandAclMonitor(state);
   let aclError;
   let aclInterrupt;
+  let budgetError;
+  let budgetInterrupt;
   if (state.gateway_url?.replace(/\/+$/, '') !== gatewayUrl) {
     throw new Error('共享 codex app-server 的 Magpie 网关与 GemPT 配置不一致。');
   }
@@ -244,6 +246,25 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       }
       usage.cache_hit_ratio = cacheHitRatio(usage);
       extra.runUsage = usage;
+      const freshIn = Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0));
+      if (!terminal && !budgetError && Number.isFinite(maxFreshTokens) && maxFreshTokens > 0 && freshIn >= maxFreshTokens) {
+        const activeTurnId = eventTurn || progress.turn_id || observedTurnId;
+        record.budget_guard = {
+          triggered: true,
+          limit_fresh_tokens: maxFreshTokens,
+          observed_fresh_tokens: freshIn,
+          triggered_at: new Date().toISOString(),
+        };
+        budgetError = Object.assign(
+          new Error(`Run exceeded fresh-token budget (${freshIn} >= ${maxFreshTokens}); interrupted cleanly to protect quota. Resume or fork from this checkpoint if more work is needed.`),
+          { code: 'FRESH_TOKEN_BUDGET_EXCEEDED', budget_guard: record.budget_guard },
+        );
+        save(true);
+        if (eventThread && activeTurnId) {
+          budgetInterrupt = interruptAndConfirm(client, { threadId: eventThread, turnId: activeTurnId });
+        }
+        fail(budgetError);
+      }
     }
     appendFileSync(join(directory, 'events.jsonl'), JSON.stringify({ method, params, id, ...extra }) + '\n');
     if (id !== undefined) {
@@ -514,7 +535,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         notifyTerminal(turn);
         return finishTurn(turn);
       } catch (err) {
-        if (aclError || err.details?.code || terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
+        if (aclError || budgetError || err.details?.code || terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
         recoveryError = err;
         client?.close();
       }
@@ -537,8 +558,13 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (acceptTurn && err.rpcError && !turnId) throw err;
     let noActiveTurn = false;
     if (aclInterrupt) await aclInterrupt;
+    else if (budgetInterrupt) await budgetInterrupt;
     else if (!terminal && turnId && !err.transportLost) {
       noActiveTurn = await interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
+    }
+    if (budgetError) {
+      save(true);
+      throw budgetError;
     }
     if (aclError) {
       const confirmed = terminalTurn(terminal);

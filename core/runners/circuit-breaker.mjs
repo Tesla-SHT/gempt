@@ -1,7 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 const STATES = new Set(['closed', 'open', 'half-open']);
+export const DEFAULT_QUOTA_COOLDOWN_MS = 5 * 60_000;
+const QUOTA_ERROR_RE = /usage limit|rate[_\s-]?limit|too many requests|insufficient_quota|quota[_\s-]?(?:exceeded|exhausted|limit)|upgrade to pro|\b429\b/i;
 
 function normalizeKey(key) {
   if (key && typeof key === 'object') key = key.key ?? key.cli ?? key.runner ?? key.id;
@@ -15,6 +18,8 @@ function emptyEntry() {
     openedAt: null,
     lastFailureAt: null,
     lastError: null,
+    cooldownMs: null,
+    reason: null,
   };
 }
 
@@ -22,6 +27,13 @@ function errorMessage(error) {
   if (error == null) return null;
   if (typeof error === 'string') return error;
   return String(error.message || error);
+}
+
+export function isQuotaLimitError(error) {
+  const msg = errorMessage(error);
+  if (!msg) return false;
+  if (Number(error?.status) === 429) return true;
+  return QUOTA_ERROR_RE.test(msg);
 }
 
 export class CircuitBreaker {
@@ -42,20 +54,36 @@ export class CircuitBreaker {
     this.cooldownMs = cooldownMs;
     this.now = now;
     this.stateFile = stateFile ? resolve(String(stateFile)) : null;
+    this._lastStatSig = null;
     this.entries = new Map();
-    if (this.stateFile) this._load();
+    if (this.stateFile) this._load({ strict: true });
   }
 
-  _load() {
+  _statSig() {
+    if (!this.stateFile) return null;
+    const st = statSync(this.stateFile, { throwIfNoEntry: false });
+    return st ? `${st.mtimeMs}:${st.size}:${st.ino}` : null;
+  }
+
+  _load({ strict = false } = {}) {
+    if (!this.stateFile) return;
     let parsed;
     try {
       parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'));
     } catch (error) {
-      if (error?.code === 'ENOENT') return;
-      throw error;
+      if (error?.code === 'ENOENT') {
+        this._lastStatSig = null;
+        return;
+      }
+      if (strict) throw error;
+      return;
     }
     const entries = parsed?.version === 1 && parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : parsed;
-    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new Error('Invalid circuit breaker state file.');
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      if (strict) throw new Error('Invalid circuit breaker state file.');
+      return;
+    }
+    this.entries.clear();
     for (const [rawKey, value] of Object.entries(entries)) {
       if (!value || !STATES.has(value.state)) continue;
       const entry = {
@@ -66,19 +94,45 @@ export class CircuitBreaker {
         openedAt: Number.isFinite(value.openedAt) ? value.openedAt : null,
         lastFailureAt: Number.isFinite(value.lastFailureAt) ? value.lastFailureAt : null,
         lastError: typeof value.lastError === 'string' ? value.lastError : null,
+        cooldownMs: Number.isFinite(value.cooldownMs) && value.cooldownMs >= 0 ? value.cooldownMs : null,
+        reason: typeof value.reason === 'string' ? value.reason : null,
       };
       this.entries.set(normalizeKey(rawKey), entry);
+    }
+    this._lastStatSig = this._statSig();
+  }
+
+  _reloadIfChanged() {
+    if (!this.stateFile) return;
+    const sig = this._statSig();
+    if (sig !== this._lastStatSig) {
+      if (sig === null) {
+        this.entries.clear();
+        this._lastStatSig = null;
+      } else {
+        this._load({ strict: false });
+      }
     }
   }
 
   _persist() {
     if (!this.stateFile) return;
-    mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
+    const dir = dirname(this.stateFile);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const entries = Object.fromEntries([...this.entries.entries()].map(([key, entry]) => [key, entry]));
-    writeFileSync(this.stateFile, `${JSON.stringify({ version: 1, entries })}\n`, { mode: 0o600 });
+    const tmp = `${this.stateFile}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify({ version: 1, entries })}\n`, { mode: 0o600 });
+      renameSync(tmp, this.stateFile);
+      this._lastStatSig = this._statSig();
+    } catch (error) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   _entry(key) {
+    this._reloadIfChanged();
     const normalized = normalizeKey(key);
     let entry = this.entries.get(normalized);
     if (!entry) {
@@ -88,8 +142,13 @@ export class CircuitBreaker {
     return { normalized, entry };
   }
 
+  _effectiveCooldownMs(entry) {
+    return Number.isFinite(entry.cooldownMs) && entry.cooldownMs >= 0 ? entry.cooldownMs : this.cooldownMs;
+  }
+
   _refresh(entry) {
-    if (entry.state === 'open' && entry.openedAt != null && this.now() - entry.openedAt >= this.cooldownMs) {
+    const cooldown = this._effectiveCooldownMs(entry);
+    if (entry.state === 'open' && entry.openedAt != null && this.now() - entry.openedAt >= cooldown) {
       entry.state = 'half-open';
       this._persist();
     }
@@ -103,22 +162,36 @@ export class CircuitBreaker {
     entry.openedAt = null;
     entry.lastFailureAt = null;
     entry.lastError = null;
+    entry.cooldownMs = null;
+    entry.reason = null;
     this._persist();
     return this.getState(normalized);
   }
 
-  recordFailure(key, error) {
+  recordFailure(key, error, { cooldownMs = null, reason = 'failure', immediate = false } = /** @type {Record<string, any>} */ ({})) {
     const { normalized, entry } = this._entry(key);
     const timestamp = this.now();
     entry.consecutiveFailures += 1;
     entry.lastFailureAt = timestamp;
     entry.lastError = errorMessage(error);
-    if (entry.state === 'half-open' || entry.consecutiveFailures >= this.failureThreshold) {
+    if (immediate || entry.state === 'half-open' || entry.consecutiveFailures >= this.failureThreshold) {
       entry.state = 'open';
       entry.openedAt = timestamp;
+      entry.cooldownMs = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : null;
+      entry.reason = typeof reason === 'string' ? reason : 'failure';
     }
     this._persist();
     return this.getState(normalized);
+  }
+
+  recordQuotaLimit(key, error, { cooldownMs = DEFAULT_QUOTA_COOLDOWN_MS } = /** @type {Record<string, any>} */ ({})) {
+    return this.recordFailure(key, error, { cooldownMs, reason: 'quota_limit', immediate: true });
+  }
+
+  remainingCooldownMs(key) {
+    const { entry } = this._entry(key);
+    if (this._refresh(entry) !== 'open' || entry.openedAt == null) return 0;
+    return Math.max(0, this._effectiveCooldownMs(entry) - (this.now() - entry.openedAt));
   }
 
   isOpen(key) {
@@ -132,6 +205,7 @@ export class CircuitBreaker {
   }
 
   reset(key) {
+    this._reloadIfChanged();
     const deleted = this.entries.delete(normalizeKey(key));
     if (deleted) this._persist();
     return deleted;
@@ -145,9 +219,24 @@ export class CircuitBreaker {
 }
 
 const defaultBreaker = new CircuitBreaker();
+const sharedBreakers = new Map();
 
 export function getDefaultBreaker() {
   return defaultBreaker;
+}
+
+export function getSharedBreaker(sessionsDir, options = /** @type {Record<string, any>} */ ({})) {
+  if (!sessionsDir) return defaultBreaker;
+  const stateFile = resolve(join(String(sessionsDir), 'circuit-breaker.json'));
+  const cached = sharedBreakers.get(stateFile);
+  if (cached) return cached;
+  const breaker = new CircuitBreaker({ ...options, stateFile });
+  sharedBreakers.set(stateFile, breaker);
+  return breaker;
+}
+
+export function modelBreakerKey(modelId) {
+  return `model:${String(modelId || '').trim().toLowerCase()}`;
 }
 
 export function recordSuccess(key) {

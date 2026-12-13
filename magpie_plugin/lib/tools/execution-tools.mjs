@@ -13,8 +13,9 @@ import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
 import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
 import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
 import { executeRunPipeline } from '../../../core/run-pipeline.mjs';
+import { getSharedBreaker, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
 import {
-  CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, getExecSandboxConfig,
+  CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   resolveEffectiveConfig, isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
@@ -499,7 +500,7 @@ export function createExecutionTools({
 
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, { probeTimeoutMs });
 
-        const targetModel = resolved.execModel || resolved.model;
+        let targetModel = resolved.execModel || resolved.model;
         if (!isPairingModelId(targetModel)) {
           throw new Error(`Unsupported exec model '${targetModel}' for tier '${resolved.tier}'.`);
         }
@@ -515,6 +516,34 @@ export function createExecutionTools({
               },
             }
           : runtime.cfg;
+
+        const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
+        let quotaFailover = null;
+        if (!args.model && sharedBreaker.isOpen(modelBreakerKey(targetModel))) {
+          const excluded = resolveExcludedTokens(runtime.cfg);
+          const fallbacks = (resolved.fallbackModels || []).filter((fb) => {
+            const clean = String(fb || '').trim();
+            return clean && clean !== targetModel && isPairingModelId(clean)
+              && !excluded.some((tok) => clean.toLowerCase().includes(tok))
+              && !sharedBreaker.isOpen(modelBreakerKey(clean));
+          });
+          let chosen = null;
+          for (const fb of fallbacks) {
+            const probe = execRunner(requestedCli, fb, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+            if (probe.ok) {
+              chosen = { model: fb, runner: probe };
+              break;
+            }
+          }
+          if (!chosen) {
+            const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(targetModel)) / 1000));
+            const snap = sharedBreaker.snapshot(modelBreakerKey(targetModel));
+            throw new Error(`Model '${targetModel}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Configure fallback_models or wait for cooldown.`);
+          }
+          quotaFailover = { from: targetModel, to: chosen.model, reason: 'quota_cooldown' };
+          targetModel = chosen.model;
+        }
+
         const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
         if (!resolvedRunner.ok) {
           throw new Error(resolvedRunner.error);
@@ -525,6 +554,7 @@ export function createExecutionTools({
         const effort = resolved.effort;
 
         const limits = runtime.cfg?.limits || {};
+        const maxFreshTokens = configuredMaxFreshTokens(limits);
         const { blocks, warnings } = readContextFiles(args?.file_paths, workdir, limits);
 
         const priorTurns = Array.isArray(priorSession?.turns) ? priorSession.turns : [];
@@ -607,15 +637,19 @@ export function createExecutionTools({
           cli: resolvedCli, model: targetModel, ...patch }, { sessionsDir: resolvedSessionsDir });
         recordIdentity({});
         const parentId = source?.native_session_id || source?.id;
+        const nativeForkPrompt = swarmFork?.autoWarmFork && !swarmFork.prompt
+          ? buildExecPrompt({ ...promptFields, isResume: true })
+          : swarmFork?.prompt;
         const nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
           && typeof parentId === 'string' && parentId.trim()
-          ? { id: parentId, prompt: swarmFork.prompt } : null;
+          ? { id: parentId, prompt: nativeForkPrompt } : null;
         const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
           effective_sandbox: effectiveSandbox, effective_effort: effort,
+          ...(quotaFailover ? { quota_failover: quotaFailover } : {}),
           ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
         saveRun(execRunFile, { ...JSON.parse(readFileSync(execRunFile, 'utf8')), ...requestedSettings, cli: resolvedCli,
-          sandbox: effectiveSandbox, network_access: networkAccess });
+          model: targetModel, sandbox: effectiveSandbox, network_access: networkAccess });
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let res;
         try {
@@ -653,6 +687,7 @@ export function createExecutionTools({
             apiKey: runtime.apiKey,
             approvalPolicy: effectiveSandbox === 'danger-full-access' ? runtime.cfg?.codex?.approval_policy || 'never' : 'never',
             timeoutSec,
+            maxFreshTokens,
             sessionsDir: resolvedSessionsDir,
             swarmId: boardId,
             swarmAgent: boardAgent,
@@ -666,7 +701,7 @@ export function createExecutionTools({
               session.sandbox = observedSandbox;
               saveSession(resolvedSessionsDir, session);
             },
-          }), { runId: args.run_id, turnId: () => session.turn_id });
+          }), { runId: args.run_id, turnId: () => session.turn_id, model: targetModel, sessionsDir: resolvedSessionsDir });
         } catch (err) {
           if (!priorSession && !session.codex_thread_id) {
             try { rmSync(sessionPath(resolvedSessionsDir, sessionId), { force: true }); } catch { /* Best effort. */ }
@@ -754,6 +789,9 @@ export function createExecutionTools({
             codex_thread: res.threadId,
             escalated: resolved.escalated ? 'yes' : '',
             auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
+            route: record.session_decision ? `${record.session_decision.action}(${record.session_decision.reason})` : '',
+            cold_resume: record.session_decision?.cold_resume_warning ? 'warn' : '',
+            quota_failover: quotaFailover ? `${quotaFailover.from}->${quotaFailover.to}` : '',
           },
         });
         return {

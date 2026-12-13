@@ -184,6 +184,7 @@ export const codexRunner = {
       onForkMode: ctx.onForkMode,
       gatewayUrl: ctx.gatewayUrl,
       timeoutSec: ctx.timeoutSec,
+      maxFreshTokens: ctx.maxFreshTokens,
       sandboxUpgraded: ctx.sandboxUpgraded,
       sessionsDir: ctx.sessionsDir,
       swarmId: ctx.swarmId,

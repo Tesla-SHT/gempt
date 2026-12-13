@@ -100,8 +100,10 @@ try {
     outcome = { state: 'finished', result };
   }
 } catch (err) {
-  if (!(err instanceof TurnInterrupted) || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
-  outcome = { state: err instanceof TurnInterrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
+  const isBudgetStop = err?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
+  if ((!(err instanceof TurnInterrupted) && !isBudgetStop) || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
+  outcome = { state: (err instanceof TurnInterrupted || isBudgetStop) ? 'interrupted' : 'failed', error: String(err?.message || err),
+    ...(err?.budget_guard ? { budget_guard: err.budget_guard } : {}),
     ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
 } finally { clearInterval(watchParent); }
 

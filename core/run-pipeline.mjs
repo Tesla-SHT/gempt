@@ -1,4 +1,4 @@
-import { recordFailure, recordSuccess } from './runners/circuit-breaker.mjs';
+import { getSharedBreaker, isQuotaLimitError, modelBreakerKey, recordFailure, recordSuccess } from './runners/circuit-breaker.mjs';
 import { TurnInterrupted } from './runners/journal.mjs';
 
 const recordedOutcomes = new Set();
@@ -10,12 +10,12 @@ function runnerKey(runnerId) {
 
 export function isInterruptedError(error) {
   return error instanceof TurnInterrupted || error?.name === 'TurnInterrupted'
-    || error?.code === 'TURN_INTERRUPTED';
+    || error?.code === 'TURN_INTERRUPTED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
 }
 
 export function recordRunOutcome(runnerId, {
-  runId = '', turnId = '', error = null, interrupted = false,
-} = {}) {
+  runId = '', turnId = '', error = null, interrupted = false, model = '', sessionsDir = '', quotaCooldownMs = undefined,
+} = /** @type {Record<string, any>} */ ({})) {
   const key = runnerKey(runnerId);
   if (!key) return null;
   // Execution and worker persistence report the same run; charge it only once.
@@ -28,9 +28,31 @@ export function recordRunOutcome(runnerId, {
     }
   }
   const healthyInterruption = interrupted || isInterruptedError(error);
-  // Cancellation confirms the CLI responded; it is not a health failure.
-  const state = error && !healthyInterruption ? recordFailure(key, error) : recordSuccess(key);
-  return { runner_id: key, state, interrupted: healthyInterruption, ...(turnId ? { turn_id: turnId } : {}) };
+  const quotaHit = Boolean(error && !healthyInterruption && isQuotaLimitError(error));
+  const shared = sessionsDir ? getSharedBreaker(sessionsDir) : null;
+  let quotaTripped = false;
+  if (shared && model) {
+    const mKey = modelBreakerKey(model);
+    if (quotaHit) {
+      shared.recordQuotaLimit(mKey, error, quotaCooldownMs == null ? {} : { cooldownMs: quotaCooldownMs });
+      quotaTripped = true;
+    } else if (!error && shared.getState(mKey) !== 'closed') {
+      shared.recordSuccess(mKey);
+    }
+  }
+  // Cancellation and upstream model quota limits confirm the CLI responded; do not blame runner health on quota errors.
+  const state = error && !healthyInterruption && !quotaHit ? recordFailure(key, error) : recordSuccess(key);
+  if (shared) {
+    if (error && !healthyInterruption && !quotaHit) shared.recordFailure(key, error);
+    else if (!error && shared.getState(key) !== 'closed') shared.recordSuccess(key);
+  }
+  return {
+    runner_id: key,
+    state,
+    interrupted: healthyInterruption,
+    ...(quotaTripped ? { quota_tripped: true, model: String(model) } : {}),
+    ...(turnId ? { turn_id: turnId } : {}),
+  };
 }
 
 export async function executeRunPipeline(runnerId, execute, hooks = {}) {
@@ -39,6 +61,7 @@ export async function executeRunPipeline(runnerId, execute, hooks = {}) {
     const turnId = typeof hooks.turnId === 'function' ? hooks.turnId() : hooks.turnId;
     const recorded = recordRunOutcome(runnerId, {
       runId: hooks.runId, turnId, error: extra.error, interrupted: extra.interrupted,
+      model: hooks.model, sessionsDir: hooks.sessionsDir, quotaCooldownMs: hooks.quotaCooldownMs,
     });
     return { runner_id: runnerKey(runnerId), state, ...extra, recorded };
   };

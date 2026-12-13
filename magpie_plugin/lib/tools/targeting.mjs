@@ -4,7 +4,7 @@ import {
   defaultGatewayFromEnv, normalizeDefaultTier, probeMagpie, readJsonSafe,
   resolveConfigPath, resolveExcludedTokens, resolveMagpieApiKey, resolveMagpieConfigDir,
 } from '../backend.mjs';
-import { DEFAULT_EXEC_TIMEOUT_SEC, classifyTaskEffort, isAstraModel } from '../routing.mjs';
+import { DEFAULT_EXEC_TIMEOUT_SEC, classifyTaskEffort, resolveModelEffortProfile } from '../routing.mjs';
 import { getRunner, resolveRunnerId } from '../../../core/runners/registry.mjs';
 import {
   getAutoEffort, getExecSandboxConfig, getMcpEffort, getPairing, hasRuntimeConfig,
@@ -90,7 +90,21 @@ async function pairedModel(runtime, args, session, probeTimeoutMs) {
   if (excluded.some(token => model.toLowerCase().includes(token))) {
     throw new Error('The paired Magpie model is excluded. Change the pairing in GemPT.');
   }
-  return { model, execModel: model, tier, failoverMode: 'paired', fallbackModels: [] };
+  const seenFallbacks = new Set([model]);
+  const fallbackModels = [];
+  const defaultTierId = normalizeDefaultTier(cfg.routing_policy?.default_tier) || 'sonnet';
+  const rawFallbacks = [
+    ...(Array.isArray(cfg.routing_policy?.fallback_models) ? cfg.routing_policy.fallback_models : []),
+    ...(Array.isArray(cfg.tiers?.[defaultTierId]?.fallback_models) ? cfg.tiers[defaultTierId].fallback_models : []),
+  ];
+  for (const item of rawFallbacks) {
+    const fb = String(item || '').trim();
+    if (!fb || seenFallbacks.has(fb) || !isPairingModelId(fb)) continue;
+    if (excluded.some(token => fb.toLowerCase().includes(token))) continue;
+    seenFallbacks.add(fb);
+    fallbackModels.push(fb);
+  }
+  return { model, execModel: model, tier, failoverMode: 'paired', fallbackModels };
 }
 
 function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride } = /** @type {Record<string, any>} */ ({})) {
@@ -175,7 +189,8 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
       throw new Error(`Invalid explicit model ID '${explicitModel}'.`);
     }
     const effort = explicitEffort || String(priorSession?.reasoning_effort || '').trim() || getMcpEffort(cfg.routing_policy);
-    const hasAstraFloor = isAstraModel(explicitModel);
+    const profile = resolveModelEffortProfile(explicitModel, cfg.routing_policy?.model_effort_profiles);
+    const minEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
     return {
       resolved: {
         model: explicitModel,
@@ -183,7 +198,7 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
         tier: args.tier || priorSession?.tier || 'paired',
         failoverMode: 'paired',
         fallbackModels: [],
-        effort: hasAstraFloor && EFFORT_RANK[effort] < EFFORT_RANK.medium ? 'medium' : effort,
+        effort: minEffort,
         apiMode: 'responses',
         maxOutputTokens: null,
         escalated: false,
@@ -198,10 +213,11 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   const resolveTarget = (effortOverride) => {
     if (!paired) return resolveTierTarget(cfg, args.tier || priorSession?.tier, { allowChore, escalate, effortOverride });
     const effort = effortOverride || getMcpEffort(policy);
-    const hasAstraFloor = isAstraModel(paired.model);
+    const profile = resolveModelEffortProfile(paired.model, policy?.model_effort_profiles);
+    const clampedEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
     return {
       ...paired,
-      effort: hasAstraFloor && EFFORT_RANK[effort] < EFFORT_RANK.medium ? 'medium' : effort,
+      effort: clampedEffort,
       apiMode: 'responses',
       maxOutputTokens: null,
       escalated: false,
@@ -212,7 +228,7 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   if (getAutoEffort(policy) && !explicitEffort && !priorSession && resolved.tier !== 'chore') {
     autoEffortInfo = classifyTaskEffort({
       tier: resolved.tier, tierDefaultEffort: resolved.effort, modelId: resolved.model, escalate,
-      goal: args.goal, context: args.context, constraints: args.constraints,
+      goal: args.goal, context: args.context, constraints: args.constraints, access: args.access,
       fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
       modelProfiles: policy?.model_effort_profiles,
     });
@@ -242,5 +258,6 @@ export async function warmExecTarget(args, options) {
   const runner = execRunner(String(args.cli || '').trim().toLowerCase(), model, args.access, sandbox,
     runtime.cfg, options.configPath, options.env);
   return runner.ok ? { cli: runner.cli, model, gateway: runtime.baseUrl, sandbox,
+    access: args.access === 'inspect' || sandbox === 'read-only' ? 'inspect' : 'change',
     unrestrictedInspect: settings.unrestrictedInspect } : null;
 }

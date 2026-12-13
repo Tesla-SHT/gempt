@@ -20,11 +20,12 @@ import { terminateProcessTree } from './runners/detect.mjs';
 import { getWorker, retireChildWorkers, resolveImplicitSwarmId, setSwarmTitle, soloWorkerName, upsertWorker, upsertRunLineage } from './swarm-bus.mjs';
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
 import {
-  ACTIVE_STATES, WARM_SESSION_TTL_MS, attachPartialEvidence, buildBoardWaitCommand, buildReplyCommand,
-  buildWaitCommand, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
+  ACTIVE_STATES, WARM_SESSION_TTL_MS, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
+  buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
   dispatchHostContext, dispatchPolicyHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
-  loadState, nextPollDelay, normalizeRunIds, pendingToolCalls, replyFields, rootRunTotals, runBoardTelemetry, runDirectory,
-  runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath, updateRunState,
+  loadState, nextPollDelay, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
+  runBoardTelemetry, runDirectory, runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
+  updateRunState, warmAttemptPlan,
 } from './runs-io.mjs';
 import { listIndexedRuns, removeRunIndex, upsertRunIndex } from './run-store.mjs';
 
@@ -554,23 +555,6 @@ export function listActiveRoster({ limit = 20, root, hostConversationId, session
   return roster;
 }
 
-function recentExecRuns(sessions, hostId, cwd) {
-  const latest = new Map();
-  const cutoff = Date.now() - WARM_SESSION_TTL_MS;
-  for (const { id, stat } of stateEntries(sessions)) {
-    let run;
-    try { run = readRun(id, sessions, { stat, readonly: true }); } catch { continue; }
-    if (stat?.mtimeMs < cutoff) continue;
-    if (!isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) continue;
-    const prior = latest.get(run.session_id);
-    if (!prior || Date.parse(run.created_at) > Date.parse(prior.created_at)) latest.set(run.session_id, run);
-  }
-  return [...latest.values()].filter(run => run.source === 'magpie_exec' && run.state === 'finished'
-    && !run.remote_turn_unconfirmed && !run.worktree_path && (!(run.swarm_id || run.swarm_agent) || run.implicit_swarm_worker)
-    && Date.parse(run.finished_at) >= cutoff && Date.parse(run.finished_at) <= Date.now())
-    .sort((left, right) => Date.parse(right.finished_at) - Date.parse(left.finished_at));
-}
-
 export async function dispatchRun(args, {
   env = process.env, configPath = args.config_path, sessionsDir, magpieConfigDir, agent,
   probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, swarmParent, policyConversationId,
@@ -636,6 +620,7 @@ export async function dispatchRun(args, {
   let sourceCwd = requestedCwd;
   let worktreePath = null;
   let record;
+  let autoWarmFork = null;
   try {
     if (args.session_id) {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
@@ -643,12 +628,13 @@ export async function dispatchRun(args, {
     }
     let target;
     let candidates = [];
-    if (!resume && workspace === 'inherit' && !args.fresh && !args.swarm_id && !args.swarm_agent && !swarmWake && !swarmFork
+    let sessionDecision = null;
+    if (!resume && !args.fresh && !args.swarm_id && !args.swarm_agent && !swarmWake && !swarmFork
         && !(env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME)) {
       sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
       hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
       hostId = args.host_conversation_id?.trim() || hostContext.conversation_id;
-      if (hostId) candidates = recentExecRuns(sessions, hostId, cwd);
+      if (hostId) candidates = recentExecRuns(sessions, hostId, cwd, readRun);
       if (candidates.length) {
         const policy = policyConversationId === undefined
           ? dispatchPolicyHost(args, null, hostContext, readJsonSafe(config)) : policyConversationId;
@@ -658,8 +644,10 @@ export async function dispatchRun(args, {
         }).catch(() => null);
       }
     }
-    const claim = (candidate) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
-      const prior = resume && readJsonSafe(join(sessions, `${sessionId}.json`));
+    const claim = (candidate, { forkOnly = false } = {}) => withLock(join(sessions, `${sessionId}.dispatch.lock`), async () => {
+      const prior = (resume || forkOnly) && candidate
+        ? readJsonSafe(join(sessions, `${candidate.session_id}.json`))
+        : (resume && readJsonSafe(join(sessions, `${sessionId}.json`)));
       const raw = readJsonSafe(config);
       if (!hostContext) {
         sourceCwd = recordSourceCwd({ cwd: requestedCwd, source_cwd: prior?.source_cwd }) || requestedCwd;
@@ -695,8 +683,9 @@ export async function dispatchRun(args, {
           sandboxCeiling = { sandbox, networkAccess: parent.network_access === true };
           isReadOnly ||= sandbox === 'read-only';
         }
-        if (candidate && !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions)) return false;
-        if (resume) {
+        if (candidate && !forkOnly && (workspace !== 'inherit' || !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions))) return false;
+        if (candidate && forkOnly && (!canAutoForkSession(prior, candidate, target, sessions) || !(autoWarmFork = buildAutoWarmFork(prior, candidate)))) return false;
+        if (resume && !forkOnly) {
           const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
           if (busy) {
             if (candidate) return false;
@@ -706,19 +695,25 @@ export async function dispatchRun(args, {
             throw runError(detail, 409);
           }
         }
+        sessionDecision = resolveRunSessionDecision({
+          prior: (forkOnly || candidate || args.session_id) ? prior : null, candidate, candidates, target,
+          explicitSessionId: Boolean(args.session_id), explicitFresh: Boolean(args.fresh),
+          workspace, workSplit, allowUpgrade: !legacyNative, sessionsDir: sessions, forkOnly, autoWarmFork,
+        });
+        const resumePrior = forkOnly ? null : prior;
         if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
         const gate = hostRoot ? checkWorkSplitDispatch(workSplit, 'gpt_run', args, { bypass })
           : checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' }, { worker: Boolean(parent), bypass });
         if (!gate.allowed) throw new Error(gate.reason);
         const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
-        if (workSplit === 'assist' && prior && (prior.worktree_path || prior.workspace === 'share'
-            || prior.access === 'change' || (!unrestrictedInspect && prior.sandbox !== 'read-only'))) {
+        if (workSplit === 'assist' && resumePrior && (resumePrior.worktree_path || resumePrior.workspace === 'share'
+            || resumePrior.access === 'change' || (!unrestrictedInspect && resumePrior.sandbox !== 'read-only'))) {
           throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
         }
-        if (prior?.worktree_path && statSync(prior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
-          sourceCwd = resolvePath(prior.source_cwd || requestedCwd);
-          cwd = resolvePath(prior.cwd || prior.worktree_path);
-          worktreePath = resolvePath(prior.worktree_path);
+        if (resumePrior?.worktree_path && statSync(resumePrior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
+          sourceCwd = resolvePath(resumePrior.source_cwd || requestedCwd);
+          cwd = resolvePath(resumePrior.cwd || resumePrior.worktree_path);
+          worktreePath = resolvePath(resumePrior.worktree_path);
           if ((!samePath(requestedCwd, sourceCwd) && !samePath(requestedCwd, cwd)) || !withinPath(cwd, worktreePath)) {
             throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
           }
@@ -746,6 +741,7 @@ export async function dispatchRun(args, {
           });
         }
         const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
+        const effectiveFork = swarmFork || autoWarmFork;
         record = {
           source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
           work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
@@ -753,15 +749,16 @@ export async function dispatchRun(args, {
           title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
           host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
           ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
+          ...(sessionDecision ? { session_decision: sessionDecision } : {}),
           verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
-          ...(args.verify_cmd ?? prior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? prior?.verify_cmd } : {}),
-          ...(args.owned_paths ?? prior?.owned_paths ? { owned_paths: args.owned_paths ?? prior?.owned_paths } : {}),
-          ...(args.owned_base_ref ?? prior?.owned_base_ref ? { owned_base_ref: args.owned_base_ref ?? prior?.owned_base_ref } : {}),
-          max_verify_retries: args.max_verify_retries ?? prior?.max_verify_retries ?? 1,
+          ...(args.verify_cmd ?? resumePrior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? resumePrior?.verify_cmd } : {}),
+          ...(args.owned_paths ?? resumePrior?.owned_paths ? { owned_paths: args.owned_paths ?? resumePrior?.owned_paths } : {}),
+          ...(args.owned_base_ref ?? resumePrior?.owned_base_ref ? { owned_base_ref: args.owned_base_ref ?? resumePrior?.owned_base_ref } : {}),
+          max_verify_retries: args.max_verify_retries ?? resumePrior?.max_verify_retries ?? 1,
           verify_attempts: 0,
           ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
           ...(args.swarm_agent ? { swarm_agent: String(args.swarm_agent) } : {}),
-          ...(swarmFork ? { fork_mode: 'summary_fallback' } : {}),
+          ...(effectiveFork ? { fork_mode: 'summary_fallback' } : {}),
           ...(args.cli ? { cli: String(args.cli) } : {}),
           ...(args.model ? { model: String(args.model) } : {}),
         };
@@ -782,12 +779,12 @@ export async function dispatchRun(args, {
           record.swarm_agent = soloWorkerName(sessionId);
           record.implicit_swarm_worker = true;
         }
-        upsertRunLineage({ run_id: id, session_id: prior?.session_id || sessionId, swarm_id: record.swarm_id,
-          worker_name: record.swarm_agent, root_run_id: record.root_run_id, parent_run_id: record.parent_run_id || swarmFork?.parentRunId,
-          parent_worker: parent?.swarm_agent || swarmFork?.parentWorker, parent_native_session_id: swarmFork?.source?.native_session_id || swarmFork?.source?.id,
-          parent_cli: swarmFork?.source?.cli,
-          cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
-          model: args.model || prior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
+        upsertRunLineage({ run_id: id, session_id: resumePrior?.session_id || sessionId, swarm_id: record.swarm_id,
+          worker_name: record.swarm_agent, root_run_id: record.root_run_id, parent_run_id: record.parent_run_id || effectiveFork?.parentRunId,
+          parent_worker: parent?.swarm_agent || effectiveFork?.parentWorker, parent_native_session_id: effectiveFork?.source?.native_session_id || effectiveFork?.source?.id,
+          parent_cli: effectiveFork?.source?.cli,
+          cli: args.cli || resumePrior?.cli || getExecutionConfig(cfg).default_cli,
+          model: args.model || resumePrior?.model, worktree_path: worktreePath, source_cwd: sourceCwd,
           created_at: record.created_at, fork_mode: record.fork_mode }, { sessionsDir: sessions, rootTurn: lead });
         if (lead) await setSwarmTitle(record.swarm_id, record.title, { sessionsDir: sessions, hostConversationId: hostId, cwd: sourceCwd });
         if (record.implicit_swarm_worker || lead) {
@@ -795,8 +792,8 @@ export async function dispatchRun(args, {
             timeout_sec: timeoutSec,
             name: record.swarm_agent, run_id: id, session_id: sessionId, state: 'working',
             ...(lead ? { role: 'lead', added_by: 'coordinator' } : {}),
-            cli: args.cli || prior?.cli || getExecutionConfig(cfg).default_cli,
-            model: args.model || prior?.model || null, tier: args.tier || prior?.tier || null,
+            cli: args.cli || resumePrior?.cli || getExecutionConfig(cfg).default_cli,
+            model: args.model || resumePrior?.model || null, tier: args.tier || resumePrior?.tier || null,
             access: isReadOnly ? 'inspect' : 'change', workspace: worktreePath ? 'share' : workspace,
             worktree_path: worktreePath, source_cwd: sourceCwd, brief: args.goal, task_summary: args.goal.slice(0, 120),
             error: null, parked_on: null,
@@ -808,11 +805,11 @@ export async function dispatchRun(args, {
       const reservation = parentClaimPath(lead, swarmParent, sessions);
       return reservation ? withLock(reservation, persist, { attempts: 120, delayMs: 25 }) : persist();
     }, { attempts: 80, delayMs: 25 });
-    const matching = target ? candidates.filter(run => cliOf(run) === target.cli && run.model === target.model) : [];
-    for (const candidate of [...matching, null]) {
-      resume = Boolean(candidate || args.session_id);
-      sessionId = candidate?.session_id ?? initialSessionId;
-      if (await claim(candidate)) break;
+    for (const { run: candidate, forkOnly } of warmAttemptPlan(candidates, target, workspace, cliOf)) {
+      autoWarmFork = null;
+      resume = Boolean((!forkOnly && candidate) || args.session_id);
+      sessionId = (!forkOnly && candidate?.session_id) ? candidate.session_id : initialSessionId;
+      if (await claim(candidate, { forkOnly })) break;
     }
   } catch (error) {
     if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
@@ -824,7 +821,7 @@ export async function dispatchRun(args, {
     throw error;
   }
   const host = { configPath: config, sessionsDir: sessions, magpieConfigDir, options: { exec: true },
-    probeTimeoutMs, swarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
+    probeTimeoutMs, swarmFork: swarmFork || autoWarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
     gptLead: record.gpt_lead,
     ...(!record.implicit_swarm_worker && record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
   const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined,

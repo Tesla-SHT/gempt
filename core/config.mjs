@@ -24,6 +24,7 @@ export const DEFAULT_CONCURRENCY = 'auto';
 export const UI_LANGUAGES = ['auto', 'zh', 'en'];
 export const UTILITY_EFFORTS = ['', 'low', 'medium', 'high'];
 export const DEFAULT_CONSULT_TIMEOUT_SEC = null;
+export const DEFAULT_MAX_FRESH_TOKENS_PER_RUN = 1_500_000;
 export const RUNNER_IDS = Object.freeze([
   'codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'acp', 'cursor', 'kimi', 'grok', 'kilo', 'copilot', 'qoder',
 ]);
@@ -33,6 +34,14 @@ export function configuredConsultTimeoutSec(limits) {
   const value = limits?.consult_timeout_sec;
   if (value === 180 && limits.consult_timeout_customized !== true) return DEFAULT_CONSULT_TIMEOUT_SEC;
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_CONSULT_TIMEOUT_SEC;
+}
+
+export function configuredMaxFreshTokens(limits) {
+  if (!limits || !Object.hasOwn(limits, 'max_fresh_tokens_per_run')) return DEFAULT_MAX_FRESH_TOKENS_PER_RUN;
+  const value = limits.max_fresh_tokens_per_run;
+  if (value === null || value === 0 || value === false) return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : DEFAULT_MAX_FRESH_TOKENS_PER_RUN;
 }
 
 export function getExecutionConfig(cfg) {

@@ -115,7 +115,7 @@ const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"
 const effortOrderRank = (effort) => EFFORT_ORDER.indexOf(String(effort || "").trim().toLowerCase());
 
 export const DEFAULT_MODEL_EFFORT_PROFILES = Object.freeze([
-  { match: "astra", min: "high", max: "xhigh", default: "high", note: "Astra floor high; xhigh for hard architecture/math." },
+  { match: "astra", min: "medium", max: "xhigh", default: "medium", note: "Astra floor medium; scales to high/xhigh for complex engineering." },
   { match: "step/", min: "low", max: "high", default: "high", note: "Cap auto effort at high; step models degrade or overthink at xhigh." },
   { match: "stepthesis/", min: "low", max: "high", default: "high", note: "Cap auto effort at high; step models degrade or overthink at xhigh." },
   { match: "codex/gpt-6.2-sol", min: "low", max: "xhigh", default: "medium", note: "Sol scales cleanly across low..xhigh." },
@@ -168,6 +168,7 @@ export function classifyTaskEffort({
   goal = '',
   context = '',
   constraints = '',
+  access = '',
   fileCount = 0,
   isResume = false,
   modelProfiles = null,
@@ -226,6 +227,11 @@ export function classifyTaskEffort({
     signals.push('+1:long_goal');
   }
 
+  if (String(access || '').trim().toLowerCase() === 'inspect') {
+    score -= 1;
+    signals.push('-1:read_only_inspect');
+  }
+
   if (escalate) {
     score += 3;
     signals.push('+3:escalate_requested');
@@ -238,16 +244,16 @@ export function classifyTaskEffort({
   else candidate = 'xhigh';
 
   let clamped = false;
-  if ((isAstraModel(modelId) || cleanTier === 'fable') && ['none', 'minimal', 'low', 'medium'].includes(candidate)) {
+  if (cleanTier === 'fable' && ['none', 'minimal', 'low', 'medium'].includes(candidate)) {
     candidate = 'high';
     clamped = true;
-    signals.push('astra_floor:high');
+    signals.push('fable_floor:high');
   }
   const profile = resolveModelEffortProfile(modelId, modelProfiles);
   if (profile?.min && effortOrderRank(candidate) < effortOrderRank(profile.min)) {
     candidate = profile.min;
     clamped = true;
-    if (!(profile.min === 'high' && signals.includes('astra_floor:high'))) signals.push(`model_floor:${profile.min}`);
+    if (!(profile.min === 'high' && signals.includes('fable_floor:high'))) signals.push(`model_floor:${profile.min}`);
   }
   if (profile?.max && effortOrderRank(candidate) > effortOrderRank(profile.max)) {
     candidate = profile.max;

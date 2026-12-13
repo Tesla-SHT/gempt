@@ -53,7 +53,11 @@ function retryVerificationWorker(record, file, failure, env) {
   }
   const feedback = ['Verification failed. Fix the issue and rerun the check before completing.',
     `Command: ${failure.command}`, `Exit: ${failure.exit_code ?? 'signal'}`, failure.output].join('\n');
-  packet.record = { ...record, quality_gates_complete: true };
+  const queued = { ...record, state: 'queued', quality_gates_complete: true, finished_at: null };
+  delete queued.error;
+  delete queued.error_reason;
+  atomicJson(file, queued);
+  packet.record = queued;
   packet.args = { ...packet.args, goal: `${packet.args.goal}\n\n${feedback}` };
   atomicJson(packetPath, packet);
   const result = spawnSync(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {

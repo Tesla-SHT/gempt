@@ -476,6 +476,7 @@ export function nextPollDelay(previousMs, changed) {
 
 export const WARM_SESSION_TTL_MS = 5 * 60_000;
 export const WARM_SESSION_CONTEXT_LIMIT = 120_000;
+export const COLD_RESUME_CONTEXT_WARNING_TOKENS = 60_000;
 
 export function journalEvidence(record, directory) {
   const turnId = turnOf(record);
@@ -539,6 +540,32 @@ export function checkRunPolicy(args, { configPath, sessionsDir }) {
   });
 }
 
+export function estimateSessionContextTokens(session, run, sessionsDir) {
+  const turns = Object.values(session?.turn_details || {});
+  const latest = turns.at(-1);
+  const recorded = latest?.context_tokens ?? run?.progress?.context_tokens;
+  if (Number.isSafeInteger(recorded) && recorded > 0) return recorded;
+  if (run?.transport === 'app-server' && run?.run_id && sessionsDir) {
+    try {
+      const evTokens = journalEvidence(run, runDirectory(run.run_id, sessionsDir)).contextTokens;
+      if (Number.isSafeInteger(evTokens) && evTokens > 0) return evTokens;
+    } catch { /* fall through */ }
+  }
+  const latestUsage = normalizeUsage(latest?.usage || run?.result?.usage || run?.progress?.token_usage || {});
+  if ((latestUsage.cached_input_tokens || 0) > 0 && Number.isFinite(latestUsage.input_tokens)) {
+    return Math.max(0, latestUsage.input_tokens - latestUsage.cached_input_tokens) + (latestUsage.output_tokens || 0);
+  }
+  if (turns.length) {
+    let tokens = 0;
+    for (const turn of turns) {
+      tokens += normalizeUsage(turn.usage || {}).total_tokens ?? Infinity;
+      if (tokens >= WARM_SESSION_CONTEXT_LIMIT) return tokens;
+    }
+    return tokens;
+  }
+  return Number.isFinite(latestUsage.total_tokens) && latestUsage.total_tokens > 0 ? latestUsage.total_tokens : null;
+}
+
 export function canReuseSession(session, run, target, workSplit, allowUpgrade, sessionsDir) {
   if (!session || session.mode !== 'exec' || session.session_id !== run.session_id || session.worktree_path
       || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
@@ -552,20 +579,143 @@ export function canReuseSession(session, run, target, workSplit, allowUpgrade, s
   const turns = Object.values(session.turn_details || {});
   const latest = turns.at(-1);
   if (latest?.run_id !== run.run_id || turns.some(turn => turn?.host_conversation_id !== run.host_conversation_id)) return false;
-  const contextTokens = latest.context_tokens ?? run.progress?.context_tokens;
-  if (Number.isSafeInteger(contextTokens) && contextTokens > 0) return contextTokens < WARM_SESSION_CONTEXT_LIMIT;
-  let tokens = 0;
-  for (const turn of turns) {
-    tokens += normalizeUsage(turn.usage || {}).total_tokens ?? Infinity;
-    if (tokens >= WARM_SESSION_CONTEXT_LIMIT) break;
+  const contextTokens = estimateSessionContextTokens(session, run, sessionsDir);
+  if (contextTokens != null) return contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+  return true;
+}
+
+export function canAutoForkSession(session, run, target, sessionsDir, nowMs = Date.now()) {
+  if (!session || !run || !target || session.mode !== 'exec' || session.session_id !== run.session_id
+      || session.host_conversation_id !== run.host_conversation_id
+      || !nativeSessionId(session) || runtimeCapabilities(session).fork !== true
+      || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway) return false;
+  const finishedMs = Date.parse(run.finished_at || '');
+  if (!Number.isFinite(finishedMs) || nowMs - finishedMs > WARM_SESSION_TTL_MS || nowMs < finishedMs) return false;
+  const contextTokens = estimateSessionContextTokens(session, run, sessionsDir);
+  return contextTokens == null || contextTokens < WARM_SESSION_CONTEXT_LIMIT;
+}
+
+export function evaluateSessionLifecycle({
+  prior = null,
+  candidate = null,
+  target = null,
+  explicitSessionId = false,
+  explicitFresh = false,
+  workspace = 'inherit',
+  workSplit = 'balanced',
+  allowUpgrade = true,
+  sessionsDir = '',
+  nowMs = Date.now(),
+} = /** @type {Record<string, any>} */ ({})) {
+  const finishedMs = Date.parse(candidate?.finished_at || prior?.updated_at || '');
+  const gapSec = Number.isFinite(finishedMs) ? Math.max(0, Math.round((nowMs - finishedMs) / 1000)) : null;
+  const estCacheHot = gapSec !== null && gapSec * 1000 <= WARM_SESSION_TTL_MS;
+  const priorContext = prior ? estimateSessionContextTokens(prior, candidate, sessionsDir) : null;
+  const base = {
+    gap_sec: gapSec,
+    prior_run_id: candidate?.run_id || null,
+    prior_session_id: prior?.session_id || candidate?.session_id || null,
+    prior_context_tokens: priorContext,
+    est_cache_hot: estCacheHot,
+    cold_resume_warning: false,
+  };
+  if (explicitSessionId) {
+    const coldWarning = Boolean(!estCacheHot && priorContext != null && priorContext >= COLD_RESUME_CONTEXT_WARNING_TOKENS);
+    return {
+      ...base,
+      action: 'continue',
+      reason: coldWarning ? 'explicit_resume_cold_ttl' : 'explicit_resume',
+      cold_resume_warning: coldWarning,
+    };
   }
-  if (tokens < WARM_SESSION_CONTEXT_LIMIT) return true;
-  if (run.transport !== 'app-server') return false;
-  try {
-    return journalEvidence(run, runDirectory(run.run_id, sessionsDir)).contextTokens < WARM_SESSION_CONTEXT_LIMIT;
-  } catch {
-    return false;
+  if (explicitFresh) return { ...base, action: 'fresh', reason: 'explicit_fresh' };
+  if (!candidate || !prior) return { ...base, action: 'fresh', reason: 'no_recent_session' };
+  if (!estCacheHot) return { ...base, action: 'fresh', reason: 'cold_ttl_expired' };
+  if (target && (prior.cli !== target.cli || prior.model !== target.model)) {
+    return { ...base, action: 'fresh', reason: 'model_or_cli_changed' };
   }
+  if (priorContext != null && priorContext >= WARM_SESSION_CONTEXT_LIMIT) {
+    return { ...base, action: 'fresh', reason: 'context_limit_exceeded' };
+  }
+  if (workspace === 'inherit' && target && canReuseSession(prior, candidate, target, workSplit, allowUpgrade, sessionsDir)) {
+    const upgraded = prior.access === 'inspect' && target.access === 'change';
+    return {
+      ...base,
+      action: 'continue',
+      reason: upgraded ? 'warm_inspect_to_change_continue' : 'warm_reuse',
+    };
+  }
+  if (target && canAutoForkSession(prior, candidate, target, sessionsDir, nowMs)) {
+    const upgraded = prior.access === 'inspect' && target.access === 'change';
+    return {
+      ...base,
+      action: 'fork',
+      reason: workspace === 'share'
+        ? 'warm_worktree_auto_fork'
+        : (upgraded ? 'warm_inspect_to_change_fork' : 'warm_auto_fork'),
+    };
+  }
+  return { ...base, action: 'fresh', reason: 'session_incompatible' };
+}
+
+export function buildAutoWarmFork(prior, candidate) {
+  const forkId = nativeSessionId(prior);
+  if (!forkId) return null;
+  return {
+    autoWarmFork: true,
+    source: {
+      cli: prior.cli || 'codex',
+      model: prior.model,
+      id: forkId,
+      native_session_id: forkId,
+      runtime_capabilities: { fork: true },
+      ...(prior.cli === 'codex' ? { dynamic_board_tools: prior.codex_dynamic_board_tools === true } : {}),
+    },
+    parentRunId: candidate.run_id,
+    parentWorker: null,
+    prompt: null,
+  };
+}
+
+export function resolveRunSessionDecision({
+  prior, candidate, candidates, target, explicitSessionId, explicitFresh, workspace, workSplit, allowUpgrade, sessionsDir, forkOnly, autoWarmFork,
+}) {
+  const lifecycleCandidate = candidate || (candidates?.[0] || null);
+  const lifecyclePrior = prior || (lifecycleCandidate ? readJsonSafe(join(sessionsDir, `${lifecycleCandidate.session_id}.json`)) : null);
+  const decision = evaluateSessionLifecycle({
+    prior: lifecyclePrior, candidate: lifecycleCandidate, target, explicitSessionId, explicitFresh,
+    workspace, workSplit, allowUpgrade, sessionsDir,
+  });
+  if (!candidate && !explicitSessionId && decision.action !== 'fresh') return { ...decision, action: 'fresh', reason: 'session_incompatible' };
+  if (forkOnly && autoWarmFork) return { ...decision, action: 'fork' };
+  if (candidate && !forkOnly) return { ...decision, action: 'continue' };
+  return decision;
+}
+
+export function recentExecRuns(sessions, hostId, cwd, readRunFn) {
+  const latest = new Map();
+  const cutoff = Date.now() - WARM_SESSION_TTL_MS;
+  for (const { id, stat } of stateEntries(sessions)) {
+    let run;
+    try { run = readRunFn(id, sessions, { stat, readonly: true }); } catch { continue; }
+    if (stat?.mtimeMs < cutoff) continue;
+    if (!isValidSessionId(run.session_id) || run.host_conversation_id !== hostId || !run.cwd || !samePath(run.cwd, cwd)) continue;
+    const prior = latest.get(run.session_id);
+    if (!prior || Date.parse(run.created_at) > Date.parse(prior.created_at)) latest.set(run.session_id, run);
+  }
+  return [...latest.values()].filter(run => run.source === 'magpie_exec' && run.state === 'finished'
+    && !run.remote_turn_unconfirmed && !run.worktree_path && (!(run.swarm_id || run.swarm_agent) || run.implicit_swarm_worker)
+    && Date.parse(run.finished_at) >= cutoff && Date.parse(run.finished_at) <= Date.now())
+    .sort((left, right) => Date.parse(right.finished_at) - Date.parse(left.finished_at));
+}
+
+export function warmAttemptPlan(candidates, target, workspace, cliOfFn) {
+  const matching = target ? candidates.filter(run => cliOfFn(run) === target.cli && run.model === target.model) : [];
+  return [
+    ...(workspace === 'inherit' ? matching.map(run => ({ run, forkOnly: false })) : []),
+    ...matching.map(run => ({ run, forkOnly: true })),
+    { run: null, forkOnly: false },
+  ];
 }
 
 export { dispatchHostContext, dispatchPolicyHost };
