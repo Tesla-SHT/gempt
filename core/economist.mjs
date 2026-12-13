@@ -1,6 +1,14 @@
+import { existsSync } from 'node:fs';
 import {
   DEFAULT_UTILITY, EFFORT_RANK, getEconomistConfig, isCodexModelId, isPairingModelId,
 } from './config.mjs';
+import {
+  DEFAULT_MAX_PACKET_BYTES,
+  createHandoffPacket,
+  loadLatestHandoffPacket,
+  renderHandoffPacketPrompt,
+  validateHandoffPacket,
+} from './handoff-packet.mjs';
 import { resolveExcludedTokens, resolveMagpieApiKey, defaultGatewayFromEnv } from './magpie.mjs';
 import { estimateWeightedTokensUsd, modelUnitWeight } from './pricing.mjs';
 import { getSharedBreaker, modelBreakerKey } from './runners/circuit-breaker.mjs';
@@ -237,7 +245,7 @@ function extractPriorCacheHitRatio(prior, candidate) {
   return 0.90;
 }
 
-function checkWarmCompatibility(prior, candidate, target, { workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs }) {
+export function checkWarmCompatibility(prior, candidate, target, { workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker = null }) {
   if (!prior || !candidate) return { ok: false, reason: 'missing_prior' };
   if (prior.mode && prior.mode !== 'exec') return { ok: false, reason: 'wrong_mode' };
   if (prior.session_id && candidate.session_id && prior.session_id !== candidate.session_id) return { ok: false, reason: 'session_mismatch' };
@@ -247,14 +255,47 @@ function checkWarmCompatibility(prior, candidate, target, { workspace, workSplit
     return { ok: false, reason: 'host_mismatch' };
   }
   if (prior.cwd && candidate.cwd && !samePath(prior.cwd, candidate.cwd)) return { ok: false, reason: 'cwd_mismatch' };
-  if (!nativeSessionId(prior)) return { ok: false, reason: 'missing_native_session' };
-  if (runtimeCapabilities(prior).resume === false) return { ok: false, reason: 'resume_unsupported' };
   if (target) {
-    if ((prior.cli || 'codex') !== (target.cli || 'codex')) return { ok: false, reason: 'cli_changed' };
-    const targetModel = target.execModel || target.model;
-    if (prior.model && targetModel && prior.model !== targetModel) return { ok: false, reason: 'model_changed' };
+    const priorCli = prior.cli || 'codex';
+    const targetCli = target.cli || 'codex';
+    const targetModel = target.execModel || target.model || null;
+    if (priorCli !== targetCli) {
+      return {
+        ok: false,
+        reason: 'cli_changed',
+        handoff_eligible: true,
+        from_cli: priorCli,
+        to_cli: targetCli,
+        from_model: prior.model || null,
+        to_model: targetModel,
+      };
+    }
+    if (prior.model && targetModel && prior.model !== targetModel) {
+      return {
+        ok: false,
+        reason: 'model_changed',
+        handoff_eligible: true,
+        from_cli: priorCli,
+        to_cli: targetCli,
+        from_model: prior.model,
+        to_model: targetModel,
+      };
+    }
+    if (targetModel && sharedBreaker?.isOpen?.(modelBreakerKey(targetModel))) {
+      return {
+        ok: false,
+        reason: 'quota_breaker_failover',
+        handoff_eligible: true,
+        from_cli: priorCli,
+        to_cli: targetCli,
+        from_model: prior.model || targetModel,
+        to_model: targetModel,
+      };
+    }
     if (prior.gateway && target.gateway && prior.gateway !== target.gateway) return { ok: false, reason: 'gateway_changed' };
   }
+  if (!nativeSessionId(prior)) return { ok: false, reason: 'missing_native_session' };
+  if (runtimeCapabilities(prior).resume === false) return { ok: false, reason: 'resume_unsupported' };
   const finishedMs = candidateTimestampMs(candidate);
   if (!finishedMs || nowMs - finishedMs > warmTtlMs || nowMs < finishedMs) return { ok: false, reason: 'cold_ttl_expired' };
   if (workSplit === 'assist' && (prior.access === 'change' || (!target?.unrestrictedInspect
@@ -280,21 +321,60 @@ function checkWarmCompatibility(prior, candidate, target, { workspace, workSplit
   return { ok: true, reason: 'warm_reuse', contextTokens: ctxTokens ?? 0 };
 }
 
-function checkForkCompatibility(prior, candidate, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs }) {
+export function checkForkCompatibility(prior, candidate, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker = null }) {
   if (!candidate) return { ok: false, reason: 'no_candidate' };
   const isRollback = candidate.state === 'failed' || candidate.state === 'interrupted';
   const ref = prior || candidate;
   const tsMs = candidateTimestampMs(candidate);
   const isHot = Boolean(tsMs && nowMs >= tsMs && nowMs - tsMs <= warmTtlMs);
-  if (!isHot) return { ok: false, reason: 'cold_ttl_expired' };
+  const sameHost = !candidate.host_conversation_id || !prior?.host_conversation_id || prior.host_conversation_id === candidate.host_conversation_id;
+  const sameWorkspace = !prior?.cwd || !candidate.cwd || samePath(prior.cwd, candidate.cwd);
+  const validMode = !prior?.mode || prior.mode === 'exec';
 
   if (target) {
     const refCli = ref.cli || 'codex';
-    if (ref.cli && target.cli && refCli !== target.cli) return { ok: false, reason: 'cli_changed' };
-    const targetModel = target.execModel || target.model;
-    if (ref.model && targetModel && ref.model !== targetModel) return { ok: false, reason: 'model_changed' };
+    const targetCli = target.cli || 'codex';
+    const targetModel = target.execModel || target.model || null;
+    if (ref.cli && target.cli && refCli !== targetCli) {
+      return {
+        ok: false,
+        reason: 'cli_changed',
+        handoff_eligible: Boolean(sameHost && sameWorkspace && validMode),
+        isHot,
+        from_cli: refCli,
+        to_cli: targetCli,
+        from_model: ref.model || null,
+        to_model: targetModel,
+      };
+    }
+    if (ref.model && targetModel && ref.model !== targetModel) {
+      return {
+        ok: false,
+        reason: 'model_changed',
+        handoff_eligible: Boolean(sameHost && sameWorkspace && validMode),
+        isHot,
+        from_cli: refCli,
+        to_cli: targetCli,
+        from_model: ref.model,
+        to_model: targetModel,
+      };
+    }
+    if (targetModel && sharedBreaker?.isOpen?.(modelBreakerKey(targetModel))) {
+      return {
+        ok: false,
+        reason: 'quota_breaker_failover',
+        handoff_eligible: Boolean(sameHost && sameWorkspace && validMode),
+        isHot,
+        from_cli: refCli,
+        to_cli: targetCli,
+        from_model: ref.model || targetModel,
+        to_model: targetModel,
+      };
+    }
     if (prior?.gateway && target.gateway && prior.gateway !== target.gateway) return { ok: false, reason: 'gateway_changed' };
   }
+
+  if (!isHot) return { ok: false, reason: 'cold_ttl_expired' };
 
   const nativeId = nativeSessionId(prior) || nativeSessionId(candidate);
   const canNativeFork = Boolean(
@@ -333,6 +413,161 @@ function checkForkCompatibility(prior, candidate, target, { warmTtlMs, hardConte
     checkpointType: isRollback
       ? (candidate.state === 'interrupted' ? 'interrupt_rollback' : 'failure_rollback')
       : null,
+  };
+}
+
+function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, sharedBreaker, explicitModel }) {
+  if (explicitModel || !baseModel || !sharedBreaker?.isOpen?.(modelBreakerKey(baseModel))) return null;
+  const excluded = resolveExcludedTokens(cfg || {});
+  const defaultCli = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase();
+  const tierFallbacks = Array.isArray(cfg?.tiers?.[baseTier]?.fallback_models) ? cfg.tiers[baseTier].fallback_models : [];
+  const targetFallbacks = Array.isArray(target?.fallbackModels) ? target.fallbackModels : [];
+  const sonnetModel = String(cfg?.tiers?.sonnet?.exec_model || cfg?.tiers?.sonnet?.consult_model || '').trim();
+  const rawList = [...targetFallbacks, ...tierFallbacks, sonnetModel];
+  const seen = new Set([baseModel]);
+  for (const item of rawList) {
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    if (!isPairingModelId(clean)) continue;
+    if (excluded.some((tok) => clean.toLowerCase().includes(tok))) continue;
+    if (sharedBreaker.isOpen(modelBreakerKey(clean))) continue;
+    if (defaultCli === 'codex' && !isCodexModelId(clean)) continue;
+    const toCli = preferredRunnerForModel(clean) || target?.cli || 'codex';
+    if (defaultCli !== 'auto' && toCli !== defaultCli) continue;
+    const toTier = clean === sonnetModel && sonnetModel !== baseModel ? 'sonnet' : baseTier;
+    return {
+      from_model: baseModel,
+      to_model: clean,
+      from_cli: target?.cli || preferredRunnerForModel(baseModel) || 'codex',
+      to_cli: toCli,
+      to_tier: toTier,
+      reason: 'quota_breaker_failover',
+    };
+  }
+  return null;
+}
+
+function buildPortableHandoffRecommendation({
+  reason,
+  fromCli,
+  toCli,
+  fromModel,
+  toModel,
+  prior,
+  candidate,
+  cwd,
+  sessionsDir,
+}) {
+  const handoffCwd = cwd || candidate?.cwd || prior?.cwd || '';
+  const hasDiskCwd = Boolean(handoffCwd && existsSync(handoffCwd));
+  const sessionId = candidate?.session_id || prior?.session_id || null;
+  const swarmId = candidate?.swarm_id || prior?.swarm_id || null;
+
+  let packet = null;
+  let validation = null;
+  if (sessionsDir) {
+    const loaded = loadLatestHandoffPacket(sessionsDir, {
+      ...(hasDiskCwd ? { cwd: handoffCwd } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(swarmId ? { swarmId } : {}),
+      fallbackToRepo: Boolean(hasDiskCwd),
+    });
+    if (loaded) {
+      const checked = validateHandoffPacket(loaded, hasDiskCwd ? handoffCwd : null);
+      if (checked.usable) {
+        packet = loaded;
+        validation = checked;
+      }
+    }
+  }
+
+  if (!packet) {
+    const turns = Array.isArray(prior?.turns) ? prior.turns : [];
+    const goals = turns.map((t) => extractUserGoalText(t)).filter(Boolean);
+    const priorGoal = goals.at(-1) || String(candidate?.goal || '').trim();
+    const touchedSet = new Set();
+    for (const list of [
+      candidate?.changed_files,
+      candidate?.result?.changed_files,
+      candidate?.progress?.touched_files,
+      candidate?.result?.touched_files,
+      ...turns.map((t) => t?.changed_files),
+      ...turns.map((t) => t?.touched_files),
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const file of list) {
+        if (typeof file === 'string' && file.trim()) touchedSet.add(file.trim());
+      }
+    }
+    const rawCmds = [
+      ...(Array.isArray(candidate?.result?.commands) ? candidate.result.commands : []),
+      ...(Array.isArray(candidate?.progress?.recent_commands) ? candidate.progress.recent_commands : []),
+      ...turns.flatMap((t) => (Array.isArray(t?.commands) ? t.commands : [])),
+    ];
+    let lastAssistant = '';
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const found = extractAssistantFinding(turns[i]);
+      if (found) {
+        lastAssistant = found;
+        break;
+      }
+    }
+    if (!lastAssistant) {
+      lastAssistant = stripVerboseBodies(String(candidate?.progress?.last_message || candidate?.result?.text || ''));
+    }
+    const keyDecisions = [];
+    if (lastAssistant) {
+      for (const line of lastAssistant.split(/\r?\n/)) {
+        const clean = line.trim().replace(/^[-*•]\s*/, '');
+        if (/\b(?:decision|root cause|diagnosis|finding|chose|fixed)\b\s*[:—-]/i.test(clean)) {
+          keyDecisions.push(clean);
+        }
+        if (keyDecisions.length >= 4) break;
+      }
+    }
+    const openRisks = [];
+    if (typeof candidate?.error === 'string' && candidate.error.trim()) {
+      openRisks.push(`Prior run error: ${candidate.error.trim()}`);
+    }
+    if (reason === 'quota_breaker_failover') {
+      openRisks.push(`Quota failover from ${fromModel || fromCli} to ${toModel || toCli}; avoid repeating completed discovery.`);
+    }
+    if (!priorGoal && !touchedSet.size && !rawCmds.length && !lastAssistant && !openRisks.length) {
+      return null;
+    }
+    packet = createHandoffPacket({
+      ...(hasDiskCwd ? { cwd: handoffCwd } : { repo_key: handoffCwd || sessionId || 'workspace' }),
+      session_id: sessionId,
+      swarm_id: swarmId,
+      from_cli: fromCli || prior?.cli || candidate?.cli || null,
+      from_model: fromModel || prior?.model || candidate?.model || null,
+      goal: priorGoal,
+      touched_files: [...touchedSet],
+      verified_commands: rawCmds,
+      key_decisions: keyDecisions,
+      open_risks: openRisks,
+      summary: lastAssistant,
+    }, { maxBytes: DEFAULT_MAX_PACKET_BYTES });
+    validation = validateHandoffPacket(packet, hasDiskCwd ? handoffCwd : null);
+  }
+
+  const prompt = renderHandoffPacketPrompt(packet, validation, { maxBytes: DEFAULT_MAX_PACKET_BYTES });
+  if (!prompt) return null;
+
+  return {
+    recommended: true,
+    mode: 'portable_packet',
+    reason,
+    from_cli: fromCli || packet.from_cli || null,
+    to_cli: toCli || null,
+    from_model: fromModel || packet.from_model || null,
+    to_model: toModel || null,
+    source_run_id: candidate?.run_id || null,
+    source_session_id: sessionId,
+    packet,
+    validation,
+    prompt,
   };
 }
 
@@ -612,6 +847,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     goal = '',
     context = '',
     constraints = '',
+    cwd = '',
     access = 'change',
     workspace = 'inherit',
     workSplit = 'balanced',
@@ -693,6 +929,27 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     nowMs,
   });
 
+  const quotaFailover = resolveQuotaFailoverCandidate({
+    baseModel,
+    baseTier,
+    target,
+    cfg,
+    sharedBreaker,
+    explicitModel,
+  });
+  let crossRuntimeSignal = quotaFailover
+    ? {
+        reason: 'quota_breaker_failover',
+        from_cli: latestPrior?.cli || latestCandidate?.cli || quotaFailover.from_cli,
+        to_cli: quotaFailover.to_cli,
+        from_model: latestPrior?.model || latestCandidate?.model || quotaFailover.from_model,
+        to_model: quotaFailover.to_model,
+        to_tier: quotaFailover.to_tier,
+        prior: latestPrior,
+        candidate: latestCandidate,
+      }
+    : null;
+
   // 1. Evaluate `continue`
   let continueCandidate = { action: 'continue', feasible: false, est_cost: Infinity, model: baseModel, effort: baseEffort, reason: 'no_candidate' };
   let continueRunId = null;
@@ -715,7 +972,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     continuePriorTokens = kPrior;
   } else if (latestCandidate && latestCandidate.state === 'finished') {
     const compat = checkWarmCompatibility(latestPrior, latestCandidate, target, {
-      workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs,
+      workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker,
     });
     if (compat.ok) {
       const hHot = extractPriorCacheHitRatio(latestPrior, latestCandidate);
@@ -735,29 +992,42 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
       continuePriorTokens = kPrior;
     } else {
       continueCandidate.reason = compat.reason;
+      if (!crossRuntimeSignal && compat.handoff_eligible) {
+        crossRuntimeSignal = {
+          reason: compat.reason,
+          from_cli: compat.from_cli,
+          to_cli: compat.to_cli,
+          from_model: compat.from_model,
+          to_model: compat.to_model || baseModel,
+          to_tier: baseTier,
+          prior: latestPrior,
+          candidate: latestCandidate,
+        };
+      }
     }
   } else if (latestCandidate) {
     continueCandidate.reason = `latest_state_${latestCandidate.state || 'unknown'}`;
   }
 
   // 2. Evaluate `fork` (`fork-from-checkpoint`)
-  let forkCandidateMeta = { action: 'fork', feasible: false, est_cost: Infinity, model: baseModel, effort: baseEffort, reason: 'no_checkpoint' };
+  let forkCandidateMeta = /** @type {Record<string, any>} */ ({ action: 'fork', feasible: false, est_cost: Infinity, model: baseModel, effort: baseEffort, reason: 'no_checkpoint' });
   let forkRunId = null;
   let forkCheckpointType = null;
   let forkTargetCandidate = null;
   let forkTargetPrior = null;
   let forkNeedsSummaryCarryover = false;
+  let forkSelectedTier = baseTier;
 
   if (explicitFresh) {
     forkCandidateMeta.reason = 'explicit_fresh';
   } else if (!explicitSessionId && latestCandidate) {
     let picked = latestCandidate;
     let pickedPrior = latestPrior;
-    let compat = checkForkCompatibility(pickedPrior, picked, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs });
+    let compat = checkForkCompatibility(pickedPrior, picked, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker });
 
     // If latest failed/interrupted has no checkpoint, fall back to latest clean finished checkpoint if available
     if (!compat.ok && picked.state !== 'finished' && latestFinished) {
-      const cleanCompat = checkForkCompatibility(finishedPrior, latestFinished, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs });
+      const cleanCompat = checkForkCompatibility(finishedPrior, latestFinished, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker });
       if (cleanCompat.ok) {
         picked = latestFinished;
         pickedPrior = finishedPrior;
@@ -793,6 +1063,57 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
       };
     } else {
       forkCandidateMeta.reason = compat.reason;
+      if (!crossRuntimeSignal && compat.handoff_eligible) {
+        crossRuntimeSignal = {
+          reason: compat.reason,
+          from_cli: compat.from_cli,
+          to_cli: compat.to_cli,
+          from_model: compat.from_model,
+          to_model: compat.to_model || baseModel,
+          to_tier: baseTier,
+          prior: pickedPrior,
+          candidate: picked,
+        };
+      }
+    }
+  }
+
+  // 2b. Portable Cross-CLI / Cross-Model / Quota-Failover Handoff Envelope
+  let portableHandoff = null;
+  if (!explicitFresh && !explicitSessionId && crossRuntimeSignal) {
+    portableHandoff = buildPortableHandoffRecommendation({
+      reason: crossRuntimeSignal.reason,
+      fromCli: crossRuntimeSignal.from_cli,
+      toCli: crossRuntimeSignal.to_cli,
+      fromModel: crossRuntimeSignal.from_model,
+      toModel: crossRuntimeSignal.to_model,
+      prior: crossRuntimeSignal.prior,
+      candidate: crossRuntimeSignal.candidate,
+      cwd,
+      sessionsDir,
+    });
+    if (portableHandoff && !forkCandidateMeta.feasible) {
+      const handoffModel = crossRuntimeSignal.to_model || baseModel;
+      const handoffEffort = clampEffortForModel(handoffModel, baseEffort, modelProfiles);
+      const cmTarget = modelUnitCost(handoffModel);
+      const eeTarget = effortMultiplier(handoffEffort);
+      const kPacket = Math.min(2000, Math.max(400, Math.ceil(Buffer.byteLength(portableHandoff.prompt, 'utf8') / 4)));
+      const cost = Math.round(cmTarget * eeTarget * (kPacket + deltaNew + BETA_OUT * oEstBase) + 800 * cmTarget);
+      forkCheckpointType = 'portable_handoff';
+      forkRunId = portableHandoff.source_run_id;
+      forkTargetCandidate = crossRuntimeSignal.candidate;
+      forkTargetPrior = crossRuntimeSignal.prior;
+      forkNeedsSummaryCarryover = false;
+      forkSelectedTier = crossRuntimeSignal.to_tier || baseTier;
+      forkCandidateMeta = {
+        action: 'fork',
+        feasible: true,
+        est_cost: cost,
+        model: handoffModel,
+        effort: handoffEffort,
+        reason: `portable_handoff_${portableHandoff.reason}`,
+        handoff_mode: 'portable_packet',
+      };
     }
   }
 
@@ -845,24 +1166,30 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     : (compactCandidateMeta.feasible ? compactPriorTokens : 0);
   const allowTuning = !explicitModel && !explicitTier && !explicitFamily && !explicitEffort
     && !explicitSessionId && !hasScopedEffortPin && !warmContinueActive;
+  const freshBaseModel = quotaFailover ? quotaFailover.to_model : baseModel;
+  const freshBaseEffort = quotaFailover ? clampEffortForModel(quotaFailover.to_model, baseEffort, modelProfiles) : baseEffort;
+  const freshBaseTier = quotaFailover ? quotaFailover.to_tier : baseTier;
   const freshEval = allowTuning
     ? selectCheaperFreshCandidate({
-        baseModel, baseEffort, baseTier, target, cfg, goal, context, constraints, access,
+        baseModel: freshBaseModel, baseEffort: freshBaseEffort, baseTier: freshBaseTier, target, cfg, goal, context, constraints, access,
         fileCount, deltaNew, hasWarmCard, warmPriorTokens, classifierHint, sharedBreaker,
       })
     : (() => {
+        const cmFresh = modelUnitCost(freshBaseModel);
+        const eeFresh = effortMultiplier(freshBaseEffort);
         const pReexplore = (hasWarmCard
           ? 2000
-          : (warmPriorTokens > 0 ? Math.max(6000, Math.round(warmPriorTokens * 0.25)) : 6000)) * cm;
-        const baselineCost = cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + pReexplore;
+          : (warmPriorTokens > 0 ? Math.max(6000, Math.round(warmPriorTokens * 0.25)) : 6000)) * cmFresh;
+        const baselineCost = cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + (hasWarmCard ? 2000 : 6000) * cm;
+        const cost = cmFresh * eeFresh * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + pReexplore;
         return {
-          model: baseModel,
-          effort: baseEffort,
-          tier: baseTier,
-          cost: baselineCost,
+          model: freshBaseModel,
+          effort: freshBaseEffort,
+          tier: freshBaseTier,
+          cost,
           baselineCost,
-          downgraded: false,
-          reason: explicitFresh ? 'explicit_fresh' : (warmContinueActive ? 'warm_continue_preferred' : 'caller_pinned_fresh'),
+          downgraded: Boolean(quotaFailover),
+          reason: quotaFailover ? 'quota_breaker_failover' : (explicitFresh ? 'explicit_fresh' : (warmContinueActive ? 'warm_continue_preferred' : 'caller_pinned_fresh')),
         };
       })();
 
@@ -876,7 +1203,11 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   };
 
   const candidatesList = [continueCandidate, forkCandidateMeta, compactCandidateMeta, freshCandidateMeta];
-  const baselineFreshCost = Math.round(freshEval.baselineCost);
+  const baselineFreshCost = Math.round(
+    quotaFailover
+      ? cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + (hasWarmCard ? 2000 : 6000) * cm
+      : freshEval.baselineCost,
+  );
 
   let winner;
   if (explicitFresh) {
@@ -906,7 +1237,10 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   } else if (winner.action === 'fork') {
     checkpointRunId = forkRunId;
     checkpointType = forkCheckpointType;
-    if (forkNeedsSummaryCarryover) {
+    selectedTier = forkSelectedTier;
+    if (forkCheckpointType === 'portable_handoff' && portableHandoff?.prompt) {
+      maskedCarryover = portableHandoff.prompt;
+    } else if (forkNeedsSummaryCarryover) {
       const turns = Array.isArray(forkTargetPrior?.turns) ? forkTargetPrior.turns : [];
       const cmds = Array.isArray(forkTargetCandidate?.result?.commands)
         ? forkTargetCandidate.result.commands
@@ -934,10 +1268,15 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
       lastMessage: compactTargetCandidate?.progress?.last_message || compactTargetCandidate?.result?.text,
       error: compactTargetCandidate?.error,
     });
-    maskedCarryover = masked || '## Compacted Session Carryover\nPrior context exceeded threshold; starting clean thread.';
+    maskedCarryover = portableHandoff?.prompt || masked || '## Compacted Session Carryover\nPrior context exceeded threshold; starting clean thread.';
   } else {
     selectedTier = freshEval.tier;
+    if (portableHandoff?.prompt) {
+      maskedCarryover = portableHandoff.prompt;
+    }
   }
+
+  const handoffMode = portableHandoff ? 'portable_packet' : null;
 
   const estSavingsTokens = Math.max(0, baselineFreshCost - winner.est_cost);
   const estSavingsRatio = baselineFreshCost > 0
@@ -956,6 +1295,8 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     checkpoint_run_id: checkpointRunId,
     checkpoint_type: checkpointType,
     masked_carryover: maskedCarryover,
+    handoff_mode: handoffMode,
+    handoff_packet: portableHandoff,
     candidates: candidatesList,
     baseline_fresh_cost: baselineFreshCost,
     chosen_est_cost: winner.est_cost,
@@ -995,6 +1336,8 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
       checkpoint_run_id: baseAction === 'fresh' ? null : (scoredOff.baseline_decision?.prior_run_id || null),
       checkpoint_type: null,
       masked_carryover: null,
+      handoff_mode: null,
+      handoff_packet: null,
       candidates: scoredOff.candidates,
       baseline_fresh_cost: scoredOff.baseline_fresh_cost,
       chosen_est_cost: scoredOff.baseline_fresh_cost,
@@ -1044,6 +1387,8 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
     checkpoint_run_id: scored.checkpoint_run_id,
     checkpoint_type: scored.checkpoint_type,
     masked_carryover: isShadow ? null : scored.masked_carryover,
+    handoff_mode: scored.handoff_mode,
+    handoff_packet: scored.handoff_packet,
     candidates: scored.candidates,
     baseline_fresh_cost: scored.baseline_fresh_cost,
     chosen_est_cost: scored.chosen_est_cost,

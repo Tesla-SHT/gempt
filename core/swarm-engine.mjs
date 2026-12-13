@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isValidSessionId, resolvePath, withinPath } from './state.mjs';
+import {
+  DEFAULT_MAX_PACKET_BYTES,
+  createHandoffPacket,
+  loadLatestHandoffPacket,
+  renderHandoffPacketPrompt,
+  saveHandoffPacket,
+  validateHandoffPacket,
+} from './handoff-packet.mjs';
 import { removeBranchWorkspace, removeShareWorktree } from './worktrees.mjs';
 import { detectAvailableRunners, nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
@@ -152,7 +161,16 @@ export function buildWorkerInstructions({ swarmId, workerName, brief, seq, regis
   ].join('\n');
 }
 
-export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } = /** @type {Record<string, any>} */ ({})) {
+export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000, handoffPrompt = '' } = /** @type {Record<string, any>} */ ({})) {
+  const handoffBlock = typeof handoffPrompt === 'string' && handoffPrompt.trim()
+    ? handoffPrompt.trim().slice(0, Math.min(8192, maxChars))
+    : '';
+  const historyBudget = handoffBlock
+    ? Math.max(0, maxChars - handoffBlock.length - (messages.length ? 2 : 0))
+    : maxChars;
+  if (!messages.length) return handoffBlock;
+  if (historyBudget <= 0) return handoffBlock;
+
   const marker = '[earlier history truncated]';
   const start = Math.max(0, messages.length - maxPosts);
   const selected = [];
@@ -161,7 +179,7 @@ export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } 
   for (let index = messages.length - 1; index >= start && selected.length < maxPosts; index--) {
     const separator = selected.length ? 1 : 0;
     const markerReserve = marker.length + 1;
-    const available = maxChars - used - separator - markerReserve;
+    const available = historyBudget - used - separator - markerReserve;
     if (available <= 0) { truncated = true; break; }
     const full = `#${messages[index].seq} ${messages[index].text}`;
     const line = full.length > available ? full.slice(-available) : full;
@@ -170,7 +188,182 @@ export function boundForkHistory(messages, { maxPosts = 40, maxChars = 16_000 } 
     used += separator + line.length;
     if (line !== full) break;
   }
-  return [truncated ? marker : '', ...selected].filter(Boolean).join('\n');
+  const rawHistory = [truncated ? marker : '', ...selected].filter(Boolean).join('\n');
+  return [handoffBlock, rawHistory].filter(Boolean).join('\n\n');
+}
+
+function extractDecisionsFromTexts(texts) {
+  const out = [];
+  for (const raw of texts) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    for (const line of raw.split(/\r?\n/)) {
+      const clean = line.trim().replace(/^[-*•]\s*/, '');
+      if (/\b(?:decision|root cause|diagnosis|finding|chose|fixed|verified)\b\s*[:—-]/i.test(clean)) {
+        out.push(clean);
+      }
+      if (out.length >= 6) return out;
+    }
+  }
+  return out;
+}
+
+function recordWorkerTurnHandoff({
+  swarmId,
+  swarmAgent,
+  worker,
+  runId,
+  sessionId,
+  outcome,
+  result,
+  errText,
+  authored,
+  lastReport,
+  autoPost,
+  sessionsDir,
+}) {
+  if (!sessionsDir || ['monitor', 'narrator'].includes(worker?.role)) return null;
+  try {
+    const packetCwd = worker?.worktree_path || outcome?.cwd || worker?.source_cwd || '';
+    const hasDiskCwd = Boolean(packetCwd && existsSync(packetCwd));
+    const touchedFiles = [];
+    for (const list of [
+      outcome?.changed_files,
+      result?.changed_files,
+      outcome?.progress?.touched_files,
+      result?.touched_files,
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const file of list) {
+        if (typeof file === 'string' && file.trim() && !touchedFiles.includes(file.trim())) {
+          touchedFiles.push(file.trim());
+        }
+      }
+    }
+    const rawCommands = [
+      ...(Array.isArray(result?.commands) ? result.commands : []),
+      ...(Array.isArray(outcome?.result?.commands) ? outcome.result.commands : []),
+      ...(Array.isArray(outcome?.progress?.recent_commands) ? outcome.progress.recent_commands : []),
+    ];
+    if (outcome?.verify_cmd && outcome?.verify_status) {
+      rawCommands.push({
+        cmd: outcome.verify_cmd,
+        ok: outcome.verify_status === 'passed',
+        summary: `verify=${outcome.verify_status}`,
+      });
+    }
+    const summaryText = stripSummaryHeader(
+      lastReport?.text || result?.text || outcome?.progress?.last_message || autoPost?.text || errText || '',
+    );
+    const keyDecisions = extractDecisionsFromTexts([
+      ...authored.map((m) => m.text),
+      summaryText,
+    ]);
+    const openRisks = [];
+    if (errText) openRisks.push(`Turn ended with error: ${errText}`);
+    if (outcome?.verify_status && outcome.verify_status !== 'passed') {
+      openRisks.push(`Verification status: ${outcome.verify_status}`);
+    }
+    if (!summaryText && !touchedFiles.length && !rawCommands.length && !openRisks.length && !worker?.brief) {
+      return null;
+    }
+    return saveHandoffPacket(sessionsDir, {
+      ...(hasDiskCwd ? { cwd: packetCwd } : { repo_key: worker?.source_cwd || swarmId }),
+      session_id: result?.session_id || sessionId || worker?.session_id || null,
+      swarm_id: swarmId,
+      from_worker: swarmAgent,
+      run_id: runId || worker?.run_id || null,
+      from_cli: result?.cli || outcome?.cli || worker?.cli || null,
+      from_model: result?.model || outcome?.model || worker?.model || null,
+      goal: worker?.brief || worker?.task_summary || outcome?.goal || '',
+      touched_files: touchedFiles,
+      verified_commands: rawCommands,
+      key_decisions: keyDecisions,
+      open_risks: openRisks,
+      summary: summaryText,
+    }, { maxBytes: DEFAULT_MAX_PACKET_BYTES });
+  } catch {
+    return null;
+  }
+}
+
+function buildSwarmForkHandoffPrompt({
+  swarmId,
+  parentName,
+  parentWorker,
+  session,
+  memory,
+  cwd,
+  sessionsDir,
+}) {
+  const forkCwd = cwd || parentWorker?.worktree_path || parentWorker?.source_cwd || '';
+  const hasDiskCwd = Boolean(forkCwd && existsSync(forkCwd));
+  let packet = null;
+  let validation = null;
+
+  if (sessionsDir) {
+    const queries = [
+      { ...(hasDiskCwd ? { cwd: forkCwd } : {}), swarmId, fromWorker: parentName, ...(parentWorker?.session_id ? { sessionId: parentWorker.session_id } : {}) },
+      { ...(hasDiskCwd ? { cwd: forkCwd } : {}), swarmId, fromWorker: parentName },
+      { swarmId, fromWorker: parentName },
+    ];
+    for (const query of queries) {
+      const candidate = loadLatestHandoffPacket(sessionsDir, query);
+      if (!candidate) continue;
+      const checked = validateHandoffPacket(candidate, hasDiskCwd ? forkCwd : null);
+      if (checked.usable) {
+        packet = candidate;
+        validation = checked;
+        break;
+      }
+    }
+  }
+
+  if (!packet) {
+    const touchedFiles = [];
+    for (const list of [
+      session?.changed_files,
+      session?.result?.changed_files,
+      session?.progress?.touched_files,
+      session?.result?.touched_files,
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const file of list) {
+        if (typeof file === 'string' && file.trim() && !touchedFiles.includes(file.trim())) {
+          touchedFiles.push(file.trim());
+        }
+      }
+    }
+    const commands = [
+      ...(Array.isArray(session?.result?.commands) ? session.result.commands : []),
+      ...(Array.isArray(session?.progress?.recent_commands) ? session.progress.recent_commands : []),
+    ];
+    const lastReply = session?.turns?.findLast((turn) => turn.role === 'assistant')?.content || session?.result?.text || '';
+    const lastBoardText = memory.at(-1)?.text || '';
+    const summary = stripSummaryHeader(lastBoardText || (typeof lastReply === 'string' ? lastReply : ''));
+    const goal = parentWorker?.brief || parentWorker?.task_summary || '';
+    const openRisks = parentWorker?.error ? [`Parent worker error: ${parentWorker.error}`] : [];
+    const keyDecisions = extractDecisionsFromTexts([...memory.map((m) => m.text), summary]);
+    if (!goal && !summary && !touchedFiles.length && !commands.length && !openRisks.length) {
+      return '';
+    }
+    packet = createHandoffPacket({
+      ...(hasDiskCwd ? { cwd: forkCwd } : { repo_key: parentWorker?.source_cwd || swarmId }),
+      session_id: parentWorker?.session_id || session?.session_id || null,
+      swarm_id: swarmId,
+      from_worker: parentName,
+      from_cli: session?.cli || parentWorker?.cli || null,
+      from_model: session?.model || parentWorker?.model || null,
+      goal,
+      touched_files: touchedFiles,
+      verified_commands: commands,
+      key_decisions: keyDecisions,
+      open_risks: openRisks,
+      summary,
+    }, { maxBytes: DEFAULT_MAX_PACKET_BYTES });
+    validation = validateHandoffPacket(packet, hasDiskCwd ? forkCwd : null);
+  }
+
+  return renderHandoffPacketPrompt(packet, validation, { maxBytes: DEFAULT_MAX_PACKET_BYTES });
 }
 
 async function withHeadNudge(goal, swarmId, worker, sessionsDir, delivery = /** @type {Record<string, any>} */ ({})) {
@@ -781,6 +974,21 @@ export async function onWorkerTurnFinished({
   }, { sessionsDir: resolvedSessions, expectedState: worker.state, expectedRun: worker.run_id });
   if (!finished) return { skipped: true, reason: 'state changed' };
 
+  const handoffSaved = recordWorkerTurnHandoff({
+    swarmId,
+    swarmAgent,
+    worker: finished,
+    runId,
+    sessionId,
+    outcome,
+    result,
+    errText,
+    authored,
+    lastReport,
+    autoPost,
+    sessionsDir: resolvedSessions,
+  });
+
   await progressDependencies(swarmId, {
     sessionsDir: resolvedSessions,
     configPath,
@@ -804,7 +1012,13 @@ export async function onWorkerTurnFinished({
     try {
       await handleSwarmAction({ action: 'model', swarm_id: swarmId, name: swarmAgent, ...runtime }, deliveryOptions);
       const deliveries = !implicit && autoPost ? await routeBoardDeliveries(swarmId, deliveryOptions) : [];
-      return { state: nextState, auto_post: autoPost, deliveries, ...boardStats };
+      return {
+        state: nextState,
+        auto_post: autoPost,
+        deliveries,
+        ...boardStats,
+        ...(handoffSaved?.packet?.id ? { handoff_packet_id: handoffSaved.packet.id } : {}),
+      };
     } catch {
       // The queued selection survives a failed dispatch and can apply on a later wake.
     }
@@ -821,7 +1035,13 @@ export async function onWorkerTurnFinished({
       });
     }
   }
-  return { state: nextState, auto_post: autoPost, deliveries, ...boardStats };
+  return {
+    state: nextState,
+    auto_post: autoPost,
+    deliveries,
+    ...boardStats,
+    ...(handoffSaved?.packet?.id ? { handoff_packet_id: handoffSaved.packet.id } : {}),
+  };
 }
 
 function expandWorkerSpecs(args) {
@@ -1083,8 +1303,22 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
       const lastReply = session?.turns?.findLast((turn) => turn.role === 'assistant')?.content || session?.result?.text;
       const fallbackReply = typeof lastReply === 'string' && lastReply.length > 16_000
         ? `${lastReply.slice(-(16_000 - 32))}\n[earlier history truncated]` : lastReply;
-      forkContext = [source?.brief || source?.task_summary, !memory.length && fallbackReply, boundForkHistory(memory),
-        `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`].filter(Boolean).join('\n');
+      const handoffPrompt = buildSwarmForkHandoffPrompt({
+        swarmId,
+        parentName: args.fork,
+        parentWorker: source,
+        session,
+        memory,
+        cwd: ctx.cwd || source?.worktree_path || source?.source_cwd,
+        sessionsDir: ctx.sessionsDir,
+      });
+      const boundedHistory = boundForkHistory(memory, { handoffPrompt });
+      forkContext = [
+        boundedHistory,
+        !handoffPrompt && (source?.brief || source?.task_summary),
+        !memory.length && fallbackReply,
+        `Everything before this turn is @${args.fork}'s memory. Do not redo its work or answer its old requests. Follow your own assignment.`,
+      ].filter(Boolean).join('\n');
     }
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
     const rosterBeforeAdd = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
@@ -1266,10 +1500,24 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
         meta: { model_switch: { model: nextModel, tier: nextTier, cli: nextCli } },
       }, { sessionsDir: ctx.sessionsDir });
       const formatted = formatBoardMessagesForWorker([notice]);
-      const { goal, readThrough } = await withHeadNudge(formatted.text, swarmId, worker, ctx.sessionsDir, formatted);
-      await markDelivered(swarmId, [notice.seq], workerName, { sessionsDir: ctx.sessionsDir });
+      const isCrossRuntimeSwitch = (nextCli && worker.cli && nextCli !== worker.cli)
+        || (nextModel && worker.model && nextModel !== worker.model);
       const resumeCwd = (worker.workspace === 'branch' ? worker.source_cwd : worker.worktree_path)
         || worker.source_cwd || overview.swarm.cwd || ctx.cwd;
+      const switchHandoffPrompt = isCrossRuntimeSwitch
+        ? buildSwarmForkHandoffPrompt({
+            swarmId,
+            parentName: workerName,
+            parentWorker: worker,
+            session: isValidSessionId(worker.session_id) ? readJsonSafe(join(ctx.sessionsDir, `${worker.session_id}.json`)) : null,
+            memory: [],
+            cwd: resumeCwd,
+            sessionsDir: ctx.sessionsDir,
+          })
+        : '';
+      const switchBaseGoal = [switchHandoffPrompt, formatted.text].filter(Boolean).join('\n\n');
+      const { goal, readThrough } = await withHeadNudge(switchBaseGoal, swarmId, worker, ctx.sessionsDir, formatted);
+      await markDelivered(swarmId, [notice.seq], workerName, { sessionsDir: ctx.sessionsDir });
       run = await ctx.dispatchRunImpl({
         run_id: runId,
         goal,
