@@ -462,6 +462,14 @@
           <section id="work-controls" class="work-controls" tabindex="-1" aria-labelledby="work-label">
             <fieldset class="control-fieldset">
               <legend id="work-label" class="control-legend">工作分工</legend>
+              <div class="work-scope">
+                <span id="work-scope-status" aria-live="polite">
+                  <strong id="work-active"></strong>
+                  <span id="work-source" class="inline-state-badge"></span>
+                  <span id="work-global"></span>
+                </span>
+                <button class="pill-copy-btn" id="work-follow-global" type="button" hidden disabled>跟随全局</button>
+              </div>
               <div id="work-options" class="work-options"></div>
               <span id="work-detail" class="control-hint" aria-live="polite"></span>
               <div id="token-ratio-card" class="token-ratio-card" hidden>

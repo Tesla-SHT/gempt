@@ -1,7 +1,17 @@
-import { tr, locale, localizedFormat, errorText } from '../i18n.js';
+import { tr, trAction, locale, localizedFormat, errorText } from '../i18n.js';
 import { EFFORT_HINTS, EFFORT_LABELS, EFFORT_NAMES, SANDBOX_HINTS, SANDBOX_NAMES } from './console-constants.js';
 import { orderRunFamily, formatRootRunTotals } from './run-family.js';
 import { consolePreference } from './console-preferences.js';
+
+export function workSplitStatus(state) {
+  const { effective, source, global } = state.work_split_scope || { effective: state.work_split, source: 'global' };
+  const label = mode => tr(state.work_profiles?.[mode]?.label || mode);
+  return {
+    active: state.can_scope_conversation ? tr('此对话生效：{0}', label(effective)) : tr('当前生效：{0}', label(effective)),
+    source: source === 'profile' ? tr('预设') : source === 'conversation' ? tr('对话覆盖') : tr('全局默认'),
+    global: source === 'global' ? '' : tr('全局默认：{0}', label(global)),
+  };
+}
 
 export function consolePolicy(ctx) {
 function titleCaseTier(id) {
@@ -75,6 +85,16 @@ function renderSetupBanner(state) {
 function renderWorkSplit(state) {
     const profiles = state.work_profiles;
     if (!profiles) return;
+    const status = workSplitStatus(state);
+    ctx.$('work-label').textContent = state.scope === 'global' ? tr('工作分工 · 正在编辑全局默认') : tr('工作分工 · 正在编辑此对话');
+    ctx.$('work-active').textContent = status.active;
+    ctx.$('work-source').textContent = status.source;
+    ctx.$('work-global').textContent = status.global;
+    ctx.$('work-global').hidden = !status.global;
+    const follow = ctx.$('work-follow-global');
+    follow.hidden = !state.can_scope_conversation || !['conversation', 'profile'].includes(state.work_split_scope?.source);
+    follow.disabled = settingDisabled(state, 'work_split');
+    follow.textContent = trAction('跟随全局');
     const list = ctx.$('work-options');
     if (!list.children.length) {
       for (const [id, profile] of Object.entries(profiles)) {

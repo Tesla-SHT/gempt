@@ -272,7 +272,7 @@ test('Node hook emits entry banners and one user-only alert per context mileston
   }
 });
 
-test('hook combines work split and concurrency guidance and refreshes it when concurrency changes', (t) => {
+test('hook announces concurrency with the mode and stays quiet on concurrency-only changes', (t) => {
   const f = fixture(t);
   mkdirSync(dirname(f.configPath));
   const health = join(f.root, 'app-server.json');
@@ -307,11 +307,18 @@ test('hook combines work split and concurrency guidance and refreshes it when co
   const turn = { hookEventName: 'PreInvocation', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'Check the build' };
   assert.equal(JSON.parse(readFileSync(statePath)).routing_key, 'delegate:parallel');
   setPolicy('delegate', 'solo');
-  const refresh = invoke(conversationId, turn).injectSteps[0].systemMessage.systemMessage;
-  assert.match(refresh, /\[GemPT Delegate\] concurrency=solo/);
-  assert.match(refresh, guidance.solo);
-  assert.equal(JSON.parse(readFileSync(statePath)).routing_key, 'delegate:solo');
+  assert.deepEqual(invoke(conversationId, turn), {});
+  assert.deepEqual(invoke(conversationId, { hookEventName: 'SessionStart' }), {});
+  assert.equal(JSON.parse(readFileSync(statePath)).routing_key, 'delegate:parallel');
   assert.deepEqual(invoke(conversationId, { ...turn, invocationNum: 1 }), {});
+  for (const hookEventName of ['SessionStart', 'PreInvocation', 'PreInvocation']) {
+    assert.deepEqual(invoke('', { ...turn, hookEventName }), {});
+  }
+  setPolicy('balanced', 'solo');
+  const refresh = invoke(conversationId, turn).injectSteps[0].systemMessage.systemMessage;
+  assert.match(refresh, /\[GemPT Balanced\] concurrency=solo/);
+  assert.match(refresh, guidance.solo);
+  assert.deepEqual(invoke(conversationId, turn), {});
   for (const [id, invalid] of [['unknown', 'invalid'], ['array', ['solo']]]) {
     setPolicy('delegate', invalid);
     const banner = invoke(`invalid-concurrency-${id}`, { hookEventName: 'SessionStart' });
@@ -730,6 +737,8 @@ test('hook atomically shares each turn quota across concurrent tools, discovery 
   assert.equal(await tool('gpt_run', inspect), 'deny');
   assert.equal(await tool('gpt_ask'), 'allow');
   assert.equal(JSON.parse(readFileSync(hookStatePath(f.configPath, conversationId))).inspect_run_count, 1);
+  await call({ hookEventName: 'PreInvocation', invocationNum: 0, turnId: 'late' });
+  assert.equal(await tool('gpt_run', inspect), 'deny');
   for (const identity of [{ turnId: 'one' }, { turnId: 'two' }, { invocationId: 'three' }]) {
     await call({ hookEventName: 'PreInvocation', invocationNum: 0, ...identity });
     assert.equal(await tool('gpt_run', inspect), 'allow');
@@ -1039,15 +1048,17 @@ test('Antigravity installer replaces a legacy target and stages a runnable Node-
   const hook = hooks['gempt-work-split'].SessionStart[0].command;
   assert.ok(hook.includes('work_split_hook.mjs'));
   assert.doesNotMatch(hook, /python/i);
+  const sessionStart = conversationId => JSON.stringify({ hookEventName: 'SessionStart', conversationId });
+  const input = sessionStart('node-smoke');
   const hookResult = process.platform === 'win32'
-    ? jsonProcess(command, [join(target, 'work_split_hook.mjs')], { cwd: f.root, env, input: '{"hookEventName":"SessionStart"}' })
-    : jsonProcess('sh', ['-c', hook], { cwd: f.root, env, input: '{"hookEventName":"SessionStart"}' });
+    ? jsonProcess(command, [join(target, 'work_split_hook.mjs')], { cwd: f.root, env, input })
+    : jsonProcess('sh', ['-c', hook], { cwd: f.root, env, input });
   assert.ok(hookResult.injectSteps[0].systemMessage.systemMessage.startsWith(`GemPT v${GEMPT_VERSION} active:`));
   await t.test('cached Python hook forwards SessionStart to Node', (t) => {
     const python = [process.env.PYTHON_BIN, 'python3', 'python'].filter(Boolean)
       .find((candidate) => spawnSync(candidate, ['-I', '-c', 'import sys'], { windowsHide: true }).status === 0);
     if (!python) return t.skip('A legacy Python launcher is needed to exercise the compatibility bridge.');
-    const throughBridge = jsonProcess(python, ['-I', bridge], { cwd: f.root, env, input: '{"hookEventName":"SessionStart"}' });
+    const throughBridge = jsonProcess(python, ['-I', bridge], { cwd: f.root, env, input: sessionStart('bridge-smoke') });
     assert.deepEqual(throughBridge, hookResult);
   });
   const first = 'a'.repeat(32);
@@ -2069,6 +2080,36 @@ test('network access and unrestricted inspection apply to new, resumed and forke
   assert.deepEqual(turnParams().sandboxPolicy, { type: 'dangerFullAccess' });
   controls.resumeSandbox = 'workspaceWrite';
   await assert.rejects(run({ session_id: full.session_id }), /did not confirm the requested workspace, sandbox/);
+});
+
+test('ordinary work split switches resume the same exec session and Codex thread', async t => {
+  const f = fixture(t);
+  const usage = { inputTokens: 2400, outputTokens: 100, totalTokens: 2500 };
+  const packets = await appFixture(t, f, { usage: [{ total: usage, last: usage }] });
+  const config = JSON.parse(readFileSync(f.configPath));
+  const host = 'switch-host';
+  await updateHostContext(host, [f.cwd], f);
+  await bindToolCwd(host, f.cwd, f);
+  const runs = [];
+  for (const work_split of ['copilot', 'balanced', 'delegate', 'copilot']) {
+    config.conversation_bindings = { [host]: { overrides: { routing_policy: { work_split } } } };
+    writeFileSync(f.configPath, JSON.stringify(config));
+    const run = await dispatchRun({ goal: 'Verify this change', cwd: f.cwd, access: 'change' },
+      { ...f, waitSec: 5, returnRecord: true });
+    assert.equal(run.state, 'finished', run.error);
+    assert.equal(run.work_split, work_split);
+    assert.equal(run.policy_conversation_id, host);
+    runs.push(run);
+  }
+  assert.ok(runs[0].codex_thread_id);
+  for (const run of runs.slice(1)) {
+    assert.equal(run.session_id, runs[0].session_id);
+    assert.equal(run.codex_thread_id, runs[0].codex_thread_id);
+    assert.equal(run.model, runs[0].model);
+    assert.equal(run.sandbox, runs[0].sandbox);
+  }
+  assert.deepEqual(packets.filter(packet => packet.method === 'thread/resume').map(packet => packet.params.threadId),
+    Array(3).fill(runs[0].codex_thread_id));
 });
 
 test('automatic exec continuation matches host, directory, CLI and model, honors fresh, token budget and expiry', async (t) => {

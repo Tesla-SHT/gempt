@@ -506,8 +506,10 @@ export function isWorkSplitExecEnabled(mode) {
   return !['gemini', 'assist'].includes(normalized);
 }
 
-export function workSplitBypass(configPath, host) {
+export function workSplitBypass(configPath, host, mode) {
   const state = typeof host === 'string' && host && readJsonSafe(hookStatePath(configPath, host));
+  const active = state?.active_work_split ?? state?.routing_key?.split(':')[0];
+  if (!mode || active !== mode) return false;
   return Boolean(state?.turn_key && state.fresh_bypass_turn === state.turn_key);
 }
 
@@ -617,9 +619,11 @@ export function hookStatePath(configPath, conversationId) {
   return join(dirname(configPath), 'hook-state', key + '.json');
 }
 
-export function sessionPolicyHost(args, session) {
-  return args.host_conversation_id?.trim() || (session && Object.hasOwn(session, 'policy_conversation_id')
-    ? session.policy_conversation_id : session?.host_conversation_id) || null;
+export function sessionPolicyHost(args, session, fallback = null) {
+  const explicit = args.host_conversation_id?.trim();
+  if (explicit) return explicit;
+  if (session && Object.hasOwn(session, 'policy_conversation_id')) return session.policy_conversation_id || null;
+  return session?.host_conversation_id || fallback;
 }
 
 export function resolveEffectiveConfig(rawCfg, hostConversationId) {
@@ -631,6 +635,7 @@ export function resolveEffectiveConfig(rawCfg, hostConversationId) {
   for (const [path, , valid] of policyFields) {
     sources[path] = 'global';
     for (const [source, layer] of [['profile', profile], ['conversation', binding?.overrides]]) {
+      if (path === 'routing_policy.work_split' && source === 'profile' && binding?.follow_global_work_split) continue;
       const value = policyValue(layer, path);
       if (!valid(value)) continue;
       cfg = setPolicyValue(cfg, path, value);
@@ -698,8 +703,10 @@ export function editConversationPolicy(data, hostId, edit) {
   if (!result.next) return result;
   let bindings = { ...data.conversation_bindings };
   const prior = own(bindings, hostId);
+  const preset = prior?.profile ? { profile: prior.profile,
+    ...(prior.follow_global_work_split ? { follow_global_work_split: true } : {}) } : {};
   const inherited = policySnapshot(resolveEffectiveConfig({
-    ...data, conversation_bindings: { [hostId]: { profile: prior?.profile } },
+    ...data, conversation_bindings: { [hostId]: preset },
   }, hostId));
   const edited = policySnapshot(result.next);
   let overrides = {};
@@ -708,7 +715,7 @@ export function editConversationPolicy(data, hostId, edit) {
     if (value !== policyValue(inherited, path)) overrides = setPolicyValue(overrides, path, value);
   }
   if (Object.keys(overrides).length || prior?.profile) {
-    bindings = { ...bindings, [hostId]: { ...(prior?.profile ? { profile: prior.profile } : {}), overrides, updated_at: new Date().toISOString() } };
+    bindings = { ...bindings, [hostId]: { ...preset, overrides, updated_at: new Date().toISOString() } };
   } else delete bindings[hostId];
   return { next: { ...data, conversation_bindings: bindings }, response: result.response };
 }
@@ -757,6 +764,20 @@ export function changeProfile(body, { configPath, conversationId, scope } = /** 
         break;
       case 'reset':
         if (!host) return invalid('Conversation is not bound.');
+        if (body.field != null) {
+          if (body.field !== 'work_split') return invalid('Invalid profile operation.');
+          const prior = own(bindings, host);
+          const overrides = { ...prior?.overrides };
+          const routing = { ...overrides.routing_policy };
+          delete routing.work_split;
+          if (Object.keys(routing).length) overrides.routing_policy = routing;
+          else delete overrides.routing_policy;
+          if (prior?.profile || Object.keys(overrides).length) {
+            bindings[host] = { ...prior, overrides, ...(prior.profile ? { follow_global_work_split: true } : {}),
+              updated_at: new Date().toISOString() };
+            break;
+          }
+        }
         delete bindings[host];
         break;
       default: return invalid('Invalid profile operation.');

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { resolveConfigPath, resolveSessionsDir, readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
 import { checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
-import { readHostContext } from './host-context.mjs';
+import { readDispatchContext } from './host-context.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journal.mjs';
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
@@ -516,30 +516,27 @@ export function runWithinRoot(record, root) {
 }
 
 function dispatchHostContext(config, sourceCwd, requestedCwd) {
-  const source = readHostContext(config, sourceCwd, { preferToolCwd: true });
+  const source = readDispatchContext(config, sourceCwd);
   if (samePath(sourceCwd, requestedCwd)) return source;
-  const requested = readHostContext(config, requestedCwd, { preferToolCwd: true });
+  const requested = readDispatchContext(config, requestedCwd);
   return requested.recorded_at_ms || !source.conversation_id ? requested : source;
 }
 
-function dispatchPolicyHost(args, prior, context, raw) {
-  const explicit = sessionPolicyHost(args, prior);
-  if (explicit) return explicit;
-  if (!prior && context.recorded_at_ms) return context.conversation_id;
-  const inferred = prior?.host_conversation_id || context.conversation_id;
-  return inferred && getWorkSplit(resolveEffectiveConfig(raw, inferred)) === 'autopilot' ? inferred : null;
+export function resolveDispatchHost(configPath, args, prior) {
+  const cwd = typeof args.cwd === 'string' && args.cwd.trim() || prior?.cwd;
+  const sourceCwd = recordSourceCwd({ cwd, source_cwd: prior?.source_cwd }) || cwd;
+  const context = cwd ? dispatchHostContext(configPath, sourceCwd, cwd) : {};
+  const hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || context.conversation_id || null;
+  const policyHost = sessionPolicyHost(args, prior, context.recorded_at_ms ? context.conversation_id : null);
+  return { context, hostId, policyHost, sourceCwd };
 }
 
 export function checkRunPolicy(args, { configPath, sessionsDir }) {
   const prior = args.session_id ? readJsonSafe(join(sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
-  const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : null;
-  const source = cwd && (recordSourceCwd({ cwd, source_cwd: prior?.source_cwd }) || cwd);
-  const context = source ? dispatchHostContext(configPath, source, cwd) : {};
-  const raw = readJsonSafe(configPath);
-  const host = dispatchPolicyHost(args, prior, context, raw);
-  const cfg = resolveEffectiveConfig(raw, host);
-  return checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_run', args, {
-    bypass: workSplitBypass(configPath, args.host_conversation_id?.trim() || prior?.host_conversation_id || context.conversation_id),
+  const { policyHost } = resolveDispatchHost(configPath, args, prior);
+  const mode = getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), policyHost));
+  return checkWorkSplitDispatch(mode, 'gpt_run', args, {
+    bypass: workSplitBypass(configPath, policyHost, mode),
   });
 }
 
@@ -909,5 +906,3 @@ export function normalizeCompletedRunFields(record, usage) {
     if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) record.duration_ms = endMs - startMs;
   }
 }
-
-export { dispatchHostContext, dispatchPolicyHost };

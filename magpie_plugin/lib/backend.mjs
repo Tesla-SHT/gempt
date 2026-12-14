@@ -187,10 +187,13 @@ function cachedProbe(path, url, config, magpieConfigDir) {
 function pagePolicy(raw, conversationId, scope) {
   const host = scope === 'global' ? null : conversationId;
   const config = resolveEffectiveConfig(raw, host);
+  const active = host || !conversationId ? config : resolveEffectiveConfig(raw, conversationId);
   const profiles = Object.entries(raw?.profiles || {})
     .filter(([, profile]) => typeof profile?.label === 'string')
     .map(([id, { label }]) => ({ id, label }));
   return { config, fields: { scope: host ? 'conversation' : 'global', scope_meta: config.scope_meta,
+    work_split_scope: { effective: getWorkSplit(active), source: active.scope_meta.sources['routing_policy.work_split'],
+      global: getWorkSplit(raw) },
     can_scope_conversation: Boolean(conversationId), profiles, effective_policy: policySnapshot(config) } };
 }
 

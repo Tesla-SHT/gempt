@@ -76,13 +76,14 @@ export function mountProfileBar($, { tr, readOnly, changeScope, changeProfile })
     $('profile-submit').disabled = busy;
   }
 
-  async function apply(operation) {
+  async function apply(operation, field = undefined) {
     if (busy || readOnly) return;
     const serial = generation;
     busy = true;
     render(state);
     try {
-      const result = await changeProfile({ action: operation, id: selected, label: name.value.trim() });
+      const result = field ? await changeProfile({ action: operation, field }, 'conversation')
+        : await changeProfile({ action: operation, id: selected, label: name.value.trim() });
       if (serial !== generation || !result) return;
       if (result.id) selected = result.id;
       close();
@@ -101,6 +102,12 @@ export function mountProfileBar($, { tr, readOnly, changeScope, changeProfile })
   scope.onchange = () => changeScope(scope.value);
   picker.onchange = () => { selected = picker.value; close(); render(state); };
   $('policy-reset').onclick = () => void apply('reset');
+  $('work-follow-global').onclick = async () => {
+    const button = $('work-follow-global');
+    button.disabled = true;
+    try { await apply('reset', 'work_split'); }
+    finally { if (!readOnly && state?.configured && !button.hidden) button.disabled = false; }
+  };
   $('profile-apply').onclick = () => void apply('apply');
   for (const mode of ['save', 'rename', 'delete']) {
     $('profile-' + mode).onclick = () => {

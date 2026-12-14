@@ -11,7 +11,7 @@ import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_p
 import { createWorkspaceCheckpoint, rollbackWorkspaceCheckpoint } from './checkpoints.mjs';
 import { checkWorkSplitDispatch, CLI_CHOICES, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { createHandoffPacket, renderHandoffPacketPrompt, validateHandoffPacket } from './handoff-packet.mjs';
-import { readHostContext } from './host-context.mjs';
+import { readDispatchContext } from './host-context.mjs';
 import { antigravityApplicationData } from './live-service.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import {
@@ -1381,13 +1381,13 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
     }
   }
 
-  const context = readHostContext(config, resolvedCwd);
+  const context = readDispatchContext(config, resolvedCwd);
   const hostId = args.host_conversation_id?.trim() || context.conversation_id || null;
   const policyHost = sessionPolicyHost({ ...args, host_conversation_id: hostId });
   const rawCfg = readJsonSafe(config);
   const cfg = resolveEffectiveConfig(rawCfg, policyHost);
   const workSplit = getWorkSplit(cfg);
-  const bypass = workSplitBypass(config, hostId);
+  const bypass = workSplitBypass(config, hostId, workSplit);
   const gate = checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'workflow' }, { bypass });
   if (!gate.allowed) throw new Error(gate.reason);
 

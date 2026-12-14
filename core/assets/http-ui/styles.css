@@ -2742,6 +2742,12 @@ button.status-chip:focus-visible {
 .policy-bar input, #policy-profile { min-width: 0; max-width: min(100%, 20em); }
 .policy-bar .execution-choice { row-gap: 6px; }
 .work-controls { display: grid; gap: 15px; border-top: 1px solid var(--gp-border); padding: 14px 0; min-width: 0; }
+.work-scope, #work-scope-status { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; font-size: 12px; overflow-wrap: anywhere; }
+.work-scope { margin: 2px 0; }
+.work-scope .pill-copy-btn { font: inherit; color: var(--gp-fg); border-color: var(--gp-muted); background: transparent; }
+.work-scope .pill-copy-btn:hover { background: var(--gp-pill); }
+.work-scope .pill-copy-btn:disabled { opacity: 0.5; cursor: default; }
+.work-scope [hidden] { display: none; }
 .work-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .work-option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 2px 6px; border: 1px solid var(--gp-border); border-radius: 7px; padding: 7px; cursor: pointer; }
 .work-option input { grid-row: span 2; margin: 0; accent-color: var(--gp-fg); }

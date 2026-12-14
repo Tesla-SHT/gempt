@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { readPageAsset } from '../magpie_plugin/lib/page-assets.mjs';
-import { bindLanguage, english as uiEnglish, tr } from '../magpie_plugin/ui/i18n.js';
+import { bindLanguage, english as uiEnglish, tr, trAction } from '../magpie_plugin/ui/i18n.js';
 import { fmtUsd, renderEconomistTelemetry } from '../magpie_plugin/ui/modules/console-economics.js';
 import { findLocalBuildModules } from '../mcp_app/build.mjs';
 import { english as swarmEnglish, tr as swarmTr } from '../mcp_app/swarm/i18n.js';
@@ -523,7 +523,12 @@ test('mcp_app/build.mjs resolves local node_modules offline without hitting npm 
 
 test('i18n dictionaries include missing EN translations and package.json wires Wave 1/2 tests', (t) => {
   t.after(() => setLanguage('auto'));
+  setLanguage('zh');
+  assert.equal(tr('跟随全局'), '跟随全局');
+  assert.equal(trAction('跟随全局'), '跟随全局');
   setLanguage('en');
+  assert.equal(tr('跟随全局'), 'Following global defaults');
+  assert.equal(trAction('跟随全局'), 'Follow global');
 
   for (const key of ['30天', '正在加载…', '纯文本', '复制代码', '表格', '未完成', '估算节省 (USD)', '文件冲突警告', '等待审批', '丢弃 Worktree']) {
     assert.ok(Object.hasOwn(uiEnglish, key), `Missing EN key in magpie_plugin/ui/i18n.js: ${key}`);

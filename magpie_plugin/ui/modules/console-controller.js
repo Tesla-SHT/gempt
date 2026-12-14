@@ -46,11 +46,11 @@ export function mountConsole(root, transport, {
       void refreshState({ replace: true });
       void refreshRatio();
     },
-    async changeProfile(data) {
+    async changeProfile(data, scope = selection.value) {
       const revision = selection.revision;
       if (!scopeReady || !selection.isCurrent(revision)) { void refreshState({ replace: true }); return; }
       try {
-        const result = await transport.changeProfile({ ...data, scope: selection.value });
+        const result = await transport.changeProfile({ ...data, scope });
         if (!selection.isCurrent(revision)) return;
         await refreshState({ replace: true });
         if (!selection.isCurrent(revision)) return;

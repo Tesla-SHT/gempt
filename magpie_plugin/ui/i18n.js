@@ -5,6 +5,13 @@ export const english = {
   "此对话": "This conversation",
   "全局默认": "Global defaults",
   "跟随全局": "Following global defaults",
+  "跟随全局（操作）": "Follow global",
+  "工作分工 · 正在编辑全局默认": "Work split · Editing global defaults",
+  "工作分工 · 正在编辑此对话": "Work split · Editing this conversation",
+  "当前生效：{0}": "Active · {0}",
+  "此对话生效：{0}": "Active in this conversation · {0}",
+  "全局默认：{0}": "Global default · {0}",
+  "对话覆盖": "Conversation override",
   "使用预设": "Using preset",
   "已自定义覆盖": "Customized",
   "恢复跟随全局": "Use global defaults",
@@ -875,6 +882,10 @@ function resolveLanguage(preference) {
 export function tr(source, ...values) {
   const template = language === 'en' && Object.hasOwn(english, source) ? english[source] : source;
   return values.length ? template.replace(/\{(\d+)\}/g, (token, i) => values[i] ?? token) : template;
+}
+
+export function trAction(source) {
+  return language === 'en' ? english[`${source}（操作）`] ?? tr(source) : source;
 }
 
 export function localizedFormat(Formatter, options) {

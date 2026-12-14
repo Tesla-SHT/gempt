@@ -6,7 +6,7 @@ import { findCodexCli } from '../app-server-manager.mjs';
 import { TurnInterrupted } from '../app-server-run.mjs';
 import { detectAvailableRunners, nativeSessionId } from '../../../core/runners/registry.mjs';
 import { listActiveRoster, runCancelRequested, runDirectory, saveRun } from '../../../core/runs.mjs';
-import { readHostContext } from '../../../core/host-context.mjs';
+import { resolveDispatchHost } from '../../../core/runs-io.mjs';
 import { readHostFreshRatio } from '../../../core/host-fresh.mjs';
 import { readWarmContext, saveWarmContext } from '../../../core/warm-context.mjs';
 import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
@@ -21,7 +21,7 @@ import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
   CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
-  resolveEffectiveConfig, isPairingModelId, workSplitBypass,
+  isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
@@ -206,11 +206,9 @@ export function createExecutionTools({
           }
         }
 
-        let policyHost = policyConversationId === undefined ? sessionPolicyHost(args, priorSession) : policyConversationId;
-        if (!policyHost) {
-          const host = readHostContext(configPath, args.cwd).conversation_id;
-          if (host && getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), host)) === 'autopilot') policyHost = host;
-        }
+        const binding = resolveDispatchHost(configPath, args, priorSession);
+        const policyHost = policyConversationId === undefined ? binding.policyHost : policyConversationId;
+        const hostId = binding.hostId;
         const runtime = await resolveRuntimeConfig({
           configPath, magpieConfigDir: resolvedMagpieDir, hostConversationId: policyHost,
           tierForProbe: args?.tier ?? priorSession?.tier,
@@ -219,7 +217,7 @@ export function createExecutionTools({
           env,
         });
         const workSplit = getWorkSplit(runtime.cfg);
-        const bypass = workSplitBypass(runtime.configPath, policyHost);
+        const bypass = workSplitBypass(runtime.configPath, policyHost, workSplit);
         const gate = checkWorkSplitDispatch(workSplit, 'gpt_ask', args, { bypass });
         if (!gate.allowed) throw new Error(gate.reason);
         const { resolved, autoEffortInfo, paired } = await resolveGptTarget(runtime, args, priorSession, {
@@ -246,7 +244,6 @@ export function createExecutionTools({
           });
         }
 
-        const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
         const limits = { ...runtime.cfg?.limits };
         if (fileList.length && limits.max_total_context_bytes == null && ['assist', 'copilot', 'balanced'].includes(workSplit)) {
           const guardAttachments = workSplit === 'assist' || (hostId && readHostFreshRatio(hostId, {

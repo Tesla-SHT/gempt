@@ -7,9 +7,9 @@ const runtime = existsSync(new URL('./runtime/core/host-context.mjs', import.met
 const [
   { WORKLOAD },
   { cleanupHookState, gitDirectoryCommand, metadataSegment },
-  { bindToolCwd, readHostContext, updateHostContext },
-  { atomicJson, parseToolArguments, resolvePath, withLock, withinPath },
-  { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir },
+  { bindToolCwd, readDispatchContext, readHostContext, updateHostContext },
+  { atomicJson, isValidSessionId, parseToolArguments, resolvePath, withLock, withinPath },
+  { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir, sessionPolicyHost },
   { normalizeWorkspaceCwd },
   { readRunReceiptSnapshot, turnFreshControl, turnQuotas },
 ] = await Promise.all([
@@ -570,32 +570,48 @@ async function updateState(conversation, operation, { requirePersistence = false
   }
 }
 
+function resetTurnUsage(state) {
+  state.explore_count = 0;
+  state.read_bytes = 0;
+  state.cmd_count = 0;
+  state.inspect_run_count = 0;
+  state.non_chore_ask_count = 0;
+  state.native_subagent_count = 0;
+  delete state.fresh_note_shown;
+  delete state.fresh_bypass_turn;
+  delete state.assist_dispatch;
+}
+
 function updateTurn(state, payload, event, promptHash) {
   const turnId = payload.turnId ?? payload.turn_id;
   const invocation = payload.invocationNum ?? payload.invocation_num;
   const invocationId = payload.invocationId ?? payload.invocation_id;
   const steps = payload.initialNumSteps ?? payload.initial_num_steps;
-  const entry = event === 'PreInvocation' && (invocation === 0 || invocation === 1 || invocation == null);
-  let marker;
-  if (turnId != null) marker = `turn:${turnId}`;
-  else if (steps != null && (entry || event === 'PreToolUse')) marker = state.turn_steps === steps ? state.turn_marker : `steps:${steps}`;
-  else if (entry && invocationId != null && !(state.last_invocation_num === 0 && invocation === 1)) marker = `invocation:${invocationId}`;
-  const restart = entry && invocation != null && state.last_invocation_num > invocation;
+  const marker = turnId != null ? `turn:${turnId}` : '';
+  const restart = event === 'PreInvocation' && (invocation === 0 || invocation === 1)
+    && state.last_invocation_num > invocation && (!marker || marker !== state.turn_marker);
+  const entry = event === 'PreInvocation' && (invocation === 0 || invocation == null || restart);
+  const invocationMarker = entry && invocationId != null ? `invocation:${invocationId}` : '';
+  const invocationChanged = invocationMarker && invocationMarker !== (state.entry_invocation ?? state.turn_marker);
   const promptChanged = promptHash && state.prompt_hash && promptHash !== state.prompt_hash;
-  if (!state.turn_serial || (marker ? marker !== state.turn_marker : restart || promptChanged)) {
+  const legacyEntry = entry && invocation === 0 && !marker && !invocationMarker && steps != null && state.turn_steps != null
+    && steps !== state.turn_steps && state.last_invocation_num === 0;
+  const lateMarker = marker && !state.turn_marker?.startsWith('turn:') && !promptChanged && !restart && !invocationChanged;
+  const identityChanged = marker ? marker !== state.turn_marker && !lateMarker : invocationChanged || promptChanged;
+  if (!state.turn_serial || identityChanged || restart || legacyEntry) {
     state.turn_serial = (Number(state.turn_serial) || 0) + 1;
-    state.turn_marker = marker || '';
+    state.turn_marker = marker || invocationMarker;
+    state.entry_invocation = invocationMarker;
     state.turn_key = `${state.turn_serial}:${state.turn_marker || 'prompt'}`;
-    state.turn_steps = steps ?? null;
+    state.turn_steps = entry ? steps ?? null : null;
     state.prompt_hash = promptHash;
-    state.explore_count = 0;
-    state.read_bytes = 0;
-    state.cmd_count = 0;
-    state.inspect_run_count = 0;
-    state.non_chore_ask_count = 0;
-    state.native_subagent_count = 0;
-    delete state.fresh_note_shown;
+    delete state.revoked_bypass_prompt;
+    resetTurnUsage(state);
+  } else {
+    if (lateMarker) state.turn_marker = marker;
+    if (invocationMarker) state.entry_invocation = invocationMarker;
   }
+  if (entry && invocation === 0 && steps != null) state.turn_steps = steps;
   if (promptHash) state.prompt_hash = promptHash;
   if (event === 'PreInvocation' && invocation != null) state.last_invocation_num = invocation;
   return state.turn_key;
@@ -789,12 +805,20 @@ export async function handle(payload) {
   const { workspacePaths = payload.workspace_paths, modelName } = payload;
   const hookEventName = payload.hookEventName ?? payload.hook_event_name ?? (payload.toolCall ? 'PreToolUse' : undefined);
   const request = hookEventName === 'PreToolUse' ? toolRequest(payload) : null;
-  const conversationId = text(payload.conversationId) || text(payload.conversation_id) || text(request?.dispatches[0]?.[1]?.host_conversation_id);
+  const dispatchArgs = request?.dispatches[0]?.[1];
+  const payloadHost = text(payload.conversationId) || text(payload.conversation_id);
+  const sessionId = text(dispatchArgs?.session_id);
+  const prior = isValidSessionId(sessionId) && readJsonSafe(join(resolveSessionsDir(), `${sessionId}.json`));
+  const dispatchCwd = text(dispatchArgs?.cwd) || text(prior?.cwd);
+  const context = !payloadHost && dispatchCwd && readDispatchContext(configPath,
+    resolve(process.env.GEMPT_WORKSPACE_ROOT || '.', dispatchCwd));
+  const fallback = payloadHost || (context?.recorded_at_ms ? context.conversation_id : '');
+  const conversationId = dispatchArgs ? sessionPolicyHost(dispatchArgs, prior, fallback) : payloadHost;
   if (conversationId) cleanupHookState(stateFilePath(conversationId));
   const family = modelName === 'gemini-pro-orchestrator' ? 'carbon'
     : /(?:^|[^a-z0-9])(hydrogen|neon|carbon)(?:$|[^a-z0-9])/i.exec(String(modelName))?.[1]?.toLowerCase();
-  if (hookEventName !== 'PreToolUse' || workspacePaths?.length) {
-    await updateHostContext(conversationId, workspacePaths, { geminiFamily: family, configPath });
+  if (payloadHost && (hookEventName !== 'PreToolUse' || workspacePaths?.length)) {
+    await updateHostContext(payloadHost, workspacePaths, { geminiFamily: family, configPath });
   }
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
   const ordinary = getWorkSplit(cfg);
@@ -812,11 +836,17 @@ export async function handle(payload) {
   const bindingHint = scoped
     ? ' Include host_conversation_id=' + JSON.stringify(conversationId) + ' on new GemPT dispatches.' + scopeTag
     : '';
-  const guidance = leadMode ? `${autopilotBanner} ${waitHint}${bindingHint}`
-    : ordinary === 'copilot' ? `${copilotBanner} ${waitHint}${bindingHint}`
-    : execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}${bindingHint}` : '';
+  const guidance = leadMode ? `${autopilotBanner} ${waitHint}`
+    : ordinary === 'copilot' ? `${copilotBanner} ${waitHint}`
+    : execEnabled ? `${workSplitBanners[ordinary]} ${changeRoute} ${reviewRoute} ${concurrencyHint} ${waitHint}` : '';
   let isWorker = workerSignal(payload);
-  const rememberWorker = state => {
+  const syncState = state => {
+    const previous = state.active_work_split ?? state.routing_key?.split(':')[0];
+    if (previous && previous !== ordinary) {
+      if (state.fresh_bypass_turn && state.prompt_hash) state.revoked_bypass_prompt = state.prompt_hash;
+      resetTurnUsage(state);
+    }
+    state.active_work_split = ordinary;
     if (isWorker) state.is_worker = true;
     else isWorker = Boolean(state.is_worker);
   };
@@ -830,10 +860,12 @@ export async function handle(payload) {
   const prepareTurn = state => {
     const active = parallelOverride.test(userInput);
     if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
+    const priorKey = state.turn_key;
+    const priorPrompt = state.prompt_hash;
     const key = updateTurn(state, payload, hookEventName, promptHash);
     if (conversationId && !isWorker) {
       const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
-      if (explicitBypass) state.fresh_bypass_turn = key;
+      if (explicitBypass && !state.revoked_bypass_prompt && (key !== priorKey || !priorPrompt)) state.fresh_bypass_turn = key;
       bypass = state.fresh_bypass_turn === key && Boolean(key);
       quotas = turnQuotas(control, state.fresh_bypass_turn === key);
       if (state.fresh_bypass_turn !== key) readBudget = balancedReadBudgets[control.status] ?? directReadLimit;
@@ -854,7 +886,7 @@ export async function handle(payload) {
   };
   if (request) {
     await updateState(conversationId, state => {
-      rememberWorker(state);
+      syncState(state);
       prepareTurn(state);
     });
     const allow = { decision: 'allow' };
@@ -902,10 +934,10 @@ export async function handle(payload) {
     }
     if (gemptTools.has(toolName)) {
       const parentId = text(toolInput?.host_conversation_id);
-      if (toolName !== 'gpt_ctl' && parentId && parentId !== conversationId) {
-        await updateHostContext(conversationId, workspacePaths, { parentId, geminiFamily: family, configPath });
+      if (toolName !== 'gpt_ctl' && parentId && payloadHost && parentId !== payloadHost) {
+        await updateHostContext(payloadHost, workspacePaths, { parentId, geminiFamily: family, configPath });
       }
-      if (conversationId && !isWorker && (!parentId || parentId === conversationId) && text(toolInput?.cwd)) {
+      if (payloadHost && payloadHost === conversationId && !isWorker && text(toolInput?.cwd)) {
         const root = text(process.env.GEMPT_WORKSPACE_ROOT);
         const cwd = root ? resolve(root, text(toolInput.cwd)) : text(toolInput.cwd);
         let validatedCwd;
@@ -1020,16 +1052,18 @@ export async function handle(payload) {
     return { decision: 'deny', reason: `[GemPT ${modeTag} ${gate}] Attempt ${count} for a ${activity} this turn (limit ${limit}). ${recent ? failureNotice + ' ' : ''}${reviewRoute} `
       + `${changeRoute} For repo work, use gpt_run(access="change", workspace="inherit") or gpt_ask(file_paths) (cwd=${JSON.stringify(cwd)}). ${concurrencyHint} ${waitHint}` };
   }
-  const routingKey = (execEnabled ? `${ordinary}:${concurrency}` : ordinary) + (scoped ? ':scoped' : '');
+  if (!conversationId) return {};
+  const route = execEnabled ? `${ordinary}:${concurrency}` : ordinary;
+  const routingKey = route + (scoped ? ':scoped' : '');
   const rememberRouting = (state) => {
-    if (state.routing_key === routingKey) return false;
+    if (state.routing_key?.split(':')[0] === ordinary) return false;
     state.routing_key = routingKey;
     state.updated_at = now();
     return true;
   };
   if (hookEventName === 'SessionStart') {
     if (!await updateState(conversationId, state => {
-      rememberWorker(state);
+      syncState(state);
       if (text(payload.transcriptPath)) state.transcript_path = resolve(payload.transcriptPath);
       if (conversationId && !isWorker) turnFreshControl(conversationId, state, freshOptions);
       return rememberRouting(state);
@@ -1044,11 +1078,11 @@ export async function handle(payload) {
         + assistBanner + bindingHint)] };
     }
     return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''})${effortMeta}.\n`
-      + guidance)] };
+      + guidance + bindingHint)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
-  const steps = await updateState(conversationId, async (state) => {
-    rememberWorker(state);
+  const steps = await updateState(conversationId, (state) => {
+    syncState(state);
     if (hookEventName === 'PreInvocation') prepareTurn(state);
     const result = [];
     const shown = new Set((Array.isArray(state.milestones_shown) ? state.milestones_shown : []).filter(Number.isFinite));
@@ -1061,17 +1095,9 @@ export async function handle(payload) {
         user_markdown: `⚠️ 当前会话上下文已达 **${tokens}k tokens**（越过 ${highest}k 里程碑），继续多轮对话将成倍重放 Gemini 缓存。建议输入 \`/compact\` 压缩上下文，或开新对话继续。`,
       } } });
     }
-    if (state.routing_key !== routingKey) {
-      if (ordinary === 'gemini') {
-        rememberRouting(state);
-        result.push(step(offBanner));
-      } else if (ordinary === 'assist' && !bypass) {
-        rememberRouting(state);
-        result.push(step(`[GemPT Assist] ${assistBanner}${bindingHint}`));
-      } else if (execEnabled && !bypass && !await runnerProblem(family, cfg).catch(() => null)) {
-        rememberRouting(state);
-        result.push(step(`[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
-      }
+    if (hookEventName === 'PreInvocation' && rememberRouting(state)) {
+      result.push(step(ordinary === 'gemini' ? offBanner : ordinary === 'assist' ? `[GemPT Assist] ${assistBanner}`
+        : `[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
     }
     if (hookEventName === 'PreInvocation' && conversationId && !isWorker && ordinary !== 'gemini' && !state.fresh_note_shown) {
       const ratio = state.fresh_control;

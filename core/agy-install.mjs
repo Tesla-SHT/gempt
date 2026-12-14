@@ -166,7 +166,7 @@ export async function validatePluginBundle(staged, nodeBin, env = process.env, {
     const [packets, [hook]] = await Promise.all([
       nodeRequest(nodeBin, join(staged, 'runtime', 'core', 'mcp-server.mjs'), staged, childEnv, requests),
       nodeRequest(nodeBin, join(staged, 'work_split_hook.mjs'), staged, childEnv,
-        [{ hookEventName: 'SessionStart', modelName: 'gemini-4-neon-high' }]),
+        [{ hookEventName: 'SessionStart', conversationId: 'bundle-validation', modelName: 'gemini-4-neon-high' }]),
     ]);
     const results = new Map(packets.map(({ id, result }) => [id, result]));
     if (results.get(1)?.serverInfo?.name !== 'gempt') throw new Error('Staged MCP server did not identify itself as gempt.');

@@ -7,7 +7,8 @@ import { MCP_SYNC_CONSULT_WAIT_SEC } from '../magpie_plugin/lib/routing.mjs';
 import { generateSessionId, loadSession } from '../magpie_plugin/lib/tools/session.mjs';
 import { outputTokensPerSec } from './token-usage.mjs';
 import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
-import { readHostContext } from './host-context.mjs';
+import { readDispatchContext, readHostContext } from './host-context.mjs';
+import { resolveDispatchHost } from './runs-io.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
 import { ACTIVE_STATES, buildWaitCommand, checkRunPolicy, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
@@ -169,18 +170,10 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     if (action === 'tasks' || action === 'merge_queue') {
       const op = String(args.op || 'list').trim();
       const isReadOnlyTasks = action === 'tasks' && op === 'list';
-      if (!isReadOnlyTasks) {
-        const policyHost = sessionPolicyHost(args);
-        const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
-        const policyCheck = checkWorkSplitDispatch(getWorkSplit(cfg), name, args, {
-          bypass: workSplitBypass(options.configPath, policyHost),
-        });
-        if (!policyCheck.allowed) throw new Error(policyCheck.reason);
-      }
       const swarmCwd = options.root && (args.cwd == null || typeof args.cwd === 'string')
         ? resolve(options.root, args.cwd?.trim() || '.')
         : typeof args.cwd === 'string' && args.cwd.trim() ? resolvePath(args.cwd.trim()) : undefined;
-      const context = readHostContext(options.configPath, swarmCwd);
+      const context = isReadOnlyTasks ? readHostContext(options.configPath, swarmCwd) : readDispatchContext(options.configPath, swarmCwd);
       const hostId = args.host_conversation_id || context.conversation_id || null;
       const swarmId = await resolveSwarmId({
         swarmId: args.swarm_id,
@@ -189,6 +182,15 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
         sessionsDir: options.sessionsDir,
         workspaceRoots: options.root ? [options.root] : null,
       });
+      if (!isReadOnlyTasks) {
+        const persisted = await getSwarmOverview(swarmId, { sessionsDir: options.sessionsDir, messageLimit: 0 });
+        const policyHost = persisted?.swarm?.host_conversation_id || hostId;
+        const mode = getWorkSplit(resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost));
+        const policyCheck = checkWorkSplitDispatch(mode, name, args, {
+          bypass: workSplitBypass(options.configPath, policyHost, mode),
+        });
+        if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+      }
       const dbPath = resolveSwarmDbPath(options.sessionsDir);
       let data;
       if (action === 'tasks') {
@@ -295,12 +297,11 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
   if (!goal) throw new Error('`goal` is required.');
   if (name === 'gpt_ask') {
     const prior = sessionId ? readJsonSafe(join(options.sessionsDir, `${validateSessionId(sessionId)}.json`)) : null;
-    const policyHost = sessionPolicyHost(args, prior);
+    const { context, hostId, policyHost } = resolveDispatchHost(options.configPath, { ...args, cwd }, prior);
     const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
-    const policyCheck = checkWorkSplitDispatch(getWorkSplit(cfg), name, args, { bypass: workSplitBypass(options.configPath, policyHost) });
+    const mode = getWorkSplit(cfg);
+    const policyCheck = checkWorkSplitDispatch(mode, name, args, { bypass: workSplitBypass(options.configPath, policyHost, mode) });
     if (!policyCheck.allowed) throw new Error(policyCheck.reason);
-    const context = readHostContext(options.configPath, cwd);
-    const hostId = args.host_conversation_id || prior?.host_conversation_id || context.conversation_id;
     const family = args.gemini_family || (!policyHost || policyHost === context.conversation_id ? context.gemini_family : undefined);
     const { createExecutionTools } = await import('../magpie_plugin/lib/tools.mjs');
     const consult = createExecutionTools({ ...options,

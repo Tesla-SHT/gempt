@@ -52,6 +52,14 @@ export function readHostContext(config, cwd, { preferToolCwd = false } = /** @ty
   }
 }
 
+export function readDispatchContext(config, cwd) {
+  if (!cwd) return {};
+  const context = readHostContext(config, cwd, { preferToolCwd: true });
+  if (freshToolContext(context, Date.now())) return context;
+  const age = Date.now() - context.updated_at * 1000;
+  return age >= 0 && age < TOOL_CWD_TTL_MS ? context : {};
+}
+
 export async function bindToolCwd(conversationId, cwd, { geminiFamily, configPath } = /** @type {Record<string, any>} */ ({})) {
   const key = workspaceKey(cwd);
   if (!key || typeof conversationId !== 'string' || !conversationId.trim()) return;

@@ -17,7 +17,7 @@ import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, VALID_EFFORTS, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
-import { readHostContext } from './host-context.mjs';
+import { readDispatchContext, readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
 } from './runs.mjs';
@@ -84,7 +84,7 @@ function isRegularWorker(worker) {
   return !['coordinator', 'monitor', 'narrator'].includes(worker.role);
 }
 
-function resolveEngineContext(args = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({})) {
+function resolveEngineContext(args = /** @type {Record<string, any>} */ ({}), options = /** @type {Record<string, any>} */ ({}), readContext = readHostContext) {
   const env = options.env || process.env;
   const configPath = resolveConfigPath(options.configPath || env.GEMPT_CONFIG);
   const sessionsDir = resolveSessionsDir(options.sessionsDir || env.GEMPT_SESSIONS_DIR);
@@ -93,7 +93,7 @@ function resolveEngineContext(args = /** @type {Record<string, any>} */ ({}), op
   const root = options.root || envRoot;
   const defaultCwd = root && envRoot && withinPath(resolvePath(envRoot), resolvePath(root)) ? envRoot : root;
   const cwd = rawCwd ? (root ? resolve(root, rawCwd) : rawCwd) : defaultCwd;
-  const hostCtx = readHostContext(configPath, cwd);
+  const hostCtx = readContext(configPath, cwd);
   const hostConversationId = (typeof args.host_conversation_id === 'string' && args.host_conversation_id.trim())
     || hostCtx.conversation_id || null;
   const geminiFamily = args.gemini_family || (hostConversationId === hostCtx.conversation_id ? hostCtx.gemini_family : undefined);
@@ -817,7 +817,7 @@ export async function routeBoardDeliveries(swarmId, options = /** @type {Record<
     if (currentState === 'waiting' || currentState === 'stopped') {
       const seqs = remainingUnread.map((m) => m.seq);
       const gate = checkWorkSplitDispatch(mode, 'gpt_swarm', { action: 'wake' }, {
-        worker: Boolean(worker.parent_run_id), bypass: workSplitBypass(ctx.configPath, swarm.host_conversation_id),
+        worker: Boolean(worker.parent_run_id), bypass: workSplitBypass(ctx.configPath, swarm.host_conversation_id, mode),
       });
       if (!gate.allowed) {
         deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs, reason: gate.reason });
@@ -1097,16 +1097,17 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
   if (!VALID_SWARM_ACTIONS.includes(action)) {
     throw new Error(`Invalid swarm action '${action}'. Choose one of: ${VALID_SWARM_ACTIONS.join(', ')}.`);
   }
-  const ctx = resolveEngineContext(args, options);
+  const ctx = resolveEngineContext(args, options, action === 'status' ? readHostContext : readDispatchContext);
   const swarmId = await resolveActionSwarmId(args.swarm_id, ctx, options.actor);
 
-  const persisted = args.swarm_id && await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
+  const persisted = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
   const policyHost = persisted?.swarm?.host_conversation_id || args.host_conversation_id?.trim() || ctx.hostConversationId;
   if (persisted?.swarm?.host_conversation_id) ctx.hostConversationId = policyHost;
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), policyHost);
   const actor = options.actor || 'coordinator';
-  const gate = checkWorkSplitDispatch(getWorkSplit(cfg), 'gpt_swarm', args, {
-    worker: Boolean(options.workerTurn && actor !== 'coordinator'), bypass: workSplitBypass(ctx.configPath, policyHost),
+  const mode = getWorkSplit(cfg);
+  const gate = checkWorkSplitDispatch(mode, 'gpt_swarm', args, {
+    worker: Boolean(options.workerTurn && actor !== 'coordinator'), bypass: workSplitBypass(ctx.configPath, policyHost, mode),
   });
   if (!gate.allowed) throw new Error(gate.reason);
   const storage = { sessionsDir: ctx.sessionsDir, workerTurn: options.workerTurn, ...(actor === 'coordinator' ? { cwd: ctx.cwd, hostConversationId: ctx.hostConversationId } : {}) };

@@ -9,14 +9,17 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { changeProfile, hasRuntimeConfig, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from '../core/config.mjs';
-import { updateHostContext } from '../core/host-context.mjs';
+import { changeProfile, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, sessionPolicyHost } from '../core/config.mjs';
+import { bindToolCwd, contextPath, updateHostContext } from '../core/host-context.mjs';
 import { dispatchRun, waitForRun } from '../core/runs.mjs';
 import { createScopeSelection } from '../magpie_plugin/ui/form.js';
 import { createHttpTransport } from '../magpie_plugin/ui/http.js';
+import { workSplitStatus } from '../magpie_plugin/ui/modules/console-policy.js';
+import { tr } from '../magpie_plugin/ui/i18n.js';
 import { resolvePolicyConversation } from '../plugin/sidecars/gempt_live/policy-conversation.mjs';
 import { handleTool } from '../core/mcp-server.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
+import { ensureSwarm } from '../core/swarm-bus.mjs';
 import { initSubscriptionConfig, readRoutingSummary, resetSettings, updateSettings } from '../magpie_plugin/lib/backend.mjs';
 import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 import { createExecutionTools } from '../magpie_plugin/lib/tools.mjs';
@@ -37,6 +40,12 @@ function fixture(t, data = {}) {
   writeFileSync(configPath, JSON.stringify(data));
   const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: magpieConfigDir };
   return { configPath, sessionsDir, magpieConfigDir, cwd, env, read: () => JSON.parse(readFileSync(configPath)) };
+}
+
+function dispatchHook(f, name, args, fields = {}) {
+  const hook = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
+  return JSON.parse(execFileSync(process.execPath, [hook], { env: f.env,
+    input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name, args }, ...fields }) }));
 }
 
 async function gateway(t) {
@@ -207,7 +216,7 @@ test('the HTTP console binds policy reads and writes to the explicit page conver
   }, () => a);
   await transport.saveSettings({ work_split: 'assist', scope: 'conversation' });
   await transport.runAction('tier', { tier: 'fable', scope: 'conversation' });
-  await transport.changeProfile({ action: 'save', label: 'Scoped', scope: 'conversation' });
+  const preset = await transport.changeProfile({ action: 'save', label: 'Scoped', scope: 'conversation' });
   for (const state of [await transport.getState(), await transport.getSummary(), await transport.getRatio('24h')]) {
     assert.equal(state.settings_scope ?? state.scope, 'conversation');
     assert.equal(state.effective_policy.routing_policy.work_split, 'assist');
@@ -216,6 +225,28 @@ test('the HTTP console binds policy reads and writes to the explicit page conver
   const global = await transport.getSummary({ scope: 'global' });
   assert.equal(global.can_scope_conversation, true);
   assert.equal(global.effective_policy.routing_policy.work_split, 'balanced');
+  assert.deepEqual(global.work_split_scope, { effective: 'assist', source: 'conversation', global: 'balanced' });
+  const status = workSplitStatus(global);
+  assert.ok(status.active.includes('assist'));
+  assert.ok(status.global.includes('balanced'));
+  assert.equal(status.source, tr('对话覆盖'));
+  const follow = () => transport.changeProfile({ action: 'reset', field: 'work_split', scope: 'conversation' });
+  await follow();
+  assert.deepEqual(f.read().conversation_bindings[a].overrides.routing_policy, { default_tier: 'fable' });
+  await transport.changeProfile({ action: 'apply', id: preset.id, scope: 'conversation' });
+  const fromProfile = await transport.getSummary({ scope: 'global' });
+  assert.equal(fromProfile.work_split_scope.source, 'profile');
+  assert.equal(workSplitStatus(fromProfile).source, tr('预设'));
+  await transport.saveSettings({ work_split: 'copilot', scope: 'conversation' });
+  await follow();
+  await transport.saveSettings({ concurrency: 'solo', scope: 'conversation' });
+  await transport.saveSettings({ work_split: 'delegate', scope: 'global' });
+  const updated = await transport.getState();
+  assert.deepEqual(updated.work_split_scope, { effective: 'delegate', source: 'global', global: 'delegate' });
+  assert.equal(updated.scope_meta.profile, preset.id);
+  assert.equal(updated.effective_policy.routing_policy.default_tier, 'fable');
+  assert.equal(updated.effective_policy.routing_policy.concurrency, 'solo');
+  assert.equal(f.read().profiles[preset.id].routing_policy.work_split, 'assist');
 });
 
 test('page endpoints and the sidecar API expose scoped summaries without leaking global credentials', async t => {
@@ -363,6 +394,137 @@ test('native and MCP consult use explicit or persisted conversation, sharing cwd
   assert.equal((await ask({ host_conversation_id: b })).model, 'group/second');
   assert.deepEqual(new Set(gw.requests.map(req => req.model + '/' + req.reasoning.effort)),
     new Set(['group/first/high', 'group/second/low', 'group/global/medium']));
+});
+
+test('hook, run and consult prefer a fresh tool cwd binding and persist the same policy host', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url }, routing_policy: { work_split: 'balanced' },
+    conversation_bindings: { [a]: { overrides: { routing_policy: { work_split: 'assist', pairings: { neon: 'group/first' } } } } } });
+  await updateHostContext(b, [f.cwd], f);
+  const args = { goal: 'review', cwd: f.cwd, gemini_family: 'neon' };
+  const hook = (name, conversationId = a) => dispatchHook(f, name, args, { conversationId });
+  assert.match(hook('gpt_run').reason, /GemPT Assist/);
+  assert.equal(hook('gpt_ask').decision, 'allow');
+  assert.match(hook('gpt_run', '').reason, /GemPT Assist/);
+  await assert.rejects(handleTool('gpt_run', args, f.env), /GemPT Assist/);
+  await assert.rejects(dispatchRun(args, f), /GemPT Assist/);
+  const ask = async extra => JSON.parse((await handleTool('gpt_ask', { ...args, ...extra }, f.env)).content[0].text);
+  const result = await ask({});
+  const native = await createExecutionTools(f).consult.execute(args);
+  assert.equal(result.model, 'group/first');
+  assert.equal(native.served_model, 'group/first');
+  const session = id => JSON.parse(readFileSync(join(f.sessionsDir, `${id}.json`)));
+  for (const id of [result.session_id, native.session_id]) {
+    assert.equal(session(id).host_conversation_id, a);
+    assert.equal(session(id).policy_conversation_id, a);
+    assert.equal(session(id).work_split, 'assist');
+  }
+  const key = session(result.session_id).prompt_cache_key;
+  assert.ok(key);
+  for (const work_split of ['copilot', 'balanced']) {
+    await updateSettings({ work_split }, { ...f, scope: 'conversation', conversationId: a });
+    await ask({ session_id: result.session_id });
+    assert.equal(session(result.session_id).prompt_cache_key, key);
+    assert.equal(gw.requests.at(-1).prompt_cache_key, key);
+  }
+  await updateSettings({ work_split: 'gemini' }, { ...f, scope: 'conversation', conversationId: a });
+  assert.match(hook('gpt_ask').reason, /GemPT OFF/);
+  await assert.rejects(ask({}), /GemPT OFF/);
+  await assert.rejects(handleTool('gpt_run', args, f.env), /GemPT OFF/);
+});
+
+test('expired tool and workspace ownership cannot override global policy or be refreshed by an unbound hook', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url }, routing_policy: { work_split: 'assist' },
+    conversation_bindings: { [a]: { overrides: { routing_policy: { work_split: 'delegate' } } } } });
+  await updateHostContext(a, [f.cwd], f);
+  await bindToolCwd(a, f.cwd, f);
+  const path = contextPath(f.configPath);
+  const data = JSON.parse(readFileSync(path));
+  const expired = Date.now() - 61_000;
+  data.updated_at = expired / 1000;
+  for (const context of Object.values(data.by_workspace)) context.updated_at = expired / 1000;
+  for (const context of Object.values(data.by_tool_cwd)) context.recorded_at_ms = expired;
+  writeFileSync(path, JSON.stringify(data));
+  const args = { goal: 'review', cwd: f.cwd, access: 'change' };
+  const fields = { workspacePaths: [f.cwd] };
+  assert.match(dispatchHook(f, 'gpt_run', args, fields).reason, /GemPT Assist/);
+  assert.equal(dispatchHook(f, 'gpt_ask', args, fields).decision, 'allow');
+  assert.deepEqual(JSON.parse(readFileSync(path)), data);
+  await assert.rejects(handleTool('gpt_run', args, f.env), /GemPT Assist/);
+  await assert.rejects(dispatchRun(args, f), /GemPT Assist/);
+  await assert.rejects(handleTool('gpt_swarm', { ...args, action: 'tasks', op: 'create', title: 'expired' }, f.env), /GemPT Assist/);
+  await assert.rejects(handleTool('gpt_swarm', { ...args, action: 'workflow', script: 'return 1;' }, f.env), /GemPT Assist/);
+  await assert.rejects(handleSwarmAction({ ...args, action: 'add', name: 'builder', brief: 'review' },
+    { ...f, dispatchRunImpl: () => assert.fail('expired host allowed dispatch') }), /GemPT Assist/);
+  const result = JSON.parse((await handleTool('gpt_ask', args, f.env)).content[0].text);
+  const session = JSON.parse(readFileSync(join(f.sessionsDir, `${result.session_id}.json`)));
+  assert.equal(session.work_split, 'assist');
+  assert.equal(session.host_conversation_id, null);
+  assert.equal(session.policy_conversation_id, null);
+});
+
+test('persisted session owner and explicit global policy both outrank a fresh binding on resume', async t => {
+  const gw = await gateway(t);
+  const f = fixture(t, { version: 1, magpie: { base_url: gw.url }, routing_policy: { work_split: 'assist' },
+    conversation_bindings: {
+      [a]: { overrides: { routing_policy: { work_split: 'gemini' } } },
+      [b]: { overrides: { routing_policy: { work_split: 'delegate' } } },
+    } });
+  await bindToolCwd(b, f.cwd, f);
+  mkdirSync(f.sessionsDir, { recursive: true });
+  const args = { goal: 'review', cwd: f.cwd, session_id: 'saved-host' };
+  const file = join(f.sessionsDir, `${args.session_id}.json`);
+  const saved = { session_id: args.session_id, cwd: f.cwd, mode: 'consult', host_conversation_id: a, turns: [] };
+  writeFileSync(file, JSON.stringify(saved));
+  const before = readFileSync(contextPath(f.configPath), 'utf8');
+  for (const name of ['gpt_run', 'gpt_ask']) {
+    assert.match(dispatchHook(f, name, args).reason, /GemPT OFF/);
+    await assert.rejects(handleTool(name, args, f.env), /GemPT OFF/);
+  }
+  writeFileSync(file, JSON.stringify({ ...saved, policy_conversation_id: null }));
+  assert.match(dispatchHook(f, 'gpt_run', args).reason, /GemPT Assist/);
+  await assert.rejects(handleTool('gpt_run', args, f.env), /GemPT Assist/);
+  assert.equal(dispatchHook(f, 'gpt_ask', args).decision, 'allow');
+  await handleTool('gpt_ask', args, f.env);
+  const resumed = JSON.parse(readFileSync(file));
+  assert.equal(resumed.host_conversation_id, a);
+  assert.equal(resumed.policy_conversation_id, null);
+  assert.equal(resumed.work_split, 'assist');
+  assert.equal(readFileSync(contextPath(f.configPath), 'utf8'), before);
+});
+
+test('Swarm task creation and worker dispatch reject a stale copilot bypass after switching to autopilot', async t => {
+  const f = fixture(t, { routing_policy: { work_split: 'copilot' } });
+  const args = { cwd: f.cwd, host_conversation_id: a, swarm_id: 'switch-swarm' };
+  await ensureSwarm({ swarmId: args.swarm_id, hostConversationId: a, cwd: f.cwd, sessionsDir: f.sessionsDir });
+  dispatchHook(f, 'gpt_ask', args, { conversationId: a, lastUserInput: '直接查' });
+  const saved = JSON.parse(readFileSync(hookStatePath(f.configPath, a)));
+  assert.equal(saved.active_work_split, 'copilot');
+  assert.ok(saved.turn_key && saved.turn_key === saved.fresh_bypass_turn);
+  await updateSettings({ work_split: 'autopilot' }, { ...f, scope: 'conversation', conversationId: a });
+  const task = { ...args, action: 'tasks', op: 'create', title: 'must be gated' };
+  await assert.rejects(handleTool('gpt_swarm', task, f.env), /GemPT Autopilot/);
+  await assert.rejects(handleTool('gpt_swarm', { ...task, host_conversation_id: undefined }, f.env), /GemPT Autopilot/);
+  await assert.rejects(handleSwarmAction({ ...args, action: 'add', name: 'builder', brief: 'review' },
+    { ...f, dispatchRunImpl: () => assert.fail('dispatch should be gated') }), /GemPT Autopilot/);
+  const list = JSON.parse((await handleTool('gpt_swarm', { ...task, op: 'list' }, f.env)).content[0].text);
+  assert.deepEqual(list.tasks, []);
+});
+
+test('implicit and explicit Swarm actions enforce the active board owner over global Balanced', async t => {
+  const f = fixture(t, { routing_policy: { work_split: 'balanced' }, conversation_bindings: {
+    [a]: { overrides: { routing_policy: { work_split: 'autopilot' } } },
+  } });
+  const swarmId = 'active-board';
+  await ensureSwarm({ swarmId, hostConversationId: a, cwd: f.cwd, sessionsDir: f.sessionsDir });
+  const options = { ...f, dispatchRunImpl: () => assert.fail('worker dispatch reached') };
+  for (const args of [{ cwd: f.cwd }, { cwd: f.cwd, swarm_id: swarmId }]) {
+    await assert.rejects(handleTool('gpt_swarm', { ...args, action: 'tasks', op: 'create', title: 'blocked' }, f.env), /GemPT Autopilot/);
+    await assert.rejects(handleSwarmAction({ ...args, action: 'add', name: 'builder', brief: 'review' }, options), /GemPT Autopilot/);
+  }
+  const list = await handleTool('gpt_swarm', { cwd: f.cwd, action: 'tasks', op: 'list' }, f.env);
+  assert.deepEqual(JSON.parse(list.content[0].text).tasks, []);
 });
 
 test('old polls cannot restore previous scope or a different conversation in the same scope', async () => {

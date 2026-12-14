@@ -12,7 +12,7 @@ import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
-import { assertShareWorktree, ensureShareWorktree, ownedPathSettings, recordSourceCwd, resolveExternalWorktreeSourceCwd, samePath } from './worktrees.mjs';
+import { assertShareWorktree, ensureShareWorktree, ownedPathSettings, recordSourceCwd, samePath } from './worktrees.mjs';
 
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { recordRunOutcome } from './run-pipeline.mjs';
@@ -25,7 +25,7 @@ import { recordEconomistDecision, updateEconomistActualUsage } from './economist
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
   buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
-  dispatchHostContext, dispatchPolicyHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
+  resolveDispatchHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
   loadState, nextPollDelay, normalizeCompletedRunFields, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
   runBoardTelemetry, runDirectory, runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
   updateRunState, validateDispatchInputs, warmAttemptPlan,
@@ -621,11 +621,11 @@ export async function dispatchRun(args, {
     const isSwarmOrExplicit = Boolean(args.swarm_id || args.swarm_agent || swarmWake || swarmFork || workflowParent || (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME));
     if (!isSwarmOrExplicit) {
       const rawCfg = readJsonSafe(config);
-      sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
-      hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
-      hostId = args.host_conversation_id?.trim() || hostContext.conversation_id;
-      const policyPre = policyConversationId === undefined
-        ? dispatchPolicyHost(args, null, hostContext, rawCfg) : policyConversationId;
+      const prior = resume && readJsonSafe(join(sessions, `${sessionId}.json`));
+      const binding = resolveDispatchHost(config, { ...args, cwd: requestedCwd }, prior);
+      ({ sourceCwd, context: hostContext, hostId } = binding);
+      const policyPre = policyConversationId === undefined ? binding.policyHost : policyConversationId;
+      policyHost = policyPre;
       const preCfg = resolveEffectiveConfig(rawCfg, policyPre);
       const econCfg = preCfg?.economist || {};
       const econEnabled = econCfg.enabled !== false && econCfg.mode !== 'off';
@@ -670,18 +670,16 @@ export async function dispatchRun(args, {
         ? readJsonSafe(join(sessions, `${candidate.session_id}.json`))
         : (resume && readJsonSafe(join(sessions, `${sessionId}.json`)));
       const raw = readJsonSafe(config);
-      if (!hostContext) {
-        sourceCwd = recordSourceCwd({ cwd: requestedCwd, source_cwd: prior?.source_cwd }) || requestedCwd;
-        hostContext = dispatchHostContext(config, sourceCwd, requestedCwd);
+      if (!hostContext || args.session_id) {
+        const binding = resolveDispatchHost(config, { ...args, cwd: requestedCwd }, prior);
+        ({ sourceCwd, context: hostContext, hostId } = binding);
+        policyHost = policyConversationId === undefined ? binding.policyHost : policyConversationId;
       }
-      policyHost = policyConversationId === undefined
-        ? dispatchPolicyHost(args, args.session_id ? prior : null, hostContext, raw) : policyConversationId;
       const cfg = resolveEffectiveConfig(raw, policyHost);
       const workSplit = getWorkSplit(cfg);
       const hostRoot = !args.swarm_id && !swarmWake && !swarmFork && !workflowParent;
       const lead = hostRoot && workSplit === 'autopilot';
-      hostId = args.host_conversation_id?.trim() || prior?.host_conversation_id || hostContext.conversation_id || null;
-      const bypass = workSplitBypass(config, hostId);
+      const bypass = workSplitBypass(config, policyHost, workSplit);
       const persist = async () => {
         if (lead && !bypass && activeLeadRoots(hostId, sessions).length) {
           throw runError('[GemPT Autopilot] One active GPT lead per conversation. Use the current lead or wait for its receipt.', 409);
@@ -759,7 +757,7 @@ export async function dispatchRun(args, {
             const turn = state.turn_key || 'initial';
             const runIds = state.assist_dispatch?.turn === turn ? state.assist_dispatch.run_ids || [] : [];
             const control = await turnFreshControlAsync(hostId, state, { sessionsDir: sessions, profile: workSplit });
-            const limit = turnQuotas(control, state.fresh_bypass_turn === turn).inspect_runs;
+            const limit = turnQuotas(control, bypass && state.fresh_bypass_turn === turn).inspect_runs;
             if (limit === 0) {
               atomicJson(statePath, state);
               throw runError('[GemPT Assist] GPT fresh share exceeds 20%. Use a focused gpt_ask or inspect locally this turn.', 409);
