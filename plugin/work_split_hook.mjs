@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
@@ -42,6 +42,246 @@ const exemptParts = [
 const override = /自己(?:改|查|做|写|跑|执行|测|处理|修|看|弄|来)|(?:你|请)?直接(?:改|查|做|写|跑|执行|测|处理|修|看|介入)|(?:请你|你来|手动)?介入(?:一下|处理)?|(?:不用|别用|不要用|不要|别派|别转|别走|跳过)\s*(?:使用\s*)?(?:gempt|gpt)|gemini\s*(?:自己|直接)?(?:做|改|查|写|处理|修|跑)|\b(?:no\s+(?:gpt|gempt)|skip\s+gempt|bypass\s+gempt|don'?t\s+use\s+(?:gpt|gempt)|do\s+it\s+yourself|handle\s+(?:it|this)\s+yourself)\b/i;
 const parallelOverride = /并行|多工位|多路|并发|开几个\s*worker|多个\s*(?:worker|swarm|工位)|\b(?:parallel\s+workers?|multi[-\s]*workers?|fan[-\s]*out)\b/i;
 const readCommand = /^(?:(?:sudo|command|time)\s+)?(?:Get-Content|Select-String|Get-ChildItem|gc|sls|gci|cat|head|tail|rg|ripgrep|grep|findstr|find|ls|dir|tree|sed|awk|wc|git(?:\.exe)?\s+(?:diff|show|log|grep|status|branch|rev-parse|tag)|type)(?:\.exe)?(?=\s|$)/i;
+
+const projectMarkers = [
+  '.git', 'package.json', 'pyproject.toml', 'setup.py', 'Cargo.toml', 'go.mod',
+  'CMakeLists.txt', 'Makefile', 'pom.xml', 'build.gradle', 'build.gradle.kts',
+  'Gemfile', 'composer.json', 'tsconfig.json', 'justfile', 'Dockerfile',
+  'pubspec.yaml', 'project.godot', 'Package.swift', 'mix.exs', 'build.zig',
+];
+const nonPathRedirTarget = /^(?:&?\d+|-|\/dev\/null|nul|con|prn|aux)$/i;
+
+function isPlausibleWritePath(token) {
+  const clean = String(token || '').trim();
+  if (!clean || nonPathRedirTarget.test(clean)) return false;
+  if (/^[)\]}|,;&=!<>?]+/.test(clean)) return false;
+  return /[A-Za-z0-9_./\\-]/.test(clean) && !/^[\[\]()]+$/.test(clean);
+}
+
+export function splitShellSegments(command) {
+  const src = String(command || '');
+  if (!src.trim()) return [];
+  const segments = [];
+  let raw = '';
+  let header = '';
+  let quote = null;
+  let escape = false;
+  let arithDepth = 0;
+  let pendingHeredocs = [];
+  let activeHeredoc = null;
+
+  const pushSegment = () => {
+    const trimmedRaw = raw.trim();
+    const trimmedHeader = header.trim();
+    if (trimmedRaw) segments.push({ raw: trimmedRaw, header: trimmedHeader || trimmedRaw });
+    raw = '';
+    header = '';
+  };
+
+  let i = 0;
+  while (i < src.length) {
+    if (activeHeredoc) {
+      let lineEnd = src.indexOf('\n', i);
+      if (lineEnd === -1) lineEnd = src.length;
+      const line = src.slice(i, lineEnd);
+      const cleanLine = line.endsWith('\r') ? line.slice(0, -1) : line;
+      const candidate = activeHeredoc.stripTabs ? cleanLine.replace(/^\t+/, '') : cleanLine;
+      i = lineEnd < src.length ? lineEnd + 1 : src.length;
+      if (activeHeredoc.targetSeg) {
+        activeHeredoc.targetSeg.raw += '\n' + line;
+      } else {
+        raw += line + (lineEnd < src.length ? '\n' : '');
+      }
+      if (candidate === activeHeredoc.delim) {
+        activeHeredoc = pendingHeredocs.length ? pendingHeredocs.shift() : null;
+        if (!activeHeredoc && !raw.trim() && i < src.length) continue;
+        if (!activeHeredoc && raw.trim() && i < src.length) pushSegment();
+      }
+      continue;
+    }
+
+    const ch = src[i];
+    if (quote) {
+      raw += ch;
+      header += ch;
+      if (escape) {
+        escape = false;
+      } else if (quote === '"' && ch === '\\') {
+        escape = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < src.length) {
+      raw += src.slice(i, i + 2);
+      header += src.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      raw += ch;
+      header += ch;
+      i++;
+      continue;
+    }
+
+    // Track $(( ... )) arithmetic expansion so bit-shift `<<` is never mistaken for a heredoc
+    if (ch === '$' && src[i + 1] === '(' && src[i + 2] === '(') {
+      arithDepth++;
+      raw += '$((';
+      header += '$((';
+      i += 3;
+      continue;
+    }
+    if (arithDepth > 0 && ch === ')' && src[i + 1] === ')') {
+      arithDepth--;
+      raw += '))';
+      header += '))';
+      i += 2;
+      continue;
+    }
+
+    if (arithDepth === 0 && ch === '<' && src[i + 1] === '<' && src[i + 2] !== '<') {
+      const rest = src.slice(i);
+      const match = /^<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|\\?([A-Za-z_][A-Za-z0-9_-]*))/.exec(rest);
+      if (match) {
+        const delim = match[2] || match[3] || match[4];
+        pendingHeredocs.push({ delim, stripTabs: match[1] === '-', targetSeg: null });
+        raw += match[0];
+        header += match[0];
+        i += match[0].length;
+        continue;
+      }
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      if (pendingHeredocs.length) {
+        if (raw.trim()) {
+          pushSegment();
+          const lastSeg = segments.at(-1);
+          for (const h of pendingHeredocs) {
+            if (!h.targetSeg) h.targetSeg = lastSeg;
+          }
+        }
+        activeHeredoc = pendingHeredocs.shift();
+      } else {
+        pushSegment();
+      }
+      i++;
+      continue;
+    }
+
+    if (arithDepth === 0 && (ch === ';' || ch === '&' || ch === '|')) {
+      const next = src[i + 1];
+      const prev = header.at(-1) || '';
+      const finalizeBeforeSplit = () => {
+        pushSegment();
+        const lastSeg = segments.at(-1);
+        for (const h of pendingHeredocs) {
+          if (!h.targetSeg) h.targetSeg = lastSeg;
+        }
+      };
+      if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+        finalizeBeforeSplit();
+        i += 2;
+        continue;
+      }
+      if (ch === ';') {
+        finalizeBeforeSplit();
+        i++;
+        continue;
+      }
+      if (ch === '|') {
+        // Keep noclobber `>|` intact as a redirection operator
+        if (prev !== '>') {
+          finalizeBeforeSplit();
+          i++;
+          continue;
+        }
+      }
+      if (ch === '&') {
+        // Keep fd redirections `2>&1`, `>&2`, `<&0`, `&>`, `&>>` intact
+        if (prev !== '>' && prev !== '<' && next !== '>') {
+          finalizeBeforeSplit();
+          i++;
+          continue;
+        }
+      }
+    }
+
+    raw += ch;
+    header += ch;
+    i++;
+  }
+  pushSegment();
+  return segments;
+}
+
+const nonEngineeringCmdRe = /^(?:(?:sudo|env|nohup)\s+)*(?:google-chrome(?:-stable)?|chromium(?:-browser)?|chrome|westlake|xdg-open|open|systemctl\s+--user)\b/i;
+
+function isConfiguredNonCodeDir(dir, cfg) {
+  const list = cfg?.routing_policy?.non_code_workspaces;
+  if (!Array.isArray(list) || !list.length || !dir) return false;
+  const target = resolvePath(dir);
+  return list.some((entry) => {
+    if (typeof entry !== 'string' || !entry.trim()) return false;
+    try { return withinPath(target, resolvePath(entry.trim())); } catch { return false; }
+  });
+}
+
+function hasAncestorGitDir(dir) {
+  let cur = resolvePath(dir);
+  for (let depth = 0; depth < 12; depth++) {
+    if (existsSync(join(cur, '.git'))) return true;
+    const parent = dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+const nonCodeDocExts = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'epub']);
+
+function isDefinitelyNonCodeWorkspace(roots, cwd, cfg) {
+  const targetDirs = cwd ? [cwd] : (Array.isArray(roots) ? roots.filter(Boolean) : []);
+  if (!targetDirs.length) return false;
+  if (targetDirs.every((dir) => isConfiguredNonCodeDir(dir, cfg))) return true;
+  let sawDocArtifact = false;
+  for (const dir of targetDirs) {
+    if (hasAncestorGitDir(dir)) return false;
+    for (const marker of projectMarkers) {
+      if (existsSync(join(dir, marker))) return false;
+    }
+    try {
+      const entries = readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory() && !entry.name.startsWith('.')) return false;
+        if (!entry.isFile()) continue;
+        const suffix = extname(entry.name).toLowerCase().slice(1);
+        if (sourceExts.has(suffix) || suffix === 'csproj' || suffix === 'sln') return false;
+        if (nonCodeDocExts.has(suffix)) sawDocArtifact = true;
+      }
+    } catch { /* ignore unreadable dir */ }
+  }
+  return sawDocArtifact;
+}
+
+function isNonEngineeringCommand(segments, exempt, readCwd) {
+  if (!segments?.length) return false;
+  return segments.every((segment) => {
+    const clean = String(segment || '').trim();
+    if (!clean) return true;
+    if (metadataSegment(clean, readCwd) || gemptCommand(clean) || externalReadSegment(clean, exempt)) return true;
+    if (nonEngineeringCmdRe.test(clean)) return true;
+    return false;
+  });
+}
 
 function gemptCliDispatch(command) {
   const invocation = command.replace(/^&[ \t]+/, '').trim();
@@ -361,7 +601,7 @@ function updateTurn(state, payload, event, promptHash) {
   return state.turn_key;
 }
 
-function recentFailures(getRunSnapshot) {
+function recentFailures(getRunSnapshot, { conversationId = '' } = {}) {
   try {
     const { latest, strictError } = getRunSnapshot();
     if (strictError) return false;
@@ -370,8 +610,13 @@ function recentFailures(getRunSnapshot) {
     let failures = 0;
     for (const record of latest) {
       if (!['finished', 'failed', 'outcome_unknown'].includes(record?.state)) continue;
+      // Scope failure breaker to the current conversation when records carry host_conversation_id
+      // so quota/errors in one session never cross-lock unrelated sessions.
+      if (conversationId && record.host_conversation_id && record.host_conversation_id !== conversationId) continue;
       const finished = typeof record.finished_at === 'number' ? record.finished_at : record.mtimeMs / 1000;
       if (now() - finished > window || record.state === 'finished') break;
+      // Upstream quota/cooldown/gateway errors mean GPT is unavailable, not broken locally; never lock Gemini tools.
+      if (record.infra_failure) continue;
       if (++failures >= 2) return true;
     }
   } catch {}
@@ -434,15 +679,70 @@ function sourceWrite(path, args) {
   return sourceExts.has(suffix) || ['dockerfile', 'makefile', 'cmakelists.txt', 'justfile', 'procfile'].includes(basename(normalized));
 }
 
-function shellWriteTargets(segment) {
-  const words = segment.match(/"[^"]*"|'[^']*'|>>?|[^\s"'>]+/g) || [];
-  const unquote = word => word.replace(/^(['"])(.*)\1$/, '$2');
-  const targets = words.flatMap((word, index) => /^>>?$/.test(word) && words[index + 1] ? [unquote(words[index + 1])] : []);
-  const [verb, ...args] = words.map(unquote);
+export function shellWriteTargets(segment) {
+  const source = typeof segment === 'string' ? segment : String(segment?.header || '');
+  if (!source.trim()) return [];
+  const words = [];
+  let i = 0;
+  while (i < source.length) {
+    while (i < source.length && /\s/.test(source[i])) i++;
+    if (i >= source.length) break;
+    // Match top-level redirection operators (>, >>, >|, 1>, 2>, &>, &>>)
+    const redir = /^(?:\d+|&)?(?:>>|>\||>)/.exec(source.slice(i));
+    if (redir) {
+      words.push({ type: 'redir', value: redir[0] });
+      i += redir[0].length;
+      continue;
+    }
+    let token = '';
+    let hasContent = false;
+    while (i < source.length && !/\s/.test(source[i])) {
+      const ch = source[i];
+      if (ch === '\\' && i + 1 < source.length) {
+        token += source[i + 1];
+        hasContent = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '\'' || ch === '"') {
+        hasContent = true;
+        const q = ch;
+        i++;
+        while (i < source.length && source[i] !== q) {
+          if (q === '"' && source[i] === '\\' && i + 1 < source.length) {
+            token += source[i + 1];
+            i += 2;
+          } else {
+            token += source[i++];
+          }
+        }
+        if (i < source.length) i++;
+        continue;
+      }
+      if (ch === '>') break;
+      token += ch;
+      hasContent = true;
+      i++;
+    }
+    if (hasContent) words.push({ type: 'word', value: token });
+  }
+  const targets = [];
+  const redirTargetIndices = new Set();
+  for (let idx = 0; idx < words.length; idx++) {
+    if (words[idx].type === 'redir' && words[idx + 1]?.type === 'word') {
+      redirTargetIndices.add(idx + 1);
+      const candidate = words[idx + 1].value;
+      if (isPlausibleWritePath(candidate)) targets.push(candidate);
+    }
+  }
+  const plainWords = words
+    .filter((w, idx) => w.type === 'word' && !redirTargetIndices.has(idx))
+    .map((w) => w.value);
+  const [verb = '', ...args] = plainWords;
   const operands = args.filter(arg => !arg.startsWith('-'));
-  if (/^(?:tee|touch|rm)(?:\.exe)?$/i.test(verb)) targets.push(...operands);
-  if (/^(?:cp|mv)(?:\.exe)?$/i.test(verb) && operands.length >= 2) targets.push(operands.at(-1));
-  if (/^sed(?:\.exe)?$/i.test(verb) && args.some(arg => /^-i|^--in-place/.test(arg)) && operands.length) targets.push(operands.at(-1));
+  if (/^(?:tee|touch|rm)(?:\.exe)?$/i.test(verb)) targets.push(...operands.filter(isPlausibleWritePath));
+  if (/^(?:cp|mv)(?:\.exe)?$/i.test(verb) && operands.length >= 2 && isPlausibleWritePath(operands.at(-1))) targets.push(operands.at(-1));
+  if (/^sed(?:\.exe)?$/i.test(verb) && args.some(arg => /^-i|^--in-place/.test(arg)) && operands.length && isPlausibleWritePath(operands.at(-1))) targets.push(operands.at(-1));
   return targets;
 }
 
@@ -478,11 +778,11 @@ function toolRequest(payload) {
   const toolName = name === 'call_mcp_tool' && input.ServerName === 'gempt_gempt' ? input.ToolName
     : typeof name === 'string' ? name.replace(/^mcp_gempt_gempt_/, '') : name;
   const command = name === 'run_command' ? text(input.CommandLine ?? input.command) : '';
-  const segments = (command.match(/(?:"[^"]*"|'[^']*'|[^"';&|\r\n])+|["']/g) || [])
-    .map((segment) => segment.trim()).filter(Boolean);
+  const parsedSegments = splitShellSegments(command);
+  const segments = parsedSegments.map((seg) => seg.header);
   const toolInput = gemptTools.has(toolName) ? parseToolArguments(name === 'call_mcp_tool' ? input.Arguments : input) : input;
   const dispatches = gemptTools.has(toolName) ? [[toolName, toolInput]] : segments.map(gemptCliDispatch).filter(Boolean);
-  return { name, input, toolName, command, segments, toolInput, dispatches };
+  return { name, input, toolName, command, segments, parsedSegments, toolInput, dispatches };
 }
 
 export async function handle(payload) {
@@ -663,16 +963,14 @@ export async function handle(payload) {
         + `Use gpt_run(access="change", workspace="inherit")${leadMode ? ' for the GPT lead' : ' or gpt_swarm'} with cwd=${JSON.stringify(cwd)} and access="change". ${leadMode ? '' : concurrencyHint} ${waitHint}` };
     }
     if (write) return allow;
-    const checked = strictShell ? delegateSegments(command) : segments;
-    const charges = { explore_count: Number(readTools.has(name)), cmd_count: Number(checked === null) };
-    for (const segment of checked || []) {
-      if (metadataSegment(segment, readCwd) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
-      charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
-    }
-    if (!charges.explore_count && !charges.cmd_count) return allow;
-    const recent = recentFailures(getRunSnapshot);
-    const problem = recent && await runnerProblem(family, cfg).catch(() => null);
-    const failureNotice = 'Two recent runs failed or have unknown outcomes. Inspect their receipts with gpt_ctl.';
+    // Domain-aware relaxation: do not hijack non-code everyday/admin workspaces (e.g. course selection, PDFs, browser ops)
+    // under balanced/copilot modes unless touching source files, while retaining the 32 KiB direct-read cap.
+    const hasSourceTarget = targets.some((target) => sourceWrite(target, input));
+    const nonEngineeringAllow = ['balanced', 'copilot'].includes(ordinary) && !hasSourceTarget && (
+      isDefinitelyNonCodeWorkspace(roots, cwd, cfg)
+      || (name === 'run_command' && !writes.length && isNonEngineeringCommand(segments, exempt, readCwd))
+    );
+    if (nonEngineeringAllow && !['read_file', 'view_file'].includes(name)) return allow;
     let readBytes = 0;
     if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name)) {
       const range = readRange(input);
@@ -681,6 +979,17 @@ export async function handle(payload) {
       }
       if (readBytes === Infinity) return { decision: 'deny', reason: 'File exceeds the 32 KiB balanced direct-read limit. Request a narrow line range (<=200 lines) or use gpt_ask(file_paths) / gpt_run.' };
     }
+    if (nonEngineeringAllow) return allow;
+    const checked = strictShell ? delegateSegments(command) : segments;
+    const charges = { explore_count: Number(readTools.has(name)), cmd_count: Number(checked === null) };
+    for (const segment of checked || []) {
+      if (metadataSegment(segment, readCwd) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
+      charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
+    }
+    if (!charges.explore_count && !charges.cmd_count) return allow;
+    const recent = recentFailures(getRunSnapshot, { conversationId });
+    const problem = recent && await runnerProblem(family, cfg).catch(() => null);
+    const failureNotice = 'Two recent runs failed or have unknown outcomes. Inspect their receipts with gpt_ctl.';
     const exceeded = await updateState(conversationId, (state) => {
       const limits = { explore_count: quotas.workspace_reads, cmd_count: quotas.non_metadata_commands };
       for (const [counter, charge] of Object.entries(charges)) {

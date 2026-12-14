@@ -893,4 +893,21 @@ export function validateDispatchInputs(args, { env = process.env, workflowParent
   return { workspace, isReadOnly, timeoutSec };
 }
 
+export function normalizeCompletedRunFields(record, usage) {
+  if (usage && typeof usage === 'object') {
+    record.usage = {
+      ...usage,
+      input_tokens: Number(usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? 0) || 0,
+      cached_input_tokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens ?? usage.cache_read_input_tokens ?? 0) || 0,
+      output_tokens: Number(usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? 0) || 0,
+    };
+  }
+  if (!record.workspace) record.workspace = record.worktree_path ? 'share' : 'inherit';
+  if (!Number.isFinite(record.duration_ms)) {
+    const startMs = Date.parse(record.started_at || record.created_at || '');
+    const endMs = Date.parse(record.finished_at || '');
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) record.duration_ms = endMs - startMs;
+  }
+}
+
 export { dispatchHostContext, dispatchPolicyHost };

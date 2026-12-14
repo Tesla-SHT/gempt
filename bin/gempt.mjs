@@ -51,7 +51,7 @@ const ECONOMICS_RANGES = ['1h', '6h', 'today', '24h', '7d', '30d', 'all'];
 const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: string,
   family: string, session: string, host: string };
 const commands = {
-  doctor: { fix: flag, compact: flag, check: flag },
+  doctor: { fix: flag, compact: flag, check: flag, 'reset-cooldown': flag },
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
@@ -91,7 +91,7 @@ const commands = {
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
-  doctor: '[--fix] [--compact] [--check]',
+  doctor: '[--fix] [--compact] [--check] [--reset-cooldown]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
   run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI]`,
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
@@ -619,6 +619,7 @@ async function main([command, ...args]) {
         fix: Boolean(values.fix),
         compact: Boolean(values.compact),
         check: Boolean(values.check),
+        resetCooldown: Boolean(values['reset-cooldown']),
       });
       if (mode === 'json') printJson(report);
       else console.log(formatDoctorReport(report, { color }));

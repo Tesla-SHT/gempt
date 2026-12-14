@@ -26,7 +26,7 @@ import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
   buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
   dispatchHostContext, dispatchPolicyHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
-  loadState, nextPollDelay, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
+  loadState, nextPollDelay, normalizeCompletedRunFields, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
   runBoardTelemetry, runDirectory, runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
   updateRunState, validateDispatchInputs, warmAttemptPlan,
 } from './runs-io.mjs';
@@ -95,6 +95,7 @@ export function saveCompletedRun(file, record, sessionsDir, { runQualityGates = 
       worktree_path: record.worktree_path }, { sessionsDir });
   }
   const usage = result?.usage ?? record.progress?.token_usage;
+  normalizeCompletedRunFields(record, usage);
   if (usage) {
     const executedEffort = result?.applied_effort || result?.reasoning_effort || record.applied_effort || record.effective_effort || record.effort || null;
     updateEconomistActualUsage(resolvedSessions, record.run_id, usage, { executedModel: model || null, executedEffort });
@@ -616,11 +617,8 @@ export async function dispatchRun(args, {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
       if (prior?.remote_turn_unconfirmed) await refreshRun(readRun(prior.run_id, sessions), { sessionsDir: sessions, configPath: config, env });
     }
-    let target;
-    let candidates = [];
-    let sessionDecision = null;
-    const isSwarmOrExplicit = Boolean(args.swarm_id || args.swarm_agent || swarmWake || swarmFork || workflowParent
-      || (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME));
+    let target, candidates = [], sessionDecision = null;
+    const isSwarmOrExplicit = Boolean(args.swarm_id || args.swarm_agent || swarmWake || swarmFork || workflowParent || (env.GEMPT_SWARM_ID && env.GEMPT_AGENT_NAME));
     if (!isSwarmOrExplicit) {
       const rawCfg = readJsonSafe(config);
       sourceCwd = resolveExternalWorktreeSourceCwd(cwd) || cwd;
@@ -652,8 +650,8 @@ export async function dispatchRun(args, {
       }
       if (econEnabled) {
         const priorsBySession = new Map();
-        for (const sid of [resume ? sessionId : null, ...candidates.map((c) => c.session_id)]) {
-          if (sid && !priorsBySession.has(sid)) { const p = readJsonSafe(join(sessions, `${sid}.json`)); if (p) priorsBySession.set(sid, p); }
+        for (const sid of [...new Set([resume ? sessionId : null, ...candidates.map((c) => c.session_id)].filter(Boolean))].slice(0, 5)) {
+          const p = readJsonSafe(join(sessions, `${sid}.json`)); if (p) priorsBySession.set(sid, p);
         }
         economistDecision = await evaluateEconomist({
           goal: args.goal, context: args.context, constraints: args.constraints,
@@ -783,6 +781,7 @@ export async function dispatchRun(args, {
         record = {
           source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
           work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
+          workspace: worktreePath ? 'share' : workspace,
           worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
           title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
           host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
@@ -840,12 +839,13 @@ export async function dispatchRun(args, {
       };
       const reservation = parentClaimPath(lead, swarmParent || workflowParent, sessions);
       return reservation ? withLock(reservation, persist, { attempts: 120, delayMs: 25 }) : persist();
-    }, { attempts: 80, delayMs: 25 });
+    }, candidate && !args.session_id ? { attempts: 8, delayMs: 25 } : { attempts: 80, delayMs: 25 });
     for (const { run: candidate, forkOnly } of warmAttemptPlan(candidates, target, workspace, cliOf, economistDecision)) {
       autoWarmFork = null;
       resume = Boolean((!forkOnly && candidate) || args.session_id);
       sessionId = (!forkOnly && candidate?.session_id) ? candidate.session_id : initialSessionId;
-      if (await claim(candidate, { forkOnly })) break;
+      try { if (await claim(candidate, { forkOnly })) break; }
+      catch (err) { if (candidate && !args.session_id && /lock/i.test(String(err?.message || ''))) continue; throw err; }
     }
     if (economistDecision && economistDecision.mode !== 'off') {
       recordEconomistDecision(sessions, {

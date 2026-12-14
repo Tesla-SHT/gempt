@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { atomicJson } from '../core/state.mjs';
@@ -13,7 +13,7 @@ const callId = 'call_1';
 
 function fixture(t, record) {
   const sessionsDir = mkdtempSync(join(tmpdir(), 'gempt-remediation-'));
-  t.after(() => {});
+  t.after(() => rmSync(sessionsDir, { recursive: true, force: true }));
   const directory = join(sessionsDir, 'runs', runId);
   mkdirSync(directory, { recursive: true });
   atomicJson(join(directory, 'state.json'), { run_id: runId, session_id: 'exec-test', pid: process.pid, ...record });
@@ -83,7 +83,7 @@ test('stale watchdog warns once and resets after progress', (t) => {
   const errors = [];
   const original = console.error;
   console.error = line => errors.push(line);
-  t.after(() => { console.error = original; });
+  t.after(() => { console.error = original; rmSync(sessionsDir, { recursive: true, force: true }); });
   const entries = [{ label: 'worker', record: { run_id: runId, state: 'running', pid: process.pid,
     created_at: new Date(Date.now() - 180_000).toISOString() } }];
   monitor.inspect(entries);

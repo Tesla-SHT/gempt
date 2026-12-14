@@ -236,8 +236,10 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   const escalate = Boolean(args.escalate);
   const resolveTarget = (effortOverride) => {
     if (!paired) return resolveTierTarget(cfg, args.tier || priorSession?.tier, { allowChore, escalate, effortOverride });
-    const effort = effortOverride || getMcpEffort(policy);
     const profile = resolveModelEffortProfile(paired.model, policy?.model_effort_profiles);
+    // When auto_effort is active and caller did not pin effort, avoid silently defaulting paired calls to mcp_effort='xhigh'.
+    const fallbackEffort = getAutoEffort(policy) ? (profile?.default || 'medium') : getMcpEffort(policy);
+    const effort = effortOverride || fallbackEffort;
     const clampedEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
     return {
       ...paired,
@@ -294,7 +296,11 @@ export async function warmExecTarget(args, options) {
   const sandbox = settings.sandbox || settings.defaultSandbox;
   const runner = execRunner(String(args.cli || '').trim().toLowerCase(), model, args.access, sandbox,
     runtime.cfg, options.configPath, options.env);
-  return runner.ok ? { cli: runner.cli, model, gateway: runtime.baseUrl, sandbox,
+  return runner.ok ? {
+    cli: runner.cli, model, execModel: model, tier: resolved.tier, effort: resolved.effort,
+    fallbackModels: Array.isArray(resolved.fallbackModels) ? resolved.fallbackModels : [],
+    gateway: runtime.baseUrl, sandbox,
     access: args.access === 'inspect' || sandbox === 'read-only' ? 'inspect' : 'change',
-    unrestrictedInspect: settings.unrestrictedInspect } : null;
+    unrestrictedInspect: settings.unrestrictedInspect,
+  } : null;
 }

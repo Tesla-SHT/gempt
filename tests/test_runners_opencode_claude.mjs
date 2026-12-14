@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,13 @@ import { piRunner } from '../core/runners/pi.mjs';
 
 function makeTmpDir(t, prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(async () => {
+    const poolDir = join(dir, 'pool');
+    if (existsSync(poolDir)) {
+      try { await closeOpenCodePool({ all: true, env: { ...process.env, GEMPT_OPENCODE_POOL_DIR: poolDir } }); } catch { /* ignore */ }
+    }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
   return dir;
 }
 

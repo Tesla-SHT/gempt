@@ -4,14 +4,18 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { agyInstallPaths, resolveHomeDir } from './bundle-paths.mjs';
 import {
-  GEMPT_VERSION, getExecutionConfig, hasRuntimeConfig, readJsonSafe,
+  GEMPT_VERSION, getExecutionConfig, hasRuntimeConfig, pruneStaleConversationBindings, readJsonSafe,
   readPluginMcpToolsOption, readPluginOptions, resolveConfigPath,
-  resolveMagpieConfigDir, resolveSessionsDir,
+  resolveMagpieConfigDir, resolveSessionsDir, withConfigTransaction,
 } from './config.mjs';
-import { compactRunsDatabase } from './db-compact.mjs';
+import {
+  compactRunsDatabase, directoryBytes, pruneCodexHomeTemps, pruneHookStateFiles,
+  pruneStaleTempDirs, pruneStepHomeCaches,
+} from './db-compact.mjs';
 import { formatBytes } from './cli-format.mjs';
 import { defaultGatewayFromEnv, findMagpieCli, probeMagpie, resolveExcludedTokens, resolveMagpieApiKey } from './magpie.mjs';
 import { resolveRunDbPath } from './run-store.mjs';
+import { getSharedBreaker } from './runners/circuit-breaker.mjs';
 import { findExecutable, resolveExecutableInvocation } from './runners/detect.mjs';
 import { detectAvailableRunners } from './runners/registry.mjs';
 import { listActiveRoster } from './runs.mjs';
@@ -26,6 +30,10 @@ const DEFAULT_CONSOLE_PORT = 3498;
 const STALE_CURSOR_MS = 7 * 24 * 3600 * 1000;
 const STALE_LOCK_MS = 120_000;
 const AUTO_COMPACT_THRESHOLD_BYTES = 10 * 1024 * 1024;
+const RUNS_DIR_WARN_BYTES = 256 * 1024 * 1024;
+const CODEX_HOME_WARN_BYTES = 512 * 1024 * 1024;
+const HOOK_STATE_WARN_COUNT = 300;
+const STALE_TEMP_WARN_COUNT = 30;
 
 export function parseSemver(raw) {
   const match = String(raw || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -416,6 +424,7 @@ function detectOrphanOpenCode({ env = process.env, platform = process.platform, 
         ppid: row.ppid,
         rss_mb: Number(((row.rssKb || 0) / 1024).toFixed(1)),
         source: row.ppid === 1 ? 'ppid=1' : 'pool',
+        is_mock_test: /\bmock-opencode\b/i.test(row.args || ''),
       });
     }
   }
@@ -428,6 +437,60 @@ function detectOrphanOpenCode({ env = process.env, platform = process.platform, 
     pids: liveOrphans.map((p) => p.pid),
     processes: liveOrphans,
   };
+}
+
+function detectDuplicateCodexAppServers({ platform = process.platform, listProcesses = defaultListProcesses } = {}) {
+  let procRows = [];
+  try { procRows = listProcesses(platform) || []; } catch { procRows = []; }
+  const servers = [];
+  for (const row of procRows) {
+    // Count only GemPT-managed Codex app-servers (gempt_gateway / app-server.json token) to avoid flagging user's standalone Codex servers.
+    if (/\bcodex\b[^\n]*\bapp-server\b/i.test(row.args || '') && /gempt_gateway|app-server\.json/i.test(row.args || '')) {
+      servers.push({ pid: row.pid, rss_mb: Number(((row.rssKb || 0) / 1024).toFixed(1)) });
+    }
+  }
+  return { count: servers.length, servers };
+}
+
+function countMagpieCodexAccounts(magpieConfigDir) {
+  try {
+    const file = join(magpieConfigDir, 'logins.json');
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (Array.isArray(raw)) {
+      return raw.filter((item) => String(item?.agent || item?.provider || '').toLowerCase() === 'codex' && item?.on !== false && !item?.lapsed && !item?.refused).length;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    if (Array.isArray(raw.codex)) return raw.codex.length;
+    if (Array.isArray(raw.accounts)) return raw.accounts.filter((a) => String(a?.provider || a?.agent || '').toLowerCase() === 'codex').length;
+    if (raw.codex && typeof raw.codex === 'object') return Object.keys(raw.codex).length;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function configuredRunnerIds(configData) {
+  const ids = new Set(['codex']);
+  const def = String(configData?.execution?.default_cli || '').trim().toLowerCase();
+  if (def && def !== 'auto') ids.add(def);
+  const paths = configData?.execution?.cli_paths;
+  if (paths && typeof paths === 'object') {
+    for (const [k, v] of Object.entries(paths)) {
+      if (v) ids.add(k.toLowerCase());
+    }
+  }
+  const models = [
+    ...Object.values(configData?.routing_policy?.pairings || {}),
+    ...Object.values(configData?.tiers || {}).flatMap((t) => [t?.consult_model, t?.exec_model, ...(t?.fallback_models || [])]),
+  ].filter((m) => typeof m === 'string');
+  for (const m of models) {
+    const prefix = m.trim().toLowerCase().split('/')[0];
+    if (['claude', 'gemini', 'kimi', 'grok', 'step', 'opencode', 'cursor', 'copilot', 'qoder', 'kilo', 'pi'].includes(prefix)) {
+      ids.add(prefix);
+    }
+  }
+  return ids;
 }
 
 function defaultRunIcacls(targetPath, env = process.env) {
@@ -509,6 +572,7 @@ export async function runDoctor({
   fix = false,
   compact = false,
   check = false,
+  resetCooldown = false,
   probeTimeoutMs = 1500,
   env = process.env,
   platform = process.platform,
@@ -617,10 +681,12 @@ export async function runDoctor({
   const magpieCli = findMagpieCli(configData?.magpie?.cli_path);
   const consoleInfo = resolveLiveConsoleInfo({ configPath: resolvedConfigPath, magpieConfigDir: resolvedMagpieDir, env });
 
-  const [magpieProbe, consoleProbe] = await Promise.all([
+  const [magpieProbe, consoleProbe, magpieVer] = await Promise.all([
     probeGatewayFn(baseUrl, apiKey, probeTimeoutMs, excluded, { magpieConfigDir: resolvedMagpieDir }),
     probeConsoleFn(consoleInfo.url, Math.min(probeTimeoutMs, 600)),
+    magpieCli ? probeVersionFn(magpieCli, { env, platform, timeoutMs: 1200 }) : Promise.resolve({ ok: false, version: '' }),
   ]);
+  const codexAccountsCount = countMagpieCodexAccounts(resolvedMagpieDir);
   const modelCount = Array.isArray(magpieProbe?.models) ? magpieProbe.models.length : 0;
   const codexModelCount = Array.isArray(magpieProbe?.codex_models) ? magpieProbe.codex_models.length : 0;
   const magpieOk = Boolean(magpieProbe?.reachable);
@@ -630,12 +696,12 @@ export async function runDoctor({
     title: 'Magpie Gateway & Live Panel',
     status: magpieStatus,
     summary: magpieOk
-      ? `reachable (${modelCount} models, ${codexModelCount} codex) · panel ${consoleProbe.reachable ? 'online' : 'stopped'}`
+      ? `reachable (${modelCount} models, ${codexModelCount} codex${codexAccountsCount != null ? `, ${codexAccountsCount} codex acct` : ''}) · panel ${consoleProbe.reachable ? 'online' : 'stopped'}`
       : `unreachable at ${baseUrl}`,
     details: [
       `Gateway URL: ${baseUrl} (${magpieOk ? 'reachable' : `offline: ${magpieProbe?.error || 'connection refused'}`})`,
-      `Auth / Models: ${apiKey ? 'API key present' : 'local loopback (no key)'} · ${modelCount} total / ${codexModelCount} Codex`,
-      `Magpie CLI: ${magpieCli || 'not found on PATH'}`,
+      `Auth / Models: ${apiKey ? 'API key present' : 'local loopback (no key)'} · ${modelCount} total / ${codexModelCount} Codex${codexAccountsCount != null ? ` (${codexAccountsCount} account(s) in logins.json)` : ''}`,
+      `Magpie CLI: ${magpieCli || 'not found on PATH'}${magpieVer?.version ? ` (v${magpieVer.version})` : ''}`,
       `Live Panel: ${consoleInfo.url} (${consoleProbe.reachable ? 'listening' : 'not listening'})`,
     ],
     ...(!magpieOk ? { hint: 'Start Magpie locally (or update magpie.base_url), then run `gempt doctor`' } : {}),
@@ -720,8 +786,9 @@ export async function runDoctor({
     ...(counts.ready === 0 ? { hint: 'Install and authenticate at least one runner CLI (e.g. `npm install -g @openai/codex`)' } : {}),
     data: { counts, runners: runnerResults },
   });
+  const activeRunnerIds = configuredRunnerIds(configData);
   for (const r of runnerResults) {
-    if (r.status === 'unauthenticated' && r.login_hint) {
+    if (r.status === 'unauthenticated' && r.login_hint && activeRunnerIds.has(r.id)) {
       addManual(`Authenticate ${r.id}`, r.login_hint);
     } else if (r.status === 'unsupported') {
       addManual(`Upgrade/fix ${r.id} CLI`, r.install_hint || `Check ${r.path}`);
@@ -870,14 +937,42 @@ export async function runDoctor({
     }
   } catch { /* absent */ }
 
-  // live orphaned opencode serve processes (non-destructive)
+  // live orphaned opencode serve processes & duplicate codex app-servers
   const opencodeOrphans = detectOrphanOpenCode({ env, platform, listProcesses });
+  const duplicateCodexServers = detectDuplicateCodexAppServers({ platform, listProcesses });
 
-  // Apply safe low-risk auto-fixes when --fix is enabled
+  // Full disk bloat audit: runs/, codex-home/, hook-state/, /tmp/gempt-*, conversation_bindings, quota cooldowns
+  const runsDirBytesBefore = directoryBytes(join(resolvedSessionsDir, 'runs'));
+  const codexHomeDir = env.GEMPT_CODEX_HOME?.trim() || join(configDir, 'codex-home');
+  const codexHomeBytesBefore = directoryBytes(codexHomeDir);
+  const hookStateAuditBefore = pruneHookStateFiles(configDir, { nowMs, dryRun: true });
+  const stepHomeAuditBefore = pruneStepHomeCaches(resolvedSessionsDir, { nowMs, dryRun: true });
+  const staleTempAuditBefore = pruneStaleTempDirs({ nowMs, dryRun: true });
+  const staleBindingsAudit = configData ? pruneStaleConversationBindings(configData, { nowMs }) : { pruned: [], remaining: 0 };
+  const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
+  let openCooldowns = sharedBreaker.listOpenEntries();
+
+  // Apply safe low-risk auto-fixes when --fix or --reset-cooldown is enabled
   let fixedLocks = 0;
   let fixedCursors = 0;
+  let fixedMockOrphans = 0;
   let prunedMetadata = false;
   let compactedStats = null;
+  let stepHomePruned = null;
+  let hookStatePruned = null;
+  let codexTmpPruned = null;
+  let staleTempPruned = null;
+  let bindingsPrunedCount = 0;
+  let resetCooldownKeys = [];
+
+  if (resetCooldown) {
+    resetCooldownKeys = sharedBreaker.resetQuotaCooldowns();
+    openCooldowns = sharedBreaker.listOpenEntries();
+    if (resetCooldownKeys.length > 0) {
+      fixesApplied.push(`Cleared ${resetCooldownKeys.length} shared quota cooldown(s): ${resetCooldownKeys.join(', ')}`);
+    }
+  }
+
   if (fix) {
     for (const lockFile of staleLocks) {
       try { rmSync(lockFile, { force: true }); fixedLocks++; } catch { /* ignore */ }
@@ -888,6 +983,55 @@ export async function runDoctor({
       try { rmSync(cursorFile, { force: true }); fixedCursors++; } catch { /* ignore */ }
     }
     if (fixedCursors > 0) fixesApplied.push(`Pruned ${fixedCursors} stale .fresh-cursors file(s) (>7d)`);
+
+    // Safely terminate orphaned mock-opencode test daemons (ppid=1 only)
+    const terminatedMockPids = new Set();
+    if (platform !== 'win32') {
+      for (const proc of opencodeOrphans.processes) {
+        if (proc.ppid === 1 && proc.is_mock_test && proc.pid > 1 && proc.pid !== process.pid) {
+          try { process.kill(proc.pid, 'SIGTERM'); terminatedMockPids.add(proc.pid); fixedMockOrphans++; } catch { /* ignore */ }
+        }
+      }
+      if (fixedMockOrphans > 0) fixesApplied.push(`Terminated ${fixedMockOrphans} orphaned mock-opencode test daemon(s)`);
+    }
+
+    if (stepHomeAuditBefore.freed_bytes > 0) {
+      stepHomePruned = pruneStepHomeCaches(resolvedSessionsDir, { nowMs, dryRun: false });
+      if (stepHomePruned.freed_bytes > 0) {
+        fixesApplied.push(`Pruned step-home caches from ${stepHomePruned.pruned} completed run(s) (freed ${formatBytes(stepHomePruned.freed_bytes)})`);
+      }
+    }
+
+    if (hookStateAuditBefore.pruned > 0) {
+      hookStatePruned = pruneHookStateFiles(configDir, { nowMs, dryRun: false });
+      if (hookStatePruned.pruned > 0) {
+        fixesApplied.push(`Pruned ${hookStatePruned.pruned} stale hook-state file(s) (>14d, freed ${formatBytes(hookStatePruned.freed_bytes)})`);
+      }
+    }
+
+    codexTmpPruned = pruneCodexHomeTemps(codexHomeDir, { nowMs, dryRun: false });
+    if (codexTmpPruned.freed_bytes > 0) {
+      fixesApplied.push(`Pruned ${codexTmpPruned.pruned} stale codex-home/.tmp item(s) (>7d, freed ${formatBytes(codexTmpPruned.freed_bytes)})`);
+    }
+
+    if (staleTempAuditBefore.pruned > 0) {
+      staleTempPruned = pruneStaleTempDirs({ nowMs, dryRun: false });
+      if (staleTempPruned.pruned > 0) {
+        fixesApplied.push(`Removed ${staleTempPruned.pruned} stale /tmp/gempt-* test dir(s) (>24h, freed ${formatBytes(staleTempPruned.freed_bytes)})`);
+      }
+    }
+
+    if (configData && staleBindingsAudit.pruned.length > 0 && configExists) {
+      const tx = withConfigTransaction(resolvedConfigPath, (loaded) => {
+        const res = pruneStaleConversationBindings(loaded.data || {}, { nowMs });
+        if (!res.pruned.length) return { ok: true, status: 200, pruned: 0 };
+        return { ok: true, status: 200, next: res.next, response: { ok: true, pruned: res.pruned.length } };
+      });
+      if (tx?.ok && tx.pruned > 0) {
+        bindingsPrunedCount = tx.pruned;
+        fixesApplied.push(`Pruned ${bindingsPrunedCount} stale conversation_bindings entry(ies) (>14d)`);
+      }
+    }
 
     if (gitOk && cwd) {
       prunedMetadata = pruneWorktreeMetadata(cwd, env);
@@ -902,23 +1046,49 @@ export async function runDoctor({
         }
       } catch { /* non-fatal */ }
     }
+    if (terminatedMockPids.size > 0) {
+      opencodeOrphans.processes = opencodeOrphans.processes.filter((p) => !terminatedMockPids.has(p.pid));
+      opencodeOrphans.pids = opencodeOrphans.processes.map((p) => p.pid);
+      opencodeOrphans.total_rss_mb = Number(opencodeOrphans.processes.reduce((sum, p) => sum + (p.rss_mb || 0), 0).toFixed(1));
+      opencodeOrphans.count = opencodeOrphans.processes.length;
+    }
   }
 
   const remainingLocks = staleLocks.length - fixedLocks;
   const remainingCursors = staleCursors.length - fixedCursors;
+  const remainingOrphansCount = opencodeOrphans.count;
   const effectiveRunsBytes = compactedStats?.after_bytes ?? runsDbBytes;
-  const storageHasWarn = remainingLocks > 0 || remainingCursors > 50 || orphanedWorktrees.length > 0 || opencodeOrphans.count > 0 || effectiveRunsBytes > 50 * 1024 * 1024;
+  const effectiveRunsDirBytes = Math.max(0, runsDirBytesBefore - (stepHomePruned?.freed_bytes || 0));
+  const effectiveCodexHomeBytes = Math.max(0, codexHomeBytesBefore - (codexTmpPruned?.freed_bytes || 0));
+  const remainingHookStates = hookStateAuditBefore.scanned - (hookStatePruned?.pruned || 0);
+  const remainingStaleTemp = staleTempAuditBefore.matched - (staleTempPruned?.pruned || 0);
+  const storageHasWarn = remainingLocks > 0
+    || remainingCursors > 50
+    || orphanedWorktrees.length > 0
+    || remainingOrphansCount > 0
+    || effectiveRunsBytes > 50 * 1024 * 1024
+    || effectiveRunsDirBytes > RUNS_DIR_WARN_BYTES
+    || effectiveCodexHomeBytes > CODEX_HOME_WARN_BYTES
+    || remainingHookStates > HOOK_STATE_WARN_COUNT
+    || remainingStaleTemp > STALE_TEMP_WARN_COUNT
+    || duplicateCodexServers.count > 1
+    || openCooldowns.length > 0;
   const storageDetails = [
     `SQLite DBs: runs.sqlite ${formatBytes(effectiveRunsBytes)}, swarm.sqlite ${formatBytes(swarmDbBytes)}`,
-    `.fresh-cursors: ${cursorTotal - fixedCursors} files (${remainingCursors} stale >7d)`,
-    `Stale .lock files: ${remainingLocks}`,
+    `Disk footprint: sessions/runs ${formatBytes(effectiveRunsDirBytes)}${stepHomeAuditBefore.freed_bytes > 0 && !stepHomePruned ? ` (${formatBytes(stepHomeAuditBefore.freed_bytes)} prunable step-home cache)` : ''}, codex-home ${formatBytes(effectiveCodexHomeBytes)}`,
+    `Hook states & cursors: ${remainingHookStates} hook-state files (${hookStateAuditBefore.pruned - (hookStatePruned?.pruned || 0)} stale >14d), ${cursorTotal - fixedCursors} .fresh-cursors (${remainingCursors} stale >7d)`,
+    `Temp & locks: ${remainingLocks} stale .lock, ${remainingStaleTemp} /tmp/gempt-* dir(s)${staleBindingsAudit.pruned.length - bindingsPrunedCount > 0 ? `, ${staleBindingsAudit.pruned.length - bindingsPrunedCount} stale conversation_bindings` : ''}`,
     `Share worktrees: ${totalWorktrees} total (${orphanedWorktrees.length} inactive/orphaned)`,
-    `Orphaned opencode serve: ${opencodeOrphans.count}${opencodeOrphans.count ? ` (~${opencodeOrphans.total_rss_mb} MB RSS)` : ''}`,
+    `Orphaned opencode serve: ${remainingOrphansCount}${remainingOrphansCount ? ` (~${opencodeOrphans.total_rss_mb} MB RSS)` : ''}${duplicateCodexServers.count > 1 ? ` · duplicate codex app-server processes: ${duplicateCodexServers.count}` : ''}`,
+    ...(openCooldowns.length ? [`Active quota cooldowns: ${openCooldowns.map((c) => `${c.key} (${Math.ceil(c.remaining_ms / 1000)}s)`).join(', ')}`] : []),
   ];
   let storageHint;
-  if (remainingLocks > 0 || remainingCursors > 50) {
-    storageHint = 'Run `gempt doctor --fix` to clean stale locks and expired cursors';
-    addManual('Clean stale locks & cursors', 'gempt doctor --fix');
+  if (remainingLocks > 0 || remainingCursors > 50 || (stepHomeAuditBefore.freed_bytes > 0 && !stepHomePruned) || remainingStaleTemp > STALE_TEMP_WARN_COUNT) {
+    storageHint = 'Run `gempt doctor --fix` to clean stale locks, expired cursors, step-home caches, and temp dirs';
+    addManual('Clean stale locks, caches & temp dirs', 'gempt doctor --fix');
+  }
+  if (openCooldowns.length > 0) {
+    addManual('Reset stale shared quota cooldowns', 'gempt doctor --reset-cooldown');
   }
   if (orphanedWorktrees.length > 0) {
     addManual('Inspect / prune old share worktrees', 'gempt worktree list && gempt worktree prune');
@@ -926,31 +1096,37 @@ export async function runDoctor({
   if (effectiveRunsBytes > 50 * 1024 * 1024) {
     addManual('Compact runs.sqlite', 'gempt compact-db');
   }
-  if (opencodeOrphans.count > 0) {
+  if (remainingOrphansCount > 0) {
     const killCmd = platform === 'win32'
       ? `taskkill /PID ${opencodeOrphans.pids.slice(0, 5).join(' /PID ')} /F`
-      : opencodeOrphans.count <= 10
+      : remainingOrphansCount <= 10
         ? `kill ${opencodeOrphans.pids.join(' ')}`
-        : `pkill -f "opencode.*serve"  # ${opencodeOrphans.count} orphaned daemons (~${opencodeOrphans.total_rss_mb} MB RSS)`;
-    storageHint = storageHint || `Found ${opencodeOrphans.count} orphaned opencode serve process(es); inspect before terminating`;
-    addManual(`Terminate ${opencodeOrphans.count} orphaned opencode serve daemon(s)`, killCmd);
+        : `pkill -f "opencode.*serve"  # ${remainingOrphansCount} orphaned daemons (~${opencodeOrphans.total_rss_mb} MB RSS)`;
+    storageHint = storageHint || `Found ${remainingOrphansCount} orphaned opencode serve process(es); inspect before terminating`;
+    addManual(`Terminate ${remainingOrphansCount} orphaned opencode serve daemon(s)`, killCmd);
   }
   checks.push({
     id: 'storage_hygiene',
     title: 'Storage & Runtime Hygiene',
     status: storageHasWarn ? 'warn' : 'pass',
-    summary: `runs.sqlite ${formatBytes(effectiveRunsBytes)}, ${remainingLocks} stale locks, ${orphanedWorktrees.length} orphaned worktrees, ${opencodeOrphans.count} opencode orphans`,
+    summary: `runs/ ${formatBytes(effectiveRunsDirBytes)}, codex-home ${formatBytes(effectiveCodexHomeBytes)}, ${remainingLocks} stale locks, ${remainingOrphansCount} opencode orphans${openCooldowns.length ? `, ${openCooldowns.length} cooldown(s)` : ''}`,
     details: storageDetails,
     ...(storageHint ? { hint: storageHint } : {}),
     data: {
       runs_db_bytes: effectiveRunsBytes,
+      runs_dir_bytes: effectiveRunsDirBytes,
+      codex_home_bytes: effectiveCodexHomeBytes,
       swarm_db_bytes: swarmDbBytes,
+      hook_state_total: remainingHookStates,
+      stale_temp_dirs: remainingStaleTemp,
       fresh_cursors_total: cursorTotal - fixedCursors,
       fresh_cursors_stale: remainingCursors,
       stale_locks: remainingLocks,
       worktrees_total: totalWorktrees,
       worktrees_orphaned: orphanedWorktrees.length,
-      opencode_orphans: opencodeOrphans,
+      opencode_orphans: { ...opencodeOrphans, count: remainingOrphansCount },
+      duplicate_codex_servers: duplicateCodexServers,
+      open_cooldowns: openCooldowns,
       compacted: compactedStats,
     },
   });

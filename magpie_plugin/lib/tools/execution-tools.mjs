@@ -13,7 +13,7 @@ import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
 import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
 import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
 import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
-import { getSharedBreaker, isQuotaLimitError, modelBreakerKey } from '../../../core/runners/circuit-breaker.mjs';
+import { getSharedBreaker, isAccountLevelQuotaError, isQuotaLimitError, modelBreakerKey, sharesSubscriptionQuotaPool } from '../../../core/runners/circuit-breaker.mjs';
 import {
   VALID_CONSULT_MODES, normalizeConsultMode, runMultiModelConsultation, selectConsultationModels,
 } from '../../../core/consensus.mjs';
@@ -426,10 +426,19 @@ export function createExecutionTools({
         }
 
         const rawCandidates = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
+        const primaryModel = rawCandidates[0] || resolved.model;
+        const primarySnap = !args.model && sharedBreaker.isOpen(modelBreakerKey(primaryModel))
+          ? sharedBreaker.snapshot?.(modelBreakerKey(primaryModel))
+          : null;
+        const primaryAccountQuotaOpen = Boolean(primarySnap?.reason === 'quota_limit' && isAccountLevelQuotaError(primarySnap?.lastError));
         const candidates = [];
         const skippedCooldown = [];
         for (const cand of rawCandidates) {
           if (!args.model && sharedBreaker.isOpen(modelBreakerKey(cand))) {
+            skippedCooldown.push(cand);
+            continue;
+          }
+          if (primaryAccountQuotaOpen && cand !== primaryModel && sharesSubscriptionQuotaPool(primaryModel, cand)) {
             skippedCooldown.push(cand);
             continue;
           }
@@ -439,7 +448,7 @@ export function createExecutionTools({
           const primary = rawCandidates[0];
           const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(primary)) / 1000));
           const snap = sharedBreaker.snapshot(modelBreakerKey(primary));
-          throw new Error(`Model '${primary}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Configure fallback_models or wait for cooldown.`);
+          throw new Error(`Model '${primary}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Add/switch accounts in Magpie, run \`gempt doctor --reset-cooldown\`, or configure a non-Codex fallback_model.`);
         }
         const attemptedModels = [];
         const t0 = Date.now();
@@ -471,7 +480,14 @@ export function createExecutionTools({
             if (isQuotaLimitError(err)) {
               sharedBreaker.recordQuotaLimit(modelBreakerKey(cand), err);
             }
-            if (idx + 1 >= candidates.length || !shouldRetryFallback(err)) {
+            const accountQuotaHit = isAccountLevelQuotaError(err);
+            let nextIdx = idx + 1;
+            if (accountQuotaHit) {
+              while (nextIdx < candidates.length && sharesSubscriptionQuotaPool(cand, candidates[nextIdx])) {
+                nextIdx += 1;
+              }
+            }
+            if (nextIdx >= candidates.length || !shouldRetryFallback(err)) {
               const hint = buildEscalationSuggestion({
                 mode: 'consult',
                 tier: resolved.tier,
@@ -480,6 +496,7 @@ export function createExecutionTools({
               });
               throw new Error(hint ? `${err.message} | ${hint}` : err.message);
             }
+            idx = nextIdx - 1;
           }
         }
         if (!reply) throw lastErr || new Error('All consult candidates failed.');
@@ -777,11 +794,14 @@ export function createExecutionTools({
 
         let quotaFailover = null;
         if (!args.model && sharedBreaker.isOpen(modelBreakerKey(targetModel))) {
+          const targetSnap = sharedBreaker.snapshot?.(modelBreakerKey(targetModel));
+          const isAccountQuotaOpen = Boolean(targetSnap?.reason === 'quota_limit' && isAccountLevelQuotaError(targetSnap?.lastError));
           const excluded = resolveExcludedTokens(runtime.cfg);
           const fallbacks = (resolved.fallbackModels || []).filter((fb) => {
             const clean = String(fb || '').trim();
             return clean && clean !== targetModel && isPairingModelId(clean)
               && !excluded.some((tok) => clean.toLowerCase().includes(tok))
+              && !(isAccountQuotaOpen && sharesSubscriptionQuotaPool(targetModel, clean))
               && !sharedBreaker.isOpen(modelBreakerKey(clean));
           });
           let chosen = null;
@@ -794,8 +814,23 @@ export function createExecutionTools({
           }
           if (!chosen) {
             const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(targetModel)) / 1000));
-            const snap = sharedBreaker.snapshot(modelBreakerKey(targetModel));
-            throw new Error(`Model '${targetModel}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Configure fallback_models or wait for cooldown.`);
+            const snap = targetSnap || sharedBreaker.snapshot(modelBreakerKey(targetModel));
+            const probeRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+            if (execRunFile) {
+              try {
+                const existing = readJsonSafe(execRunFile) || {};
+                saveRun(execRunFile, {
+                  ...existing,
+                  cli: probeRunner.ok ? probeRunner.cli : (requestedCli || 'codex'),
+                  tier: effectiveTier,
+                  model: targetModel,
+                  effort,
+                  requested_effort: args.reasoning_effort || effort || null,
+                  effective_effort: effort,
+                });
+              } catch { /* best-effort metadata attribution before throwing */ }
+            }
+            throw new Error(`Model '${targetModel}' is in shared quota cooldown (${remainSec}s remaining${snap.lastError ? `: ${snap.lastError}` : ''}). Add/switch accounts in Magpie, run \`gempt doctor --reset-cooldown\`, or configure a non-Codex fallback_model.`);
           }
           quotaFailover = { from: targetModel, to: chosen.model, reason: 'quota_cooldown' };
           targetModel = chosen.model;

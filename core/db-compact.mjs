@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compactCommandsForPersistence } from './command-output.mjs';
 import { resolveSessionsDir } from './config.mjs';
@@ -20,8 +21,19 @@ const STEP_HOME_CACHE_DIRS = [
   '.pnpm-store',
   '.yarn',
   'tmp',
+  '.rustup',
+  '.steppage-mcp',
   join('.local', 'share', 'uv'),
+  join('.local', 'lib'),
   join('.stepcode', 'cache'),
+];
+
+const TEST_TEMP_PREFIXES = [
+  'gempt-node-', 'gempt-history-', 'gempt-remediation-', 'gempt-decl-',
+  'gempt-settings-', 'gempt-stale-', 'gempt-magpie-autoapi-', 'gempt-split-http-',
+  'gempt-wf-', 'gempt-claude-', 'gempt-opencode-', 'gempt-oc-', 'gempt-app-server-',
+  'gempt-sse-', 'gempt-codex-compat-', 'gempt-compat-project-', 'gempt-profiles-',
+  'gempt-w2-', 'gempt-econ-',
 ];
 
 function dbBytes(dbPath) {
@@ -215,7 +227,7 @@ export function pruneStaleLocks(sessionsDir, {
   return summary;
 }
 
-function directoryBytes(target) {
+export function directoryBytes(target) {
   let total = 0;
   let stat;
   try { stat = lstatSync(target); } catch { return 0; }
@@ -285,6 +297,86 @@ export function pruneStepHomeCaches(sessionsDir, {
     if (freedForRun > 0) {
       summary.pruned++;
       summary.freed_bytes += freedForRun;
+    }
+  }
+  return summary;
+}
+
+export function pruneHookStateFiles(configDir, {
+  maxAgeMs = 14 * 24 * 3600 * 1000,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const dir = join(configDir, 'hook-state');
+  const summary = { scanned: 0, pruned: 0, freed_bytes: 0 };
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    summary.scanned++;
+    const full = join(dir, entry.name);
+    const st = statSync(full, { throwIfNoEntry: false });
+    if (!st || (nowMs - st.mtimeMs) < maxAgeMs) continue;
+    summary.pruned++;
+    summary.freed_bytes += st.size;
+    if (!dryRun) {
+      try { unlinkSync(full); } catch { /* ignore */ }
+    }
+  }
+  return summary;
+}
+
+export function pruneCodexHomeTemps(codexHomeDir, {
+  minAgeMs = 7 * 24 * 3600 * 1000,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const dotTmp = join(codexHomeDir, '.tmp');
+  const summary = { scanned: 0, pruned: 0, freed_bytes: 0 };
+  let entries;
+  try { entries = readdirSync(dotTmp, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    summary.scanned++;
+    const full = join(dotTmp, entry.name);
+    const st = statSync(full, { throwIfNoEntry: false });
+    if (!st || (nowMs - st.mtimeMs) < minAgeMs) continue;
+    const bytes = directoryBytes(full);
+    summary.pruned++;
+    summary.freed_bytes += bytes;
+    if (!dryRun) {
+      try { rmSync(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+  return summary;
+}
+
+const EXCLUDED_TEMP_DIRS = new Set(['gempt-opencode-pool']);
+
+export function pruneStaleTempDirs({
+  tempRoot = tmpdir(),
+  minAgeMs = 24 * 3600 * 1000,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const summary = { scanned: 0, matched: 0, pruned: 0, freed_bytes: 0 };
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let entries;
+  try { entries = readdirSync(tempRoot, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || EXCLUDED_TEMP_DIRS.has(entry.name)) continue;
+    if (!TEST_TEMP_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) continue;
+    const full = join(tempRoot, entry.name);
+    const st = statSync(full, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (myUid !== null && typeof st.uid === 'number' && st.uid !== myUid) continue;
+    summary.matched++;
+    summary.scanned++;
+    if ((nowMs - st.mtimeMs) < minAgeMs) continue;
+    const bytes = directoryBytes(full);
+    summary.pruned++;
+    summary.freed_bytes += bytes;
+    if (!dryRun) {
+      try { rmSync(full, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
   return summary;

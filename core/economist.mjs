@@ -11,7 +11,7 @@ import {
 } from './handoff-packet.mjs';
 import { resolveExcludedTokens, resolveMagpieApiKey, defaultGatewayFromEnv } from './magpie.mjs';
 import { estimateWeightedTokensUsd, modelUnitWeight } from './pricing.mjs';
-import { getSharedBreaker, modelBreakerKey } from './runners/circuit-breaker.mjs';
+import { getSharedBreaker, isAccountLevelQuotaError, modelBreakerKey, sharesSubscriptionQuotaPool } from './runners/circuit-breaker.mjs';
 import { nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
 import { estimateSessionContextTokens, evaluateSessionLifecycle } from './runs-io.mjs';
 import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
@@ -418,6 +418,8 @@ export function checkForkCompatibility(prior, candidate, target, { warmTtlMs, ha
 
 function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, sharedBreaker, explicitModel }) {
   if (explicitModel || !baseModel || !sharedBreaker?.isOpen?.(modelBreakerKey(baseModel))) return null;
+  const baseSnap = sharedBreaker.snapshot?.(modelBreakerKey(baseModel));
+  const isAccountQuotaOpen = Boolean(baseSnap?.reason === 'quota_limit' && isAccountLevelQuotaError(baseSnap?.lastError));
   const excluded = resolveExcludedTokens(cfg || {});
   const defaultCli = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase();
   const tierFallbacks = Array.isArray(cfg?.tiers?.[baseTier]?.fallback_models) ? cfg.tiers[baseTier].fallback_models : [];
@@ -431,6 +433,7 @@ function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, share
     seen.add(clean);
     if (!isPairingModelId(clean)) continue;
     if (excluded.some((tok) => clean.toLowerCase().includes(tok))) continue;
+    if (isAccountQuotaOpen && sharesSubscriptionQuotaPool(baseModel, clean)) continue;
     if (sharedBreaker.isOpen(modelBreakerKey(clean))) continue;
     if (defaultCli === 'codex' && !isCodexModelId(clean)) continue;
     const toCli = preferredRunnerForModel(clean) || target?.cli || 'codex';

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { resolveHomeDir } from '../bundle-paths.mjs';
 import { withLockSync } from '../state.mjs';
 
 const STATES = new Set(['closed', 'open', 'half-open']);
@@ -8,6 +9,12 @@ export const DEFAULT_QUOTA_COOLDOWN_MS = 5 * 60_000;
 export const MIN_QUOTA_COOLDOWN_MS = 5_000;
 export const MAX_QUOTA_COOLDOWN_MS = 24 * 60 * 60_000;
 const QUOTA_ERROR_RE = /usage limit|rate[_\s-]?limit|too many requests|insufficient_quota|quota[_\s-]?(?:exceeded|exhausted|limit)|upgrade to pro|\b429\b/i;
+const ACCOUNT_QUOTA_ERROR_RE = /upgrade to pro|purchase more credits|chatgpt\.com\/settings\/usage|account[_\s-]+(?:quota|usage)[_\s-]?limit/i;
+
+export function isAccountLevelQuotaError(error) {
+  const msg = errorMessage(error);
+  return Boolean(msg && ACCOUNT_QUOTA_ERROR_RE.test(msg));
+}
 
 function normalizeKey(key) {
   if (key && typeof key === 'object') key = key.key ?? key.cli ?? key.runner ?? key.id;
@@ -23,6 +30,7 @@ function emptyEntry() {
     lastError: null,
     cooldownMs: null,
     reason: null,
+    poolSig: null,
   };
 }
 
@@ -38,7 +46,40 @@ function normalizeEntry(value) {
     lastError: typeof value.lastError === 'string' ? value.lastError : null,
     cooldownMs: Number.isFinite(value.cooldownMs) && value.cooldownMs >= 0 ? value.cooldownMs : null,
     reason: typeof value.reason === 'string' ? value.reason : null,
+    poolSig: typeof value.poolSig === 'string' ? value.poolSig : null,
   };
+}
+
+function defaultMagpieLoginsPath(env = process.env) {
+  const dir = String(env?.MAGPIE_CONFIG_DIR || '').trim() || join(resolveHomeDir(env), '.config', 'magpie');
+  return join(dir, 'logins.json');
+}
+
+function statSignature(filePath) {
+  if (!filePath) return null;
+  const st = statSync(filePath, { throwIfNoEntry: false });
+  return st ? `${st.mtimeMs}:${st.size}:${st.ino}` : 'absent';
+}
+
+/**
+ * Subscription pools where multiple model IDs draw from the exact same account quota.
+ * Failing over between two models in the same pool after a usage-limit error will immediately
+ * hit the same limit again.
+ */
+export function subscriptionQuotaPoolOf(modelId) {
+  const clean = String(modelId || '').trim().toLowerCase();
+  if (!clean) return null;
+  const prefix = clean.split('/')[0];
+  if (prefix === 'codex') return 'codex_subscription';
+  if (prefix === 'claude' || prefix === 'anthropic-sub') return 'claude_subscription';
+  if (prefix === 'gemini' || prefix === 'antigravity') return 'gemini_subscription';
+  return null;
+}
+
+export function sharesSubscriptionQuotaPool(modelA, modelB) {
+  const poolA = subscriptionQuotaPoolOf(modelA);
+  const poolB = subscriptionQuotaPoolOf(modelB);
+  return Boolean(poolA && poolB && poolA === poolB);
 }
 
 function errorMessage(error) {
@@ -261,6 +302,8 @@ export class CircuitBreaker {
     cooldownSec,
     now = Date.now,
     stateFile = null,
+    magpieLoginsPath = null,
+    poolSignatureFn = null,
   } = /** @type {Record<string, any>} */ ({})) {
     failureThreshold = threshold ?? failureThreshold;
     cooldownMs = cooldownSec == null ? cooldownMs : Number(cooldownSec) * 1000;
@@ -271,10 +314,23 @@ export class CircuitBreaker {
     this.cooldownMs = cooldownMs;
     this.now = now;
     this.stateFile = stateFile ? resolve(String(stateFile)) : null;
+    this.magpieLoginsPath = magpieLoginsPath ? resolve(String(magpieLoginsPath)) : (this.stateFile ? defaultMagpieLoginsPath() : null);
+    this.poolSignatureFn = typeof poolSignatureFn === 'function'
+      ? poolSignatureFn
+      : () => statSignature(this.magpieLoginsPath);
     this._lastStatSig = null;
     this._holdingLock = false;
     this.entries = new Map();
     if (this.stateFile) this._load({ strict: true });
+  }
+
+  _currentPoolSig() {
+    try {
+      const sig = this.poolSignatureFn?.();
+      return typeof sig === 'string' && sig ? sig : null;
+    } catch {
+      return null;
+    }
   }
 
   _statSig() {
@@ -375,6 +431,15 @@ export class CircuitBreaker {
   }
 
   _refresh(entry, key = null) {
+    if (entry.state === 'open' && entry.reason === 'quota_limit' && entry.poolSig) {
+      const livePoolSig = this._currentPoolSig();
+      if (livePoolSig && livePoolSig !== entry.poolSig) {
+        entry.state = 'half-open';
+        entry.poolSig = livePoolSig;
+        this._persist(key ? { dirtyKeys: [key] } : {});
+        return entry.state;
+      }
+    }
     const cooldown = this._effectiveCooldownMs(entry);
     if (entry.state === 'open' && entry.openedAt != null && this.now() - entry.openedAt >= cooldown) {
       entry.state = 'half-open';
@@ -399,6 +464,7 @@ export class CircuitBreaker {
       entry.lastError = null;
       entry.cooldownMs = null;
       entry.reason = null;
+      entry.poolSig = null;
       this._persist({ dirtyKeys: [normalized] });
       return entry.state;
     });
@@ -422,6 +488,7 @@ export class CircuitBreaker {
         entry.openedAt = timestamp;
         entry.cooldownMs = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : null;
         entry.reason = typeof reason === 'string' ? reason : 'failure';
+        entry.poolSig = entry.reason === 'quota_limit' ? this._currentPoolSig() : null;
       }
       this._persist({ dirtyKeys: [normalized] });
       return this._refresh(entry, normalized);
@@ -459,6 +526,36 @@ export class CircuitBreaker {
       if (deleted) this._persist({ deletedKeys: [normalized] });
       return deleted;
     });
+  }
+
+  resetQuotaCooldowns() {
+    return this._withStateLock(() => {
+      if (this.stateFile) this._load({ strict: false });
+      const removed = [];
+      for (const [key, entry] of this.entries.entries()) {
+        if (entry?.reason === 'quota_limit' || entry?.state === 'open') {
+          this.entries.delete(key);
+          removed.push(key);
+        }
+      }
+      if (removed.length) this._persist({ deletedKeys: removed });
+      return removed;
+    });
+  }
+
+  listOpenEntries() {
+    this._reloadIfChanged();
+    const out = [];
+    for (const [key, entry] of [...this.entries.entries()]) {
+      const state = this._refresh(entry, key);
+      if (state === 'open') {
+        const remainMs = entry.openedAt != null
+          ? Math.max(0, this._effectiveCooldownMs(entry) - (this.now() - entry.openedAt))
+          : 0;
+        out.push({ key, ...entry, remaining_ms: remainMs });
+      }
+    }
+    return out;
   }
 
   snapshot(key) {

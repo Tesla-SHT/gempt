@@ -107,6 +107,11 @@ const SIGNAL_RULES = [
     /(?:typo|rename|comment|docstring|format(?:ting)?|lint|readme|changelog|translat(?:e|ion)|boilerplate|trivial|注释|改名|拼写|格式化|翻译|文档|模板代码)/i,
   ],
   [
+    -2,
+    'doc_extract_routine',
+    /(?:extract\b|syllab(?:us|i)|course\s*selection|gened|\bschedules?\b|pdf|markdown\s+table|list\s+all|lookup|summarize|summary|digest|课表|选课|大纲|通识|提取|汇总|清单|摘要)/i,
+  ],
+  [
     -1,
     'simple_small',
     /(?:simple|quick|minor|small fix|one-line|status check|简单|微调|小修)/i,
@@ -246,6 +251,11 @@ export function classifyTaskEffort({
   else candidate = 'xhigh';
 
   let clamped = false;
+  if (String(access || '').trim().toLowerCase() === 'inspect' && !escalate && cleanTier !== 'fable' && candidate === 'xhigh') {
+    candidate = 'high';
+    clamped = true;
+    signals.push('inspect_cap:high');
+  }
   if (cleanTier === 'fable' && ['none', 'minimal', 'low', 'medium'].includes(candidate)) {
     candidate = 'high';
     clamped = true;
@@ -277,6 +287,7 @@ export function classifyTaskEffort({
 }
 
 const TRANSPORT_ERROR_RE = /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|WebSocket|app-server|未检测到\s*Magpie|网关与\s*GemPT\s*配置不一致/i;
+const QUOTA_SUGGESTION_RE = /usage limit|shared quota cooldown|rate[_\s-]?limit|too many requests|insufficient_quota|quota[_\s-]?(?:exceeded|exhausted|limit)|upgrade to pro|\b429\b/i;
 
 export function buildEscalationSuggestion({
   mode = 'exec',
@@ -294,6 +305,14 @@ export function buildEscalationSuggestion({
   const status = authErrorStatus(errorMessage);
   if (status === 401) return 'Sign in again to Codex or your provider and check the configured API key in Magpie.';
   if (status === 403) return 'Enable the selected model in Magpie and verify your provider account has access to it.';
+
+  if (errorMessage && QUOTA_SUGGESTION_RE.test(String(errorMessage))) {
+    return (
+      'Account quota or rate limit hit. Do not retry on the same subscription account pool; '
+      + 'add/switch accounts in Magpie (cooldown auto-clears when logins.json updates), '
+      + 'run `gempt doctor --reset-cooldown`, or dispatch a non-Codex fallback model.'
+    );
+  }
 
   if (errorMessage && TRANSPORT_ERROR_RE.test(String(errorMessage))) {
     return (

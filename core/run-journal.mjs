@@ -63,10 +63,14 @@ function receiptTimestampMs(run, stat) {
     parseTimestampMs(run.created_at) ?? stat.mtimeMs;
 }
 
+const INFRA_FAILURE_RE = /(?:usage limit|quota|cooldown|rate.?limit|too many requests|\b429\b|ECONNREFUSED|ECONNRESET|ETIMEDOUT|unreachable|gateway.*offline)/i;
+
 export function summarizeRunReceipt(run, stat) {
   const { dev, ino, size, mtimeMs, ctimeMs } = stat;
   const { host_conversation_id, parent_run_id, state, finished_at, pid, result } = run;
+  const infraFailure = typeof run?.error === 'string' && INFRA_FAILURE_RE.test(run.error);
   const receipt = { dev, ino, size, mtimeMs, ctimeMs, host_conversation_id, parent_run_id, state, finished_at, pid,
+    ...(infraFailure ? { infra_failure: true } : {}),
     timestamp_ms: receiptTimestampMs(run, stat), gpt: 0, gemini: 0 };
   const usage = [result?.usage, run.progress?.token_usage, run.usage].find(value => value && Object.keys(value).length);
   addReceipt(receipt, result?.served_model || result?.model || run.model, run.cli, usage, { defaultFamily: 'gpt' });

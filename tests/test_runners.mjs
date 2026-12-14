@@ -35,7 +35,14 @@ const EXPECTED_13 = ['codex', 'opencode', 'claude', 'gemini', 'pi', 'step', 'acp
 
 function makeTmp(t, prefix = 'gempt-runners-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => {
+  t.after(async () => {
+    const poolDir = join(dir, 'oc-pool');
+    if (existsSync(poolDir)) {
+      try {
+        const { closeOpenCodePool } = await import('../core/runners/opencode.mjs');
+        await closeOpenCodePool({ all: true, env: { ...process.env, GEMPT_OPENCODE_POOL_DIR: poolDir } });
+      } catch { /* ignore */ }
+    }
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
   return dir;
