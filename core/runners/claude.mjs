@@ -140,6 +140,8 @@ export const claudeRunner = {
     const canSetEffort = supports(/--effort\b/);
     const appliedEffort = canSetEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(level) ? level : null;
     if (appliedEffort) args.push('--effort', appliedEffort);
+    const nativeJsonSchema = Boolean(ctx.outputSchema && typeof ctx.outputSchema === 'object' && supports(/--json-schema\b/));
+    if (nativeJsonSchema) args.push('--json-schema', JSON.stringify(ctx.outputSchema));
     const canFork = supports(/--resume\b/) && supports(/--fork-session\b/);
     const duplex = supports(/--input-format\b/) && env.GEMPT_CLAUDE_FORCE_ONESHOT !== '1';
     if (duplex) args.push('--input-format', 'stream-json');
@@ -154,6 +156,7 @@ export const claudeRunner = {
         ...(permissionPromptsNone ? { permissionPromptsNone: true } : {}),
         ...(excludeDynamicPrompt ? { excludeDynamicSystemPrompt: true } : {}),
         ...(forwardSubagentText ? { forwardSubagentText: true } : {}),
+        ...(nativeJsonSchema ? { nativeJsonSchema: true } : {}),
       },
     });
     if (ctx.nativeFork && !fork) {
@@ -342,7 +345,11 @@ export const claudeRunner = {
       }
       if (ev.type === 'result') {
         if (ev.usage) journal.recordUsage(ev.usage);
-        if (typeof ev.result === 'string' && ev.result.trim()) {
+        if (ev.structured_output !== undefined && ev.structured_output !== null) {
+          resultText = typeof ev.structured_output === 'string'
+            ? ev.structured_output.trim()
+            : JSON.stringify(ev.structured_output);
+        } else if (typeof ev.result === 'string' && ev.result.trim()) {
           resultText = ev.result.trim();
         }
         if (ev.is_error) resultIsError = true;
@@ -409,12 +416,12 @@ export const claudeRunner = {
       journal.finish('failed', msg);
       throw new Error(msg);
     }
-    const finalText = journal.getText() || resultText;
+    const finalText = (nativeJsonSchema && resultText) ? resultText : (journal.getText() || resultText);
     if (!finalText) {
       journal.finish('failed', 'Claude finished without an assistant message.');
       throw new Error('Claude finished without an assistant message.');
     }
-    if (!journal.getText() && resultText) {
+    if ((!journal.getText() || nativeJsonSchema) && resultText) {
       journal.completeMessage('claude-final', resultText);
     }
     journal.finish('completed');

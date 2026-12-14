@@ -866,4 +866,31 @@ export function applyTerminal(record, turn, evidence = /** @type {Record<string,
   return record;
 }
 
+export function validateDispatchInputs(args, { env = process.env, workflowParent = null, validateExecTimeoutSec, runError }) {
+  if (typeof args.goal !== 'string' || !args.goal.trim()) throw new Error('goal is required and must be a non-empty string.');
+  if (!args.swarm_id && !workflowParent && env.GEMPT_RUN_ID && env.GEMPT_SWARM_ID) {
+    throw new Error('Use gempt board swarm add to dispatch a helper from a worker.');
+  }
+  const workspace = args.workspace || 'inherit';
+  if (!['inherit', 'share'].includes(workspace)) throw new Error(`Invalid workspace: ${workspace}`);
+  const isReadOnly = args.access === 'inspect' || args.sandbox === 'read-only';
+  if (workspace === 'share' && isReadOnly) {
+    throw runError("workspace='share' is not allowed with read-only access ('inspect'); use workspace='inherit' for read-only inspection.", 400);
+  }
+  if (args.output_schema !== undefined && args.output_schema !== null && (typeof args.output_schema !== 'object' || Array.isArray(args.output_schema))) {
+    throw runError('output_schema must be a JSON Schema object.', 400);
+  }
+  const timeoutSec = validateExecTimeoutSec(args.timeout_sec);
+  if (args.verify_cmd !== undefined && (typeof args.verify_cmd !== 'string' || !args.verify_cmd.trim())) {
+    throw runError('verify_cmd must be a non-empty string.', 400);
+  }
+  if (args.max_verify_retries !== undefined && (!Number.isInteger(args.max_verify_retries) || args.max_verify_retries < 0 || args.max_verify_retries > 10)) {
+    throw runError('max_verify_retries must be an integer between 0 and 10.', 400);
+  }
+  if (args.owned_paths !== undefined && (!Array.isArray(args.owned_paths) || args.owned_paths.some((path) => typeof path !== 'string' || !path.trim()))) {
+    throw runError('owned_paths must be an array of non-empty path patterns.', 400);
+  }
+  return { workspace, isReadOnly, timeoutSec };
+}
+
 export { dispatchHostContext, dispatchPolicyHost };

@@ -190,6 +190,7 @@ export const codexRunner = {
       sessionsDir: ctx.sessionsDir,
       swarmId: ctx.swarmId,
       swarmAgent: ctx.swarmAgent,
+      outputSchema: ctx.outputSchema,
     });
   },
 };

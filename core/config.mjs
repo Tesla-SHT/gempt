@@ -542,7 +542,8 @@ export function checkWorkSplitDispatch(mode, toolName, toolArgs = /** @type {Rec
   if (isSwarmDispatch && normalized === 'copilot' && !worker) {
     return { allowed: false, reason: '[GemPT Copilot] Delegate bounded tasks with gpt_run. Direct Swarm orchestration starts at Balanced.' };
   }
-  if (WORKLOAD.profiles[normalized].orchestrator === 'gpt_lead' && !worker && !bypass && toolName === 'gpt_swarm') {
+  if (WORKLOAD.profiles[normalized].orchestrator === 'gpt_lead' && !worker && !bypass && toolName === 'gpt_swarm'
+    && String(toolArgs?.action || '').trim() !== 'workflow') {
     return { allowed: false, reason: '[GemPT Autopilot] Dispatch one GPT lead with gpt_run. The lead manages the Swarm.' };
   }
   if (normalized === 'autopilot' && !bypass && toolName === 'gpt_ask'

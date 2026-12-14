@@ -29,6 +29,7 @@ import { resolvePath } from '../core/state.mjs';
 import { resolveSwarmDbPath, resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { runSwarmMergeQueue } from '../core/swarm-merge-queue.mjs';
+import { dispatchWorkflow } from '../core/workflow-runtime.mjs';
 import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from '../core/swarm-tasks.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
 import {
@@ -84,6 +85,7 @@ const commands = {
     status: string, notes: string, 'owned-paths': string, 'depends-on': string, 'worktree-run-id': string,
     'worktree-path': string, claimable: flag, 'strict-paths': flag, 'dry-run': flag, verify: string,
     'no-3way': flag, 'no-board': flag },
+  workflow: { script: string, cwd: string, description: string, 'args-json': string, 'wait-sec': string, wait: flag, host: string },
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
@@ -115,6 +117,9 @@ const usages = {
     prune: '[REPO_PATH] [--max-age-hours N]',
   },
   'print-mcp': '[--installed] [--target PATH]',
+  workflow: {
+    run: '[SCRIPT_PATH] [--script CODE] [--cwd PATH] [--args-json JSON] [--description TEXT] [--wait-sec N] [--wait] [--host ID]',
+  },
   board: {
     post: '[TEXT|- | --text TEXT|-] [--from NAME] [--kind KIND] [--channel NAME] [--reply-to SEQ] [--request-id ID]',
     read: '[--since SEQ] [--seqs SEQ[,SEQ...]] [--limit N] [--channel NAME] [--status]',
@@ -584,7 +589,7 @@ async function main([command, ...args]) {
   const sizes = {
     tier: [0, 1], sandbox: [0, 1], effort: [0, 1], steer: [2], interrupt: [1], status: [0, 1],
     'reply-tool': [1, 2, 3], 'prune-worktrees': [0, 1], worktree: [1, 2],
-    board: [1, 2], swarm: [1, 2], logs: [1],
+    board: [1, 2], swarm: [1, 2], workflow: [1, 2], logs: [1],
   };
   if (!(sizes[command] || [0]).includes(positionals.length)) throw new Error(`Unexpected arguments for gempt ${command}.`);
   if (command === 'version') {
@@ -1019,6 +1024,35 @@ async function main([command, ...args]) {
           action: 'model', swarm_id: swarmId, cwd, name: second,
           model: values.model, tier: values.tier, cli: values.cli, reason: values.reason,
         }, { configPath });
+      }
+      break;
+    }
+    case 'workflow': {
+      const sub = value;
+      if (sub !== 'run') throw new Error(`Unknown workflow subcommand '${sub}'. Expected 'run'.`);
+      let inlineScript = values.script;
+      if (inlineScript === '-' || (!inlineScript && !second && !process.stdin.isTTY)) {
+        inlineScript = await readStdin();
+      }
+      let parsedArgs = {};
+      if (values['args-json']) {
+        parsedArgs = JSON.parse(values['args-json']);
+        if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+          throw new Error('--args-json must be a JSON object.');
+        }
+      }
+      const waitSec = values['wait-sec'] !== undefined ? Number(values['wait-sec']) : (values.wait ? 10 : 0);
+      result = await dispatchWorkflow({
+        script: inlineScript || undefined,
+        script_path: second || undefined,
+        cwd: values.cwd || process.cwd(),
+        description: values.description,
+        args: parsedArgs,
+        wait_sec: Number.isFinite(waitSec) ? waitSec : 0,
+        host_conversation_id: values.host,
+      }, { configPath, sessionsDir });
+      if (values.wait && result.run_id && ACTIVE_STATES.has(result.state)) {
+        return runWait([result.run_id], { command: 'gempt wait', sessionsDir });
       }
       break;
     }

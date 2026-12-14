@@ -486,7 +486,7 @@ test('npm pack dry run includes the MIT license and Live bundle and excludes loc
   assert.equal(version, '1.0.2');
   const paths = files.map((file) => file.path);
   assert.deepEqual(paths.filter((path) => /^plugin\/skills\/[^/]+\/SKILL\.md$/.test(path)).sort(),
-    ['plugin/skills/gempt-chore/SKILL.md', 'plugin/skills/gempt/SKILL.md']);
+    ['plugin/skills/gempt-chore/SKILL.md', 'plugin/skills/gempt-workflow/SKILL.md', 'plugin/skills/gempt/SKILL.md']);
   for (const path of ['LICENSE', 'THIRD_PARTY_LICENSES.txt', 'README.en.md', 'plugin/README.md', 'plugin/assets/logo.svg', 'scripts/build-agy-plugin.mjs', 'plugin/hooks.json', 'magpie_plugin/lib/backend.mjs',
     'bin/gempt.mjs', 'plugin/work_split_hook.mjs', 'core/agy-install.mjs', 'core/mcp-server.mjs',
     'core/host-context.mjs', 'core/wait.mjs', 'core/assets/workload.json',

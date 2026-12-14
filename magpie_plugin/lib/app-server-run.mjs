@@ -101,7 +101,7 @@ export function parseLiveDiffSnapshot(params = /** @type {Record<string, any>} *
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
   effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens = undefined, limits = undefined, sandboxUpgraded, interruptConfirmMs = 3000, platform = process.platform,
-  sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp }) {
+  sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp, outputSchema = null }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
   const swarmTools = board?.BOARD_TOOLS.filter((tool) => tool.name !== 'board_ask').map((t) => ({ type: 'function', ...t })) || [];
@@ -702,7 +702,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     const sandboxPolicy = { type: SANDBOX_TYPES[sandbox] };
     if (networkAccess && (sandbox === 'workspace-write' || sandbox === 'read-only')) sandboxPolicy.networkAccess = true;
     const acknowledgement = client.request('turn/start', { threadId: progress.thread_id, input: textInput(prompt), model, effort,
-      cwd, approvalPolicy, sandboxPolicy }, 15_000).then(({ turn }) => turn.id);
+      cwd, approvalPolicy, sandboxPolicy, ...(outputSchema && typeof outputSchema === 'object' ? { outputSchema } : {}) }, 15_000).then(({ turn }) => turn.id);
     try {
       const startedTurnId = await Promise.race([observedTurn, acknowledgement, completion.then((turn) => turn.id)]);
       identity(progress.thread_id, startedTurnId);

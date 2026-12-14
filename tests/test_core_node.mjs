@@ -50,7 +50,7 @@ const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
 test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
-  assert.equal(createHash('sha256').update(contract).digest('hex'), '4cd4e2a5324c5fb63439f650d60e31e0a1e1e4a9a0018687b1bc5ab7c1211c74');
+  assert.equal(createHash('sha256').update(contract).digest('hex'), '7a485043bb951107b54931de9a74c8dca5aa9bb6a9ee5f4df5ecfbe23b81cd19');
   const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {
@@ -998,8 +998,8 @@ test('Antigravity installer replaces a legacy target and stages a runnable Node-
   assert.ok(!existsSync(join(target, 'runtime', 'gempt')));
   assert.deepEqual(JSON.parse(readFileSync(join(target, 'runtime', 'package.json'), 'utf8')), { type: 'module', version: '1.0.2' });
   const bundledSkills = new URL('../plugin/skills/', import.meta.url);
-  assert.deepEqual(readdirSync(bundledSkills).sort(), ['gempt', 'gempt-chore']);
-  assert.deepEqual(readdirSync(join(target, 'skills')).sort(), ['gempt', 'gempt-chore']);
+  assert.deepEqual(readdirSync(bundledSkills).sort(), ['gempt', 'gempt-chore', 'gempt-workflow']);
+  assert.deepEqual(readdirSync(join(target, 'skills')).sort(), ['gempt', 'gempt-chore', 'gempt-workflow']);
   const config = JSON.parse(readFileSync(join(target, 'mcp_config.json'), 'utf8'));
   const { command, args } = config.mcpServers.gempt;
   assert.equal(command, process.execPath);

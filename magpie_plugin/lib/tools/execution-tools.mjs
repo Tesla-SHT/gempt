@@ -989,6 +989,7 @@ export function createExecutionTools({
             sessionsDir: resolvedSessionsDir,
             swarmId: boardId,
             swarmAgent: boardAgent,
+            outputSchema: args.output_schema && typeof args.output_schema === 'object' ? args.output_schema : undefined,
             onIdentity(threadId, turnId, observedSandbox, runnerSid) {
               session.native_session_id = runnerSid || (resolvedCli === 'codex' ? threadId : null);
               recordIdentity({ native_session_id: session.native_session_id });

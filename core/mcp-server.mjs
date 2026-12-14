@@ -16,6 +16,7 @@ import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './sw
 import { getSwarmOverview, resolveSwarmDbPath, resolveSwarmId } from './swarm-bus.mjs';
 import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from './swarm-tasks.mjs';
 import { runSwarmMergeQueue } from './swarm-merge-queue.mjs';
+import { dispatchWorkflow } from './workflow-runtime.mjs';
 import { startSwarmMonitor } from './swarm-monitor.mjs';
 import { TOOLS } from './tool-schemas.mjs';
 import { normalizeTitle } from '../magpie_plugin/lib/activity.mjs';
@@ -135,6 +136,21 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
   }
   if (name === 'gpt_swarm') {
     const action = String(args.action || 'status').trim();
+    if (action === 'workflow') {
+      const data = await dispatchWorkflow(args, options);
+      return textResult(data, {
+        isError: data?.ok === false,
+        structuredContent: launcherSummary({
+          kind: 'workflow',
+          action: 'workflow',
+          run_id: data.run_id,
+          session_id: data.session_id,
+          title: data.title ?? null,
+          state: data.state || 'running',
+          auto_open_panel: false,
+        }),
+      });
+    }
     if (action === 'tasks' || action === 'merge_queue') {
       const op = String(args.op || 'list').trim();
       const isReadOnlyTasks = action === 'tasks' && op === 'list';

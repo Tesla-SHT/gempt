@@ -84,6 +84,11 @@ function releaseInspectReservation(record, sessionsDir) {
 
 async function releaseWorkerStatus(record, options) {
   releaseInspectReservation(record, options.sessionsDir);
+  if (record.kind === 'workflow') {
+    const { cascadeChildRuns } = await import('./runs.mjs');
+    await cascadeChildRuns(record, options).catch(() => {});
+    return;
+  }
   if (!record.swarm_id || !record.swarm_agent) return;
   const { onWorkerTurnFinished } = await import('./swarm-engine.mjs');
   const file = join(options.sessionsDir, 'runs', record.run_id, 'state.json');
