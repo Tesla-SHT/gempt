@@ -141,6 +141,133 @@ function probeBinaryVersion(binPath, { env = process.env, platform = process.pla
   });
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasHelpToken(text, token) {
+  const re = new RegExp(`(?:^|[\\s,:|(\\["'])${escapeRegExp(token)}(?=$|[\\s,:|)\\]"'=])`);
+  return re.test(text);
+}
+
+function probeCliHelp(binPath, { env = process.env, platform = process.platform, timeoutMs = 5000 } = {}) {
+  return new Promise((resolveProbe) => {
+    try {
+      const invocation = resolveExecutableInvocation(binPath, { env, platform });
+      execFile(invocation.command, invocation.buildArgs(['--help']), {
+        env,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+        ...invocation.options,
+      }, (error, stdout, stderr) => {
+        const text = `${stdout || ''}\n${stderr || ''}`.trim();
+        if (error?.killed) {
+          resolveProbe({ ok: false, text: '', error: 'timed out' });
+          return;
+        }
+        if (error && !/\b(?:usage|options|commands|subcommands|--help)\b/i.test(text)) {
+          resolveProbe({ ok: false, text: '', error: error.message });
+          return;
+        }
+        resolveProbe({ ok: text.length > 0, text, error: text.length > 0 ? null : 'empty --help output' });
+      });
+    } catch (error) {
+      resolveProbe({ ok: false, text: '', error: error.message });
+    }
+  });
+}
+
+export const CLI_CONTRACT_SPECS = {
+  codex: {
+    required: ['app-server', 'exec'],
+    optional: ['resume', 'fork'],
+  },
+  claude: {
+    required: ['--print', '--output-format', '--resume', '--permission-mode'],
+    optional: ['--json-schema'],
+  },
+  gemini: {
+    required: ['--output-format', '--resume', '--approval-mode'],
+    optional: ['--prompt'],
+  },
+  opencode: {
+    required: ['serve', 'run'],
+    optional: ['session'],
+  },
+  pi: {
+    required: ['--mode', '--print'],
+    optional: ['--session', '--thinking'],
+  },
+};
+
+export async function runCliContractChecks({
+  runners = null,
+  configData = null,
+  env = process.env,
+  platform = process.platform,
+  timeoutMs = 5000,
+  probeHelpFn = probeCliHelp,
+} = /** @type {Record<string, any>} */ ({})) {
+  const detected = Array.isArray(runners) ? runners : detectAvailableRunners(configData || {}, env);
+  const targets = detected.filter((r) => (r.available || r.status === 'ready' || r.status === 'unauthenticated') && r.status !== 'unsupported' && r.path && Object.hasOwn(CLI_CONTRACT_SPECS, r.id));
+  const results = await Promise.all(targets.map(async (r) => {
+    const spec = CLI_CONTRACT_SPECS[r.id];
+    const probed = await probeHelpFn(r.path, { env, platform, timeoutMs, id: r.id });
+    if (!probed?.ok) {
+      return {
+        id: r.id,
+        path: r.path,
+        status: 'fail',
+        missing_required: [...spec.required],
+        missing_optional: [],
+        error: probed?.error || 'help probe failed',
+      };
+    }
+    const text = String(probed.text || '');
+    const missingRequired = spec.required.filter((token) => !hasHelpToken(text, token));
+    const missingOptional = (spec.optional || []).filter((token) => !hasHelpToken(text, token));
+    const status = missingRequired.length > 0 ? 'fail' : (missingOptional.length > 0 ? 'warn' : 'pass');
+    return {
+      id: r.id,
+      path: r.path,
+      status,
+      missing_required: missingRequired,
+      missing_optional: missingOptional,
+      error: null,
+    };
+  }));
+
+  const failCount = results.filter((r) => r.status === 'fail').length;
+  const warnCount = results.filter((r) => r.status === 'warn').length;
+  const passCount = results.filter((r) => r.status === 'pass').length;
+  const status = results.length === 0 ? 'skip' : (failCount > 0 ? 'fail' : (warnCount > 0 ? 'warn' : 'pass'));
+  const details = results.map((r) => {
+    if (r.error) return `${r.id}: FAIL (${r.error})`;
+    if (r.missing_required.length) return `${r.id}: FAIL missing required flags: ${r.missing_required.join(', ')}`;
+    if (r.missing_optional.length) return `${r.id}: WARN missing optional flags: ${r.missing_optional.join(', ')}`;
+    return `${r.id}: PASS (${CLI_CONTRACT_SPECS[r.id].required.join(', ')})`;
+  });
+  return {
+    id: 'cli_contracts',
+    title: 'CLI Contract Audit (zero-token --help)',
+    status,
+    summary: results.length === 0
+      ? 'no supported runner CLIs installed to audit'
+      : `${passCount} pass, ${warnCount} warn, ${failCount} fail (${results.length} audited, 0 tokens)`,
+    details,
+    ...(failCount > 0 ? { hint: 'Upgrade the failing runner CLI(s) whose --help contract drifted from GemPT expectations' } : {}),
+    data: {
+      audited: results.length,
+      pass: passCount,
+      warn: warnCount,
+      fail: failCount,
+      runners: results,
+    },
+  };
+}
+
 const RUNNER_AUTH_SPECS = {
   codex: {
     envVars: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
@@ -381,11 +508,13 @@ export async function runDoctor({
   cwd = process.cwd(),
   fix = false,
   compact = false,
+  check = false,
   probeTimeoutMs = 1500,
   env = process.env,
   platform = process.platform,
   nodeVersion = process.versions.node,
   probeVersionFn = probeBinaryVersion,
+  probeHelpFn = probeCliHelp,
   listProcesses = defaultListProcesses,
   runIcacls = defaultRunIcacls,
   probeGatewayFn = probeMagpie,
@@ -831,6 +960,22 @@ export async function runDoctor({
   checks.push(aclCheck);
   if (aclCheck.status === 'warn' && aclCheck.hint) {
     addManual('Repair Windows Codex sandbox ACL', aclCheck.hint);
+  }
+
+  // 9. Optional zero-token CLI contract audit (`gempt doctor --check`)
+  if (check) {
+    const contractCheck = await runCliContractChecks({
+      runners: runnerResults,
+      configData,
+      env,
+      platform,
+      timeoutMs: Math.max(probeTimeoutMs, 5000),
+      probeHelpFn,
+    });
+    checks.push(contractCheck);
+    if (contractCheck.status === 'fail' && contractCheck.hint) {
+      addManual('Audit/upgrade runner CLI contracts', contractCheck.hint);
+    }
   }
 
   const summary = { pass: 0, warn: 0, fail: 0, skip: 0 };

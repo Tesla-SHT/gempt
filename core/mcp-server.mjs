@@ -11,12 +11,13 @@ import { readHostContext } from './host-context.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
 import { scopedRunRecords } from './live-service.mjs';
 import { ACTIVE_STATES, buildWaitCommand, checkRunPolicy, compactRunReceipt, dispatchRun, interruptRun, pendingToolCalls, readRun, refreshRun, replyToolCall, runWithinRoot, steerRun, validateExecTimeoutSec } from './runs.mjs';
-import { isPlainObject, lockStaleMsForBudget, parseToolArguments, resolvePath, validateSessionId, withLock } from './state.mjs';
+import { isPlainObject, lockStaleMsForBudget, parseToolArguments, resolvePath, validateSessionId, withLock, withinPath } from './state.mjs';
 import { handleBoardAction, handleSwarmAction, routeBoardDeliveries } from './swarm-engine.mjs';
 import { getSwarmOverview, resolveSwarmDbPath, resolveSwarmId } from './swarm-bus.mjs';
 import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from './swarm-tasks.mjs';
 import { runSwarmMergeQueue } from './swarm-merge-queue.mjs';
 import { dispatchWorkflow } from './workflow-runtime.mjs';
+import { listAvailableFlows } from './workflow-loader.mjs';
 import { startSwarmMonitor } from './swarm-monitor.mjs';
 import { TOOLS } from './tool-schemas.mjs';
 import { normalizeTitle } from '../magpie_plugin/lib/activity.mjs';
@@ -137,6 +138,20 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
   if (name === 'gpt_swarm') {
     const action = String(args.action || 'status').trim();
     if (action === 'workflow') {
+      if (String(args.op || '').trim() === 'list') {
+        const canonicalRoot = options.root ? resolvePath(options.root) : null;
+        const flowCwd = canonicalRoot && (args.cwd == null || typeof args.cwd === 'string')
+          ? resolvePath(resolve(canonicalRoot, args.cwd?.trim() || '.'))
+          : (typeof args.cwd === 'string' && args.cwd.trim() ? resolvePath(args.cwd.trim()) : resolvePath(process.cwd()));
+        if (canonicalRoot) {
+          const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+          if (!withinPath(fold(flowCwd), fold(canonicalRoot))) {
+            throw new Error(`Workflow cwd '${flowCwd}' is outside workspace root '${canonicalRoot}'.`);
+          }
+        }
+        const flows = listAvailableFlows({ cwd: flowCwd, configPath: options.configPath, env });
+        return textResult({ ok: true, cwd: flowCwd, count: flows.length, flows });
+      }
       const data = await dispatchWorkflow(args, options);
       return textResult(data, {
         isError: data?.ok === false,

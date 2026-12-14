@@ -378,7 +378,7 @@ async function cancelBoundRun(record, options) {
   if (cancelledBeforeLaunch) await notifyRecovered(latest, { ...options, sessionsDir });
   if (!isRunOccupying(latest)) return { ok: true, run_id: latest.run_id, state: latest.state };
   if (latest.kind === 'workflow') {
-    if (pidAlive(latest.pid)) terminateProcessTree(latest.pid);
+    if (pidAlive(latest.pid)) terminateProcessTree(latest.pid, process.platform, { expectedIdentity: latest.pid_identity });
     return { ok: true, run_id: latest.run_id, state: 'cancelling' };
   }
   const runtime = getRunner(cliOf(latest));
@@ -390,7 +390,7 @@ async function cancelBoundRun(record, options) {
   }
   if (['codex', 'auto'].includes(cliOf(latest))) return { ok: true, run_id: latest.run_id, state: 'cancelling' };
   for (const pid of new Set([latest.runner_pid, latest.pid])) {
-    if (pidAlive(pid)) terminateProcessTree(pid);
+    if (pidAlive(pid)) terminateProcessTree(pid, process.platform, pid === latest.pid ? { expectedIdentity: latest.pid_identity } : {});
   }
   return { ok: true, run_id: latest.run_id, state: 'cancelling' };
 }

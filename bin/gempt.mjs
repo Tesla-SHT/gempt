@@ -30,6 +30,8 @@ import { resolveSwarmDbPath, resolveSwarmId } from '../core/swarm-bus.mjs';
 import { handleSwarmAction } from '../core/swarm-engine.mjs';
 import { runSwarmMergeQueue } from '../core/swarm-merge-queue.mjs';
 import { dispatchWorkflow } from '../core/workflow-runtime.mjs';
+import { listAvailableFlows } from '../core/workflow-loader.mjs';
+import { buildWorkflowTrace, renderTraceMarkdown } from '../core/workflow-trace.mjs';
 import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from '../core/swarm-tasks.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
 import {
@@ -49,7 +51,7 @@ const ECONOMICS_RANGES = ['1h', '6h', 'today', '24h', '7d', '30d', 'all'];
 const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: string,
   family: string, session: string, host: string };
 const commands = {
-  doctor: { fix: flag, compact: flag },
+  doctor: { fix: flag, compact: flag, check: flag },
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
@@ -85,11 +87,11 @@ const commands = {
     status: string, notes: string, 'owned-paths': string, 'depends-on': string, 'worktree-run-id': string,
     'worktree-path': string, claimable: flag, 'strict-paths': flag, 'dry-run': flag, verify: string,
     'no-3way': flag, 'no-board': flag },
-  workflow: { script: string, cwd: string, description: string, 'args-json': string, 'wait-sec': string, wait: flag, host: string },
+  workflow: { script: string, cwd: string, description: string, prompt: string, 'args-json': string, 'wait-sec': string, wait: flag, host: string, markdown: flag },
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
-  doctor: '[--fix] [--compact]',
+  doctor: '[--fix] [--compact] [--check]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
   run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI]`,
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
@@ -118,7 +120,9 @@ const usages = {
   },
   'print-mcp': '[--installed] [--target PATH]',
   workflow: {
-    run: '[SCRIPT_PATH] [--script CODE] [--cwd PATH] [--args-json JSON] [--description TEXT] [--wait-sec N] [--wait] [--host ID]',
+    run: '[FLOW_OR_PATH] [--script CODE] [--prompt TEXT] [--cwd PATH] [--args-json JSON] [--description TEXT] [--wait-sec N] [--wait] [--host ID]',
+    list: '[--cwd PATH]',
+    trace: '<RUN_ID> [--markdown]',
   },
   board: {
     post: '[TEXT|- | --text TEXT|-] [--from NAME] [--kind KIND] [--channel NAME] [--reply-to SEQ] [--request-id ID]',
@@ -614,6 +618,7 @@ async function main([command, ...args]) {
         cwd: process.cwd(),
         fix: Boolean(values.fix),
         compact: Boolean(values.compact),
+        check: Boolean(values.check),
       });
       if (mode === 'json') printJson(report);
       else console.log(formatDoctorReport(report, { color }));
@@ -1029,7 +1034,32 @@ async function main([command, ...args]) {
     }
     case 'workflow': {
       const sub = value;
-      if (sub !== 'run') throw new Error(`Unknown workflow subcommand '${sub}'. Expected 'run'.`);
+      if (sub === 'list') {
+        if (second) throw new Error('Unexpected argument for gempt workflow list.');
+        const listCwd = resolvePath(values.cwd || process.cwd());
+        const flows = listAvailableFlows({ cwd: listCwd, configPath });
+        result = { ok: true, cwd: listCwd, count: flows.length, flows };
+        break;
+      }
+      if (sub === 'trace') {
+        if (!second) throw new Error('gempt workflow trace requires a RUN_ID.');
+        const run = readRun(second, sessionsDir, { readonly: true });
+        const trace = run.result?.trace || buildWorkflowTrace({
+          workflowId: run.run_id,
+          description: run.title || run.result?.description || 'workflow',
+          startedAtMs: Date.parse(run.started_at || run.created_at || '') || Date.now(),
+          finishedAtMs: Date.parse(run.finished_at || run.updated_at || '') || Date.now(),
+          phases: run.result?.phases || run.progress?.phases || [],
+          runs: run.result?.runs || run.progress?.runs || [],
+        });
+        if (values.markdown) {
+          console.log(renderTraceMarkdown(trace));
+          return 0;
+        }
+        result = trace;
+        break;
+      }
+      if (sub !== 'run') throw new Error(`Unknown workflow subcommand '${sub}'. Expected 'run', 'list', or 'trace'.`);
       let inlineScript = values.script;
       if (inlineScript === '-' || (!inlineScript && !second && !process.stdin.isTTY)) {
         inlineScript = await readStdin();
@@ -1041,6 +1071,7 @@ async function main([command, ...args]) {
           throw new Error('--args-json must be a JSON object.');
         }
       }
+      if (values.prompt !== undefined) parsedArgs.prompt = values.prompt;
       const waitSec = values['wait-sec'] !== undefined ? Number(values['wait-sec']) : (values.wait ? 10 : 0);
       result = await dispatchWorkflow({
         script: inlineScript || undefined,

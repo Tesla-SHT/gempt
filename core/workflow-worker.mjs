@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { captureProcessIdentity } from './process-identity.mjs';
 import { cascadeChildRuns, readRun, runCancelRequested, saveCompletedRun, saveRun } from './runs.mjs';
 import { withLock } from './state.mjs';
 import { executeWorkflowScript, WorkflowCancelledError } from './workflow-runtime.mjs';
@@ -78,6 +79,7 @@ async function main() {
   process.once('SIGTERM', () => { void handleSignal('SIGTERM'); });
   process.once('SIGINT', () => { void handleSignal('SIGINT'); });
 
+  const pidIdentity = captureProcessIdentity(process.pid);
   const lockKey = sessionId || `wf-${runId.slice(0, 12)}`;
   const started = await withLock(join(sessionsDir, `${lockKey}.dispatch.lock`), () => {
     const initial = JSON.parse(readFileSync(file, 'utf8'));
@@ -87,6 +89,7 @@ async function main() {
       ...initial,
       state: 'running',
       pid: process.pid,
+      pid_identity: pidIdentity,
       started_at: startedAt,
       progress: { ...(initial.progress || {}), phase: 'running', updated_at: startedAt },
     }, { sessionsDir });
@@ -142,6 +145,7 @@ async function main() {
         value: outcome.result,
         phases: outcome.phases,
         runs: outcome.runs,
+        trace: outcome.trace,
         elapsed_sec: outcome.elapsed_sec,
       },
       progress: lastProgress || {

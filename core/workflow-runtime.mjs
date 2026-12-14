@@ -9,7 +9,7 @@ import { format } from 'node:util';
 import { launchDetached } from '../magpie_plugin/lib/app-server-process.mjs';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { createWorkspaceCheckpoint, rollbackWorkspaceCheckpoint } from './checkpoints.mjs';
-import { checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
+import { checkWorkSplitDispatch, CLI_CHOICES, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { createHandoffPacket, renderHandoffPacketPrompt, validateHandoffPacket } from './handoff-packet.mjs';
 import { readHostContext } from './host-context.mjs';
 import { antigravityApplicationData } from './live-service.mjs';
@@ -19,10 +19,12 @@ import {
   runCancelRequested, runDirectory, saveRun, waitForRun,
 } from './runs.mjs';
 import { atomicJson, isPlainObject, resolvePath, validateSessionId, withLock, withinPath } from './state.mjs';
+import { isFlowModuleSource, loadFlowDefaultExport, readFlowSourceSafe, resolveNamedFlow } from './workflow-loader.mjs';
 import {
   buildSchemaPromptInstruction, buildSchemaRepairPrompt, normalizeWorkflowSchema,
   parseAndValidateSchemaOutput, SchemaValidationError,
 } from './workflow-schema.mjs';
+import { buildWorkflowTrace, renderTraceMarkdown, renderTraceMermaid, upsertTraceInMarkdown } from './workflow-trace.mjs';
 import { applyShareWorktree, diffShareWorktree, discardShareWorktree, ensureShareWorktree } from './worktrees.mjs';
 
 export const WORKFLOW_KIND = 'workflow';
@@ -161,33 +163,60 @@ function readAntigravityTrajectory({ conversationId, env = process.env, startedB
   return last ? steps.slice(-last) : steps;
 }
 
-function defaultScriptTitle(description, scriptPath) {
+function defaultScriptTitle(description, scriptPath, flowName = null) {
   if (typeof description === 'string' && description.trim()) return description.trim().slice(0, 120);
+  if (typeof flowName === 'string' && flowName.trim()) return `Workflow: ${flowName.trim()}`;
   if (typeof scriptPath === 'string' && scriptPath.trim()) return `Workflow: ${basename(scriptPath.trim())}`;
   return 'Cross-Harness Workflow';
 }
 
-export function resolveWorkflowSource({ script, scriptPath, cwd, root = null }) {
+const CLI_CHOICES_SET = new Set([...CLI_CHOICES, 'auto']);
+const REFINE_VERDICT_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['pass', 'revise', 'blocked'] },
+    summary: { type: 'string' },
+    feedback: { type: 'string' },
+  },
+  required: ['verdict', 'summary', 'feedback'],
+  additionalProperties: false,
+});
+
+export function parseHarnessTargetSpec(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const slash = trimmed.indexOf('/');
+  if (slash < 0) {
+    const cli = trimmed.toLowerCase();
+    return CLI_CHOICES_SET.has(cli) ? { cli, model: undefined } : null;
+  }
+  const cli = trimmed.slice(0, slash).toLowerCase();
+  const model = trimmed.slice(slash + 1).trim();
+  if (!CLI_CHOICES_SET.has(cli) || !model) return null;
+  return { cli, model };
+}
+
+export function resolveWorkflowSource({ script, scriptPath, cwd, root = null, configPath = undefined, env = process.env }) {
   const hasInline = typeof script === 'string' && script.trim().length > 0;
   const hasPath = typeof scriptPath === 'string' && scriptPath.trim().length > 0;
   if (hasInline && hasPath) {
     throw new Error('Specify exactly one of `script` or `script_path`, not both.');
   }
   if (!hasInline && !hasPath) {
-    throw new Error('Workflow requires either `script` (inline JS) or `script_path`.');
+    throw new Error('Workflow requires either `script` (inline JS) or `script_path` (flow name or file path).');
   }
   if (hasInline) {
-    return { code: script, scriptPath: null };
+    return { code: script, scriptPath: null, flowName: null, isModule: false };
   }
-  const resolvedRoot = root ? resolvePath(root) : null;
-  const resolved = resolvePath(resolve(cwd, scriptPath.trim()));
-  if (resolvedRoot && !isWithinCanonical(resolved, resolvedRoot)) {
-    throw new Error(`script_path '${resolved}' is outside workspace root '${resolvedRoot}'.`);
-  }
-  if (!existsSync(resolved)) {
-    throw new Error(`Workflow script file not found: ${resolved}`);
-  }
-  return { code: readFileSync(resolved, 'utf8'), scriptPath: resolved };
+  const resolved = resolveNamedFlow(scriptPath.trim(), { cwd, root, configPath, env });
+  const code = readFlowSourceSafe(resolved.path);
+  return {
+    code,
+    scriptPath: resolved.path,
+    flowName: resolved.name,
+    isModule: isFlowModuleSource(code),
+  };
 }
 
 function formatScriptError(error, headerLines = 2) {
@@ -235,7 +264,14 @@ export async function executeWorkflowScript({
   }
   const resolvedConfig = resolveConfigPath(configPath || env.GEMPT_CONFIG);
   const resolvedSessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
-  const source = resolveWorkflowSource({ script, scriptPath, cwd: resolvedCwd, root: resolvedRoot });
+  const source = resolveWorkflowSource({
+    script,
+    scriptPath,
+    cwd: resolvedCwd,
+    root: resolvedRoot,
+    configPath: resolvedConfig,
+    env,
+  });
   const startedAtMs = Date.now();
   const shareEnv = { ...env, GEMPT_SWARM_WORKSPACE_MODE: 'share' };
 
@@ -512,6 +548,7 @@ export async function executeWorkflowScript({
       summaryEntry.cli = rawResult.cli || summaryEntry.cli;
       summaryEntry.model = rawResult.model || null;
       summaryEntry.session_id = rawResult.session_id || sessionId || null;
+      summaryEntry.usage = rawResult.usage || null;
     } catch (error) {
       summaryEntry.state = error instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
       summaryEntry.error = String(error?.message || error);
@@ -569,8 +606,10 @@ export async function executeWorkflowScript({
         repaired = await dispatch(repairArgs, dispatchOpts);
         repairEntry.state = 'finished';
         repairEntry.finished_at = nowIso();
+        repairEntry.model = repaired.model || rawResult.model || null;
+        repairEntry.usage = repaired.usage || null;
       } catch (repairErr) {
-        repairEntry.state = 'failed';
+        repairEntry.state = repairErr instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
         repairEntry.error = String(repairErr?.message || repairErr);
         repairEntry.finished_at = nowIso();
         throw repairErr;
@@ -583,10 +622,17 @@ export async function executeWorkflowScript({
     }
   }
 
-  function createHarnessHandle(specOrPrompt = {}, maybeSchema = undefined) {
-    const spec = typeof specOrPrompt === 'string'
-      ? { prompt: specOrPrompt, schema: maybeSchema }
-      : (specOrPrompt && typeof specOrPrompt === 'object' ? { ...specOrPrompt } : {});
+  function createHarnessHandle(specOrPrompt = {}, maybeSchemaOrOpts = undefined) {
+    const parsedTarget = typeof specOrPrompt === 'string' ? parseHarnessTargetSpec(specOrPrompt) : null;
+    const spec = parsedTarget
+      ? {
+        ...(maybeSchemaOrOpts && typeof maybeSchemaOrOpts === 'object' && !Array.isArray(maybeSchemaOrOpts) ? maybeSchemaOrOpts : {}),
+        cli: parsedTarget.cli,
+        ...(parsedTarget.model ? { model: parsedTarget.model } : {}),
+      }
+      : typeof specOrPrompt === 'string'
+        ? { prompt: specOrPrompt, schema: maybeSchemaOrOpts }
+        : (specOrPrompt && typeof specOrPrompt === 'object' ? { ...specOrPrompt } : {});
 
     const cli = typeof spec.cli === 'string' && spec.cli.trim() ? spec.cli.trim().toLowerCase() : 'auto';
     const workspaceMode = typeof spec.workspace === 'string' && spec.workspace.trim()
@@ -595,10 +641,12 @@ export async function executeWorkflowScript({
     if (!['inherit', 'share'].includes(workspaceMode)) {
       throw new Error(`Invalid harness workspace '${spec.workspace}'. Expected 'inherit' or 'share'.`);
     }
-    const access = spec.access === 'inspect' ? 'inspect' : 'change';
+    const access = (spec.access === 'inspect' || spec.readonly === true) ? 'inspect' : 'change';
     const baseCwd = assertAllowedPath(spec.cwd ? resolve(resolvedCwd, spec.cwd) : resolvedCwd, 'Harness cwd');
 
-    const standingPrompt = typeof spec.prompt === 'string' ? spec.prompt : '';
+    const standingPrompt = typeof spec.prompt === 'string'
+      ? spec.prompt
+      : (typeof spec.instructions === 'string' ? spec.instructions : '');
     const defaultSchema = spec.schema !== undefined ? normalizeWorkflowSchema(spec.schema) : null;
     const role = typeof spec.role === 'string' && spec.role.trim() ? spec.role.trim() : null;
 
@@ -635,8 +683,10 @@ export async function executeWorkflowScript({
       if (!effectivePrompt || !String(effectivePrompt).trim()) {
         throw new Error(`Harness '${role || cli}' requires a non-empty prompt.`);
       }
-      const effectiveSchema = turnSchema !== undefined ? turnSchema : defaultSchema;
-      const effectiveCwd = ensureWorkspaceReady();
+      const effectiveSchema = turnSchema === null ? null : (turnSchema !== undefined ? turnSchema : defaultSchema);
+      const effectiveCwd = turnOverrides.cwd
+        ? assertAllowedPath(resolve(resolvedCwd, turnOverrides.cwd), 'turn cwd')
+        : ensureWorkspaceReady();
       try {
         const { value, meta } = await executeSingleTurn({
           cli: turnOverrides.cli || cli,
@@ -844,7 +894,7 @@ export async function executeWorkflowScript({
   const git = Object.freeze({
     diff(target = null, opts = {}) {
       const targetPath = resolveTargetWorktree(target);
-      const isWorktree = Boolean(findManagedWorkspace(targetPath)) || targetPath !== resolvedCwd;
+      const isWorktree = Boolean(findManagedWorkspace(targetPath));
       let result;
       if (isWorktree) {
         result = wt.diffShareWorktree(targetPath, resolvedCwd, shareEnv, { includeUntrackedPatch: opts.include_untracked !== false });
@@ -971,6 +1021,233 @@ export async function executeWorkflowScript({
     });
   }
 
+  function coerceHarnessHandle(entry, forcedOverrides = {}) {
+    if (typeof entry === 'function' && typeof entry.run === 'function') return entry;
+    if (typeof entry === 'string') {
+      const parsed = parseHarnessTargetSpec(entry);
+      if (!parsed) throw new Error(`Invalid harness target spec '${entry}'. Expected '<cli>' or '<cli>/<model>'.`);
+      return createHarnessHandle({ cli: parsed.cli, ...(parsed.model ? { model: parsed.model } : {}), ...forcedOverrides });
+    }
+    if (entry && typeof entry === 'object') {
+      return createHarnessHandle({ ...entry, ...forcedOverrides });
+    }
+    throw new Error('Expected a harness handle, "<cli>/<model>" string, or harness spec object.');
+  }
+
+  function buildL0ChangeManifest(targetHandle) {
+    const targetPath = resolveTargetWorktree(targetHandle);
+    let statusText = '';
+    let statText = '';
+    try {
+      statusText = boundUtf8(git.status(targetPath), 4096);
+    } catch {
+      statusText = '(git status unavailable)';
+    }
+    try {
+      const diffObj = git.diff(targetPath, { max_bytes: 4096, include_untracked: false });
+      statText = boundUtf8(diffObj.stat || '', 4096);
+    } catch {
+      statText = '(git diff unavailable)';
+    }
+    const authorSummary = boundUtf8(
+      typeof targetHandle?.lastResult === 'string'
+        ? targetHandle.lastResult
+        : (targetHandle?.lastResult != null ? JSON.stringify(sanitizeJsonValue(targetHandle.lastResult)) : ''),
+      4096,
+    );
+    return {
+      cwd: targetPath,
+      status: statusText || '(clean)',
+      diff_stat: statText || '(no tracked diff)',
+      author_summary: authorSummary || '(no author summary)',
+      text: [
+        '## L0 Workspace Change Manifest',
+        `Workspace: ${targetPath}`,
+        '### Git Status',
+        statusText || '(clean)',
+        '### Diff Stat',
+        statText || '(no tracked diff)',
+        '### Author Summary',
+        authorSummary || '(none)',
+      ].join('\n'),
+    };
+  }
+
+  async function synthesize(firstArg, secondArg = {}) {
+    assertNotCancelled();
+    let promptText = '';
+    let opts = /** @type {Record<string, any>} */ (secondArg && typeof secondArg === 'object' ? secondArg : {});
+    let members = [];
+    if (Array.isArray(firstArg)) {
+      members = firstArg;
+      promptText = String(opts.prompt || opts.goal || '');
+    } else if (firstArg && typeof firstArg === 'object') {
+      opts = firstArg;
+      members = Array.isArray(opts.harnesses) ? opts.harnesses : (Array.isArray(opts.agents) ? opts.agents : []);
+      promptText = String(opts.prompt || opts.goal || '');
+    } else {
+      promptText = String(firstArg || '');
+      members = Array.isArray(opts.harnesses) ? opts.harnesses : (Array.isArray(opts.agents) ? opts.agents : []);
+    }
+    if (!members.length) {
+      throw new Error('synthesize() requires a non-empty `harnesses` (or `agents`) array.');
+    }
+    if (!promptText.trim()) {
+      throw new Error('synthesize() requires a non-empty prompt.');
+    }
+    if (opts.stage) phase(String(opts.stage));
+    const proposals = await parallel(members, async (member, idx) => {
+      const handle = coerceHarnessHandle(member, { access: 'inspect', workspace: 'inherit', role: `Proposal ${String.fromCharCode(65 + idx)}` });
+      const text = await handle.run(promptText, null, { access: 'inspect' });
+      return {
+        label: `Proposal ${String.fromCharCode(65 + idx)}`,
+        cli: handle.cli,
+        text: typeof text === 'string' ? text : JSON.stringify(sanitizeJsonValue(text)),
+      };
+    });
+    const anonymized = proposals
+      .map((p) => `### ${p.label}\n${p.text}`)
+      .join('\n\n---\n\n');
+    const judgePrompt = [
+      'Synthesize the strongest, verified plan/answer from these independent proposals.',
+      'Resolve contradictions explicitly and highlight concrete trade-offs.',
+      `Original task:\n${promptText}`,
+      anonymized,
+    ].join('\n\n');
+    const judgeTarget = opts.judge ?? opts.synthesizer ?? null;
+    let synthesized;
+    if (judgeTarget) {
+      const judgeHandle = coerceHarnessHandle(judgeTarget, { access: 'inspect', workspace: 'inherit', role: 'Synthesizer' });
+      synthesized = await judgeHandle.run(judgePrompt, opts.schema ?? null, { access: 'inspect' });
+    } else {
+      synthesized = await ask({ goal: judgePrompt, schema: opts.schema });
+    }
+    const text = typeof synthesized === 'string' ? synthesized : JSON.stringify(sanitizeJsonValue(synthesized));
+    return {
+      text,
+      synthesis: text,
+      data: opts.schema ? synthesized : null,
+      proposals,
+      stage: opts.stage || currentPhase?.name || 'main',
+    };
+  }
+
+  async function refine(targetHandle, opts = {}) {
+    assertNotCancelled();
+    if (!targetHandle || typeof targetHandle.run !== 'function') {
+      throw new Error('refine() requires a stateful harness handle as the first argument.');
+    }
+    const evaluator = opts.evaluator;
+    if (!evaluator) throw new Error('refine() requires an `evaluator` (harness handle/spec or async function).');
+    const rawMaxRounds = opts.maxRounds ?? opts.max_rounds;
+    const maxRounds = Number.isInteger(rawMaxRounds) && rawMaxRounds >= 1
+      ? Math.min(rawMaxRounds, 10)
+      : (rawMaxRounds === 0 ? 1 : 2);
+    const criteria = typeof opts.criteria === 'string' && opts.criteria.trim()
+      ? opts.criteria.trim()
+      : 'Check for real bugs, race conditions, security flaws, and missing tests.';
+    const scopeFreeze = opts.scopeFreeze !== false && opts.scope_freeze !== false;
+    if (opts.stage) phase(String(opts.stage));
+
+    const isFnEvaluator = typeof evaluator === 'function' && typeof evaluator.run !== 'function';
+    const evalHandle = isFnEvaluator
+      ? null
+      : coerceHarnessHandle(evaluator, {
+        access: 'inspect',
+        workspace: 'inherit',
+        cwd: targetHandle.worktree || targetHandle.cwd,
+        role: 'Evaluator',
+      });
+
+    const history = [];
+    let finalVerdict = 'revise';
+    let finalSummary = '';
+    let finalFeedback = '';
+
+    for (let round = 1; round <= maxRounds; round += 1) {
+      assertNotCancelled();
+      const manifest = buildL0ChangeManifest(targetHandle);
+      let evaluation;
+      if (isFnEvaluator) {
+        const raw = await evaluator(targetHandle, {
+          round,
+          stage: opts.stage || currentPhase?.name || 'refine',
+          criteria,
+          manifest,
+        });
+        const normalizedRawVerdict = typeof raw?.verdict === 'string' ? raw.verdict.trim().toLowerCase() : '';
+        const verdict = (normalizedRawVerdict === 'pass' || normalizedRawVerdict === 'revise' || normalizedRawVerdict === 'blocked')
+          ? normalizedRawVerdict
+          : (typeof raw === 'boolean'
+            ? (raw ? 'pass' : 'revise')
+            : (raw?.blocked ? 'blocked' : (raw?.pass || raw?.passed ? 'pass' : 'revise')));
+        evaluation = {
+          verdict,
+          summary: String(raw?.summary || verdict),
+          feedback: String(raw?.feedback || ''),
+        };
+      } else {
+        const freezeLine = scopeFreeze && round > 1
+          ? '\n[Scope Freeze]: Round > 1 — verify prior blockers and inspect only the fix lines for regressions. Do NOT introduce new secondary nits.'
+          : '';
+        const evalPrompt = [
+          `Review round ${round}. Criteria:\n${criteria}${freezeLine}`,
+          manifest.text,
+          'Inspect only the files needed to verify correctness, then return your structured verdict (`pass`, `revise`, or `blocked` for true P0 blockers only). Use an empty string for `feedback` when `verdict` is `pass`.',
+        ].join('\n\n');
+        evaluation = await evalHandle.run(evalPrompt, REFINE_VERDICT_SCHEMA, {
+          access: 'inspect',
+          cwd: targetHandle.worktree || targetHandle.cwd,
+        });
+      }
+
+      finalVerdict = evaluation.verdict;
+      finalSummary = evaluation.summary || '';
+      finalFeedback = evaluation.feedback || '';
+      history.push({ round, verdict: finalVerdict, summary: finalSummary, feedback: finalFeedback });
+      log(`[refine round ${round}] verdict=${finalVerdict}: ${finalSummary}`);
+
+      if (finalVerdict === 'pass' || finalVerdict === 'blocked') break;
+      if (round >= maxRounds) break;
+
+      const fixPrompt = [
+        `Address the reviewer feedback from round ${round}:`,
+        finalFeedback || finalSummary,
+        'Apply minimal, verified fixes and run targeted checks.',
+      ].join('\n\n');
+      await targetHandle.run(fixPrompt);
+    }
+
+    // Do NOT object-spread targetHandle (preserves getters and avoids eager git diff side effects).
+    return {
+      handle: targetHandle,
+      passed: finalVerdict === 'pass',
+      blocked: finalVerdict === 'blocked',
+      verdict: finalVerdict,
+      rounds: history.length,
+      summary: finalSummary,
+      feedback: finalFeedback,
+      history,
+    };
+  }
+
+  function snapshotTrace() {
+    const built = buildWorkflowTrace({
+      workflowId: workflowRunId,
+      description: defaultScriptTitle(description, source.scriptPath, source.flowName),
+      startedAtMs,
+      finishedAtMs: Date.now(),
+      phases,
+      runs,
+    });
+    return {
+      ...built,
+      mermaid() { return renderTraceMermaid(built); },
+      markdown() { return renderTraceMarkdown(built); },
+      upsertIn(body, opts) { return upsertTraceInMarkdown(body, built, opts); },
+    };
+  }
+
   const sandboxGlobals = {
     phase,
     log,
@@ -978,15 +1255,26 @@ export async function executeWorkflowScript({
     harness: createHarnessHandle,
     agent: createHarnessHandle,
     ask,
+    synthesize,
+    refine,
     parallel,
     pipeline,
     handoff,
     merge,
     git,
     trajectory,
+    trace: {
+      snapshot: snapshotTrace,
+      mermaid: () => snapshotTrace().mermaid(),
+      markdown: () => snapshotTrace().markdown(),
+      upsertIn: (body, opts) => snapshotTrace().upsertIn(body, opts),
+    },
     args: Object.freeze(isPlainObject(args) ? { ...args } : {}),
+    prompt: typeof args?.prompt === 'string' ? args.prompt : '',
     CWD: resolvedCwd,
+    cwd: resolvedCwd,
     WORKFLOW_ID: workflowRunId,
+    workflowId: workflowRunId,
     CONVERSATION_ID: hostConversationId,
     WORKSPACES: Object.freeze([resolvedCwd]),
     console: {
@@ -997,19 +1285,22 @@ export async function executeWorkflowScript({
     },
   };
 
-  const paramNames = Object.keys(sandboxGlobals);
-  const paramValues = Object.values(sandboxGlobals);
-
-  let fn;
-  try {
-    fn = new AsyncFunction(...paramNames, source.code);
-  } catch (syntaxErr) {
-    throw new Error(formatScriptError(syntaxErr, 2));
-  }
-
   let returnValue;
   try {
-    returnValue = await fn(...paramValues);
+    if (source.isModule && source.scriptPath) {
+      const flowFn = await loadFlowDefaultExport(source.scriptPath);
+      returnValue = await flowFn(sandboxGlobals);
+    } else {
+      const paramNames = Object.keys(sandboxGlobals);
+      const paramValues = Object.values(sandboxGlobals);
+      let fn;
+      try {
+        fn = new AsyncFunction(...paramNames, source.code);
+      } catch (syntaxErr) {
+        throw new Error(formatScriptError(syntaxErr, 2));
+      }
+      returnValue = await fn(...paramValues);
+    }
     if (returnValue !== undefined && printBuffer.length === 0) {
       const safe = sanitizeJsonValue(returnValue);
       printBuffer.push(typeof safe === 'string' ? safe : JSON.stringify(safe, null, 2));
@@ -1026,11 +1317,20 @@ export async function executeWorkflowScript({
     cleanupAllEphemeralWorkspaces();
   }
 
-  const elapsedSec = Number(((Date.now() - startedAtMs) / 1000).toFixed(2));
+  const finishedAtMs = Date.now();
+  const elapsedSec = Number(((finishedAtMs - startedAtMs) / 1000).toFixed(2));
+  const finalTrace = buildWorkflowTrace({
+    workflowId: workflowRunId,
+    description: defaultScriptTitle(description, source.scriptPath, source.flowName),
+    startedAtMs,
+    finishedAtMs,
+    phases,
+    runs,
+  });
   return {
     ok: true,
     workflow_id: workflowRunId,
-    description: defaultScriptTitle(description, source.scriptPath),
+    description: defaultScriptTitle(description, source.scriptPath, source.flowName),
     cwd: resolvedCwd,
     elapsed_sec: elapsedSec,
     logs,
@@ -1038,6 +1338,7 @@ export async function executeWorkflowScript({
     result: returnValue === undefined ? null : sanitizeJsonValue(returnValue),
     phases,
     runs,
+    trace: finalTrace,
   };
 }
 
@@ -1067,13 +1368,17 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
     scriptPath: args.script_path,
     cwd: resolvedCwd,
     root: resolvedRoot,
+    configPath: config,
+    env,
   });
-  try {
-    new AsyncFunction('phase', 'log', 'print', 'harness', 'agent', 'ask', 'parallel', 'pipeline',
-      'handoff', 'merge', 'git', 'trajectory', 'args', 'CWD', 'WORKFLOW_ID', 'CONVERSATION_ID',
-      'WORKSPACES', 'console', source.code);
-  } catch (syntaxErr) {
-    throw new Error(formatScriptError(syntaxErr, 2));
+  if (!source.isModule) {
+    try {
+      new AsyncFunction('phase', 'log', 'print', 'harness', 'agent', 'ask', 'synthesize', 'refine',
+        'parallel', 'pipeline', 'handoff', 'merge', 'git', 'trajectory', 'trace', 'args', 'prompt',
+        'CWD', 'cwd', 'WORKFLOW_ID', 'workflowId', 'CONVERSATION_ID', 'WORKSPACES', 'console', source.code);
+    } catch (syntaxErr) {
+      throw new Error(formatScriptError(syntaxErr, 2));
+    }
   }
 
   const context = readHostContext(config, resolvedCwd);
@@ -1093,7 +1398,7 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
   mkdirSync(directory); // Exclusive directory creation prevents clobbering any existing run.
   const file = join(directory, 'state.json');
 
-  const title = defaultScriptTitle(args.description || args.title, source.scriptPath);
+  const title = defaultScriptTitle(args.description || args.title, source.scriptPath, source.flowName);
   const record = {
     source: 'magpie_exec',
     kind: WORKFLOW_KIND,
@@ -1122,7 +1427,7 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
     sessionId,
     file,
     script: source.scriptPath ? null : source.code,
-    scriptPath: source.scriptPath,
+    scriptPath: source.flowName || source.scriptPath,
     args: isPlainObject(args.args) ? args.args : {},
     cwd: resolvedCwd,
     root: resolvedRoot,

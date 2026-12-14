@@ -6,6 +6,7 @@ import { listActiveRunRecords, listRecentSourceCwds, runStoreEnabled, syncRunInd
 import { getRunner } from './runners/registry.mjs';
 import { reapOpenCodePool } from './runners/opencode.mjs';
 import { saveRun } from './runs-io.mjs';
+import { compareProcessIdentity } from './process-identity.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
 const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
@@ -63,7 +64,14 @@ export function isRemoteRun(record, options = /** @type {Record<string, any>} */
 
 function deadReason(record, stat, options) {
   if (record.pid !== undefined && record.pid !== null) {
-    return options.isAlive(record.pid) ? null : 'pid_exited';
+    if (!options.isAlive(record.pid)) return 'pid_exited';
+    if (record.pid_identity && (options.compareIdentity || options.isAlive === isPidAlive)) {
+      const compare = options.compareIdentity || compareProcessIdentity;
+      const cmp = compare(record.pid, record.pid_identity);
+      if (cmp === 'mismatch') return 'pid_reused';
+      if (cmp === 'dead') return 'pid_exited';
+    }
+    return null;
   }
   if (!Number.isFinite(options.maxHeartbeatAgeMs)) return null;
   const heartbeat = heartbeatMs(record, stat);
@@ -204,7 +212,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     throw new TypeError('maxHeartbeatAgeMs must be a non-negative finite number.');
   }
   const settings = { sessionsDir, nowMs, maxHeartbeatAgeMs, isAlive: options.isAlive || isPidAlive,
-    configPath: options.configPath, env: options.env || process.env };
+    compareIdentity: options.compareIdentity, configPath: options.configPath, env: options.env || process.env };
   const result = { scanned: 0, reaped: [], dead_local_runs: [], skipped_remote: 0, errors: [] };
   const maybeReapOpenCode = async () => {
     if (options.reapOpenCode === false) return;
@@ -238,10 +246,11 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
         if (!ACTIVE_STATES.has(latest.state)) return null;
         if (!settings.includeRemote && isRemoteRun(latest, settings)) return null;
         const latestStat = statSync(file);
-        if (!deadReason(latest, latestStat, settings)) return null;
+        const reason = deadReason(latest, latestStat, settings);
+        if (!reason) return null;
         const finishedAt = new Date(nowMs).toISOString();
         const failed = {
-          ...latest, state: 'failed', error: REAP_ERROR, finished_at: finishedAt, reaped_at: finishedAt,
+          ...latest, state: 'failed', error: REAP_ERROR, reap_reason: reason, finished_at: finishedAt, reaped_at: finishedAt,
           waiting_since: null, pending_tool_call: null,
           progress: { ...latest.progress, phase: 'failed', updated_at: finishedAt },
         };

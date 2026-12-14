@@ -1,5 +1,6 @@
 import { isInterruptedError } from '../../core/run-pipeline.mjs';
 import { createWorkspaceCheckpoint } from '../../core/checkpoints.mjs';
+import { captureProcessIdentity } from '../../core/process-identity.mjs';
 import { createExecutionTools } from './tools.mjs';
 import { ACTIVE_STATES, cascadeChildRuns, interruptRun, readRun, runDirectory, runCancelRequested, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
@@ -103,7 +104,7 @@ async function runWorkerPacket(activePacket) {
   const { file, record, args, host, agent } = activePacket;
   diagnosticFd ??= openSync(join(dirname(file), 'worker.stderr.log'), 'a', 0o600);
   registerExitCleanup(file);
-  const running = { ...record, state: 'running', pid: process.pid, started_at: new Date().toISOString() };
+  const running = { ...record, state: 'running', pid: process.pid, pid_identity: captureProcessIdentity(process.pid), started_at: new Date().toISOString() };
   let watchParent;
   if (record.parent_run_id) {
     const parentFile = join(runDirectory(record.parent_run_id, host.sessionsDir), 'state.json');

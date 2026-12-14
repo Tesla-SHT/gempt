@@ -3,6 +3,7 @@ import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSyn
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
 import { getExecutablePath, resolveNodeExecutable } from '../node-executable.mjs';
+import { compareProcessIdentity } from '../process-identity.mjs';
 
 const WINDOWS_EXTS = ['.exe', '.cmd', '.ps1', '.bat'];
 const STRIPPED_INHERITED_ENV = [
@@ -308,10 +309,15 @@ export function buildRunnerBaseEnv({
   return childEnv;
 }
 
-export function terminateProcessTree(pidOrChild, platform = process.platform) {
+export function terminateProcessTree(pidOrChild, platform = process.platform, options = /** @type {Record<string, any>} */ ({})) {
   const pid = typeof pidOrChild === 'number' ? pidOrChild : pidOrChild?.pid;
   // On POSIX, -1 broadcasts to all signalable processes rather than selecting a group.
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  if (options?.expectedIdentity) {
+    const cmp = (options.compareIdentity || compareProcessIdentity)(pid, options.expectedIdentity, { platform });
+    if (cmp === 'mismatch') return false;
+    if (cmp === 'dead') return true;
+  }
   if (platform === 'win32') {
     const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
     const res = spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {

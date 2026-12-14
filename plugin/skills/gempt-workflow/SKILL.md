@@ -7,8 +7,11 @@ description: Write and run dynamic programmable cross-harness workflow scripts v
 
 Instead of locking into a hardcoded collaboration template, write a short async JS script (inline `script` or `script_path`) and run it via:
 
-- **MCP**: `gpt_swarm(action="workflow", script="...", description="...", args={...}, cwd="...", wait_sec=0..10)`
-- **CLI**: `gempt workflow run <script.mjs> --cwd <dir> --args-json '{"..."}' --description "..." [--wait]`
+- **MCP**: `gpt_swarm(action="workflow", script="...", description="...", args={...}, cwd="...", wait_sec=0..10)` (or `op="list"` to discover versioned flows, or pass a flow name via `script_path`)
+- **CLI**:
+  - `gempt workflow run <flow-name|script.mjs> [--prompt "..."] [--cwd <dir>] [--args-json '{"..."}'] [--wait]`
+  - `gempt workflow list [--cwd <dir>]`
+  - `gempt workflow trace <run_id> [--markdown]`
 
 Top-level `await` is supported with zero imports. All primitives are injected into the script scope.
 When the workflow takes longer than `wait_sec`, it returns `{ run_id, wait_command }` — wait for completion using `run_command(CommandLine=wait_command, WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)`.
@@ -20,16 +23,36 @@ When the workflow takes longer than `wait_sec`, it returns `{ run_id, wait_comma
 | `phase(name)` | Starts a named phase; logs and harness runs group under it in the GemPT sidecar UI. |
 | `log(...args)` | Appends a structured line to `Logs:` and live UI. |
 | `print(...args)` / `console.log(...)` | Writes to the workflow `Output:` section. |
-| `harness(spec)` / `agent(spec)` | Defines a cross-harness worker (`cli`: `'codex' \| 'claude' \| 'gemini' \| 'opencode' \| 'pi' \| ...`, `model`, `effort`, `role`, `workspace`: `'inherit' \| 'share'`, `access`: `'change' \| 'inspect'`, `prompt`, `schema`, `verify_cmd`, `owned_paths`, `cwd`). Lazy: nothing runs until awaited or called. |
+| `harness(spec, opts?)` / `agent(spec, opts?)` | Defines a cross-harness worker. Accepts either an object or `'cli/model'` shorthand (e.g. `harness('codex/gpt-6.2-sol', { workspace: 'share' })`, `readonly: true` alias for `access: 'inspect'`). Lazy: nothing runs until awaited or called. |
 | `ask(spec, schema?)` | Fast synchronous consult or multi-model consultation (`mode: 'consult' \| 'consensus' \| 'challenge' \| 'codereview'`, `models`, `tier`, `file_paths`, `schema`). |
+| `synthesize(specs, opts)` | Runs multiple harnesses in parallel (forced read-only `access: 'inspect'`), anonymizes outputs as `Proposal A/B/...` to reduce author bias, and synthesizes a unified plan via `judge` (or `ask()`). |
+| `refine(target, opts)` | Evaluator-Optimizer loop: builds a compact L0 Git change manifest, evaluates `target` via an LLM harness (preserving cross-round `session_id` + `Scope Freeze` on round > 1) or deterministic JS function, and loops fixes until `pass`, `blocked`, or `maxRounds`. |
 | `parallel(items, fn?)` | Runs all items concurrently and returns results in item order. **Fail-fast**: if one fails, sibling runs in that `parallel()` scope are automatically interrupted. |
 | `pipeline(items, fn)` | Runs `fn(item, index)` sequentially and returns results in item order. |
 | `handoff(fromNode, opts?)` | Builds a branch-resilient `HandoffPacket` (with per-file Git blob-hash validation) to transfer work cleanly to a different CLI harness. |
 | `git.diff(target?)` / `git.status(target?)` | Reads real diff/status from a harness worktree or primary repo. |
 | `merge(target, { verify_cmd, three_way, keep })` | Creates a rollback-safe checkpoint, applies the worktree into `CWD`, runs optional `verify_cmd`, and rolls back automatically on verification failure. |
 | `trajectory({ last, types, tools })` | Reads prior host conversation steps recorded before the workflow started. |
+| `trace` | Live profiler: `trace.snapshot()`, `trace.mermaid()`, `trace.markdown()`, `trace.upsertIn(md)` (idempotent cost/timing/Mermaid execution graph). |
 
-Globals: `args`, `CWD`, `WORKFLOW_ID`, `CONVERSATION_ID`, `WORKSPACES`.
+Globals: `args`, `prompt`, `CWD`, `cwd`, `WORKFLOW_ID`, `workflowId`, `CONVERSATION_ID`, `WORKSPACES`.
+
+## Repo-Local Versioned Flows (`.gempt/flows/`)
+
+Save reusable team workflows in `<repo>/.gempt/flows/<name>/flow.mjs` (or `~/.config/gempt/flows/<name>/flow.mjs`) with an `export default async function ({ harness, synthesize, refine, merge, prompt, trace }) { ... }`.
+Sibling `.md` and `.txt` prompt assets can be imported directly as strings:
+```js
+import spec from './spec.md';
+export default async function ({ harness, synthesize, refine, merge, prompt }) {
+  const plan = await synthesize(['codex', 'claude'], { prompt: `${spec}\n\nTask: ${prompt}` });
+  const coder = harness('codex', { workspace: 'share' });
+  await coder.run(plan.synthesis);
+  const verdict = await refine(coder, { evaluator: 'claude', maxRounds: 2 });
+  if (verdict.passed) await merge(coder, { verify_cmd: 'npm test' });
+  return verdict;
+}
+```
+Run by name: `gempt workflow run <name> --prompt "..."` or `gpt_swarm(action="workflow", script_path="<name>", args={ prompt: "..." })`.
 
 ## Single-Use vs Stateful Multi-Turn Harnesses
 
