@@ -913,7 +913,7 @@ export function turnQuotas(control, bypass) {
   }
   if (control.profile === 'copilot') {
     const status = control.quota_status || control.status;
-    if (status === 'under_target') return { ...base, workspace_reads: 4, non_metadata_commands: 2 };
+    if (status === 'under_target') return { ...base, workspace_reads: 4, non_metadata_commands: 3 };
     if (status === 'over_target') return { ...base, workspace_reads: 12, non_metadata_commands: 6 };
   }
   if (control.profile === 'assist' && control.status === 'over_target') {

@@ -8,6 +8,7 @@ import { isInterruptedError } from './run-pipeline.mjs';
 import { normalizeTerminalRecord, saveRun } from './runs-io.mjs';
 import { atomicJson, resolvePath, withinPath } from './state.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
+import { computeVerifyFailureFingerprint } from './workspace-fingerprint.mjs';
 import { checkOwnedPaths, dedupeTouchedPaths } from './worktrees.mjs';
 
 const workerPath = fileURLToPath(new URL('../magpie_plugin/lib/exec-worker.mjs', import.meta.url));
@@ -217,7 +218,8 @@ export function runVerificationCommand(record, { env = process.env, command = ve
 }
 
 function buildVerificationSnapshot(current, check) {
-  return {
+  /** @type {Record<string, any>} */
+  const next = {
     ...(current.verification || {}),
     status: check.ok ? 'passed' : 'failed',
     command: check.command,
@@ -226,6 +228,12 @@ function buildVerificationSnapshot(current, check) {
     output: check.output,
     ...(check.env_diagnostics ? { env_diagnostics: check.env_diagnostics } : {}),
   };
+  if (check.ok) {
+    delete next.failure_fingerprint;
+    delete next.early_stop;
+    delete next.early_stop_reason;
+  }
+  return next;
 }
 
 function retryVerificationWorker(record, file, failure, env) {
@@ -373,12 +381,53 @@ function finalizeOwnedPathsGate(current, env) {
   return normalizeTerminalRecord(current, { finishedAt: current.finished_at });
 }
 
+function evaluateVerifyFailureFingerprint(current, check, prevFailureFp, env) {
+  const fp = computeVerifyFailureFingerprint({
+    command: check.command,
+    cwd: current.worktree_path || current.cwd,
+    exitCode: check.exit_code,
+    signal: check.signal,
+    output: check.output,
+    env,
+  });
+  if (fp.fingerprint) {
+    current.verify_failure_fingerprint = fp.fingerprint;
+    current.verification = { ...current.verification, failure_fingerprint: fp.fingerprint };
+  }
+  const repeated = Boolean(
+    fp.workspace_fingerprint !== null
+    && fp.fingerprint
+    && prevFailureFp
+    && fp.fingerprint === prevFailureFp,
+  );
+  return { fp, repeated };
+}
+
+function stopOnRepeatedVerifyFailure(current, check, attempts, fingerprint) {
+  current.early_stop = true;
+  current.early_stop_reason = 'repeated_verify_failure';
+  current.verify_failure_fingerprint = fingerprint;
+  current.verification = {
+    ...current.verification,
+    early_stop: true,
+    early_stop_reason: 'repeated_verify_failure',
+    failure_fingerprint: fingerprint,
+  };
+  return markQualityFailure(current, 'verify_failed',
+    `Verification stopped early after ${attempts} attempt(s) (repeated identical failure): ${check.command}\n${check.output}`.trim(), {
+      verifyStatus: 'failed',
+      failureStage: 'verification',
+    });
+}
+
 export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = /** @type {Record<string, any>} */ ({})) {
   const spec = verificationSpec(record);
   let current = record;
   if (spec.auto && !spec.command) {
     current.verify_status = 'skipped_no_runner';
   } else if (spec.command) {
+    /** @type {string | null} */
+    let prevFailureFp = null;
     for (;;) {
       const check = runVerificationCommand(current, { env, command: spec.command });
       const attempts = (current.verify_attempts || 0) + 1;
@@ -386,8 +435,16 @@ export function finalizeQualityGates(record, { env = process.env, file, retryTur
       current.verification = buildVerificationSnapshot(current, check);
       if (check.ok) {
         current.verify_status = 'passed';
+        delete current.verify_failure_fingerprint;
+        delete current.early_stop;
+        delete current.early_stop_reason;
         break;
       }
+      const { fp, repeated } = evaluateVerifyFailureFingerprint(current, check, prevFailureFp, env);
+      if (repeated && attempts <= spec.retries) {
+        return stopOnRepeatedVerifyFailure(current, check, attempts, fp.fingerprint);
+      }
+      prevFailureFp = fp.fingerprint;
       current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
       if (attempts > spec.retries) {
         return markQualityFailure(current, 'verify_failed',
@@ -423,6 +480,8 @@ export async function finalizeQualityGatesAsync(record, {
   if (spec.auto && !spec.command) {
     current.verify_status = 'skipped_no_runner';
   } else if (spec.command) {
+    /** @type {string | null} */
+    let prevFailureFp = null;
     for (;;) {
       current.verify_status = 'running';
       onProgress?.(current, 'verifying');
@@ -432,8 +491,16 @@ export async function finalizeQualityGatesAsync(record, {
       current.verification = buildVerificationSnapshot(current, check);
       if (check.ok) {
         current.verify_status = 'passed';
+        delete current.verify_failure_fingerprint;
+        delete current.early_stop;
+        delete current.early_stop_reason;
         break;
       }
+      const { fp, repeated } = evaluateVerifyFailureFingerprint(current, check, prevFailureFp, env);
+      if (repeated && attempts <= spec.retries) {
+        return stopOnRepeatedVerifyFailure(current, check, attempts, fp.fingerprint);
+      }
+      prevFailureFp = fp.fingerprint;
       current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
       if (attempts > spec.retries) {
         return markQualityFailure(current, 'verify_failed',

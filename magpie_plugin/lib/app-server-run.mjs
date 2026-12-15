@@ -11,11 +11,11 @@ import {
   readAppServerState, readServerTurn, terminalTurn, SANDBOX_TYPES, SWARM_DEVELOPER_INSTRUCTIONS, TERMINAL_INTERRUPT_ERR, textInput,
 } from './app-server-client.mjs';
 import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs';
+import { updateRunState } from '../../core/runs-io.mjs';
 import { canonicalizeTouchedPath } from '../../core/worktrees.mjs';
-import { configuredStallLimits, getApprovalPolicy, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
-import { evaluateApproval, readApprovalAllowlist, readApprovalDecision } from '../../core/approval-gate.mjs';
+import { configuredStallLimits, effectiveIsolation, getApprovalPolicy, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { evaluateApproval, pendingApprovalRecord, readApprovalAllowlist, readApprovalDecision } from '../../core/approval-gate.mjs';
 import { parseStructuredDiff } from './worktree-api.mjs';
-import { randomUUID } from 'node:crypto';
 
 export { TurnInterrupted };
 
@@ -295,7 +295,13 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     usageFlush = undefined;
     lastWrite = now;
     progress.updated_at = new Date(now).toISOString();
-    saveRun(runFile, { ...record, session_id: sessionId, progress });
+    const next = { ...record, session_id: sessionId, progress };
+    if (record.pending_approval || record.approval_history) {
+      updateRunState(runFile, (latest) => {
+        if (next.pending_approval && latest.last_approval_decision?.id === next.pending_approval.id) return latest;
+        return { ...latest, ...next };
+      });
+    } else saveRun(runFile, next);
     return true;
   };
   const identity = (id, turnId = progress.turn_id) => {
@@ -492,36 +498,26 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         const isApprovalMethod = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval';
         if (isApprovalMethod && gatePolicy !== 'auto') {
           const isCmd = method === 'item/commandExecution/requestApproval';
-          const paths = Array.isArray(params.changes)
-            ? params.changes.map((c) => c?.path).filter((p) => typeof p === 'string')
-            : (typeof params.path === 'string' ? [params.path] : []);
+          const paths = [params.path, ...(Array.isArray(params.changes)
+            ? params.changes.flatMap((change) => [change?.path, change?.move_path])
+            : Object.keys(params.changes || {}))].filter((path) => typeof path === 'string');
+          const command = params.command ?? params.parsedCmd ?? '';
           const operation = {
             kind: isCmd ? 'command' : 'file_write',
-            command: isCmd ? String(params.command || params.parsedCmd || '') : '',
+            command: isCmd ? command : '',
             path: paths[0] || '',
             paths,
             ownedPaths: record.owned_paths,
-            cwd,
+            cwd: params.cwd || cwd, sessionId,
             additionalPermissions: params.additionalPermissions,
             networkApprovalContext: params.networkApprovalContext,
             reason: params.reason,
           };
-          const allowlist = readApprovalAllowlist({ sessionsDir, sessionId, cwd: record.source_cwd || cwd });
+          const allowlist = readApprovalAllowlist({ sessionsDir, sessionId, cwd: operation.cwd });
           const evaluation = evaluateApproval({ policy: gatePolicy, operation, allowlist });
           if (evaluation.action === 'require_approval') {
             identity(params.threadId || progress.thread_id, params.turnId || progress.turn_id);
-            const cls = evaluation.classification;
-            pendingApprovals.set(id, {
-              id: `apr_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
-              kind: cls.kind,
-              summary: cls.summary,
-              command: cls.command || null,
-              path: cls.path || null,
-              risk: cls.risk,
-              reasons: cls.reasons,
-              suggested_pattern: cls.suggestedPattern,
-              created_at: new Date().toISOString(),
-            });
+            pendingApprovals.set(id, pendingApprovalRecord(operation, evaluation.classification));
             pendingChanged();
             return;
           }
@@ -664,6 +660,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     await registerCache(thread.thread.id, parentThreadId, Boolean(threadId));
     record.sandbox = Object.keys(SANDBOX_TYPES)[actual];
     record.applied_read_only = record.sandbox === 'read-only' ? 'os_sandbox' : null;
+    Object.assign(record, effectiveIsolation(record.access, record.sandbox, record.applied_read_only));
     record.model = model;
     record.board_tool_mode = !isSwarm ? 'none' : (usedFreshStart ? 'dynamic' : (spec ? 'mcp' : 'dynamic'));
     record.board_capable = record.board_tool_mode !== 'none';
@@ -686,6 +683,9 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       for (const [id, pending] of pendingApprovals) {
         const decided = readApprovalDecision(directory, pending.id);
         if (!decided) continue;
+        const settled = updateRunState(runFile, (latest) => latest);
+        record.approval_history = settled.approval_history;
+        record.last_approval_decision = settled.last_approval_decision;
         client.reply(id, { decision: decided.decision === 'deny' ? 'decline' : 'accept' });
         pendingApprovals.delete(id);
         pendingChanged();

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { resolvePath, withinPath } from './state.mjs';
@@ -141,8 +141,10 @@ function pruneEmptyParentDirs(startDir, repoRoot) {
  * Create a lightweight workspace checkpoint without mutating Git history,
  * branches, refs/stash, index, or the working tree.
  */
-export function createWorkspaceCheckpoint(cwd, { env = process.env, includeUntracked = true } = /** @type {Record<string, any>} */ ({})) {
+export function createWorkspaceCheckpoint(cwd, { env = process.env, includeUntracked = true, captureIndex = false } = /** @type {Record<string, any>} */ ({})) {
   const repoRoot = resolveRepoRoot(cwd, env);
+  const index = captureIndex && git(repoRoot, ['write-tree'], env);
+  if (index && index.status !== 0) throw new Error(`Failed to snapshot index: ${index.stderr}`);
   const head = git(repoRoot, ['rev-parse', '--verify', 'HEAD'], env);
   const headOid = head.status === 0 ? head.stdout.trim() : null;
 
@@ -171,6 +173,7 @@ export function createWorkspaceCheckpoint(cwd, { env = process.env, includeUntra
     ok: true,
     oid: committed.stdout.trim(),
     tree_oid: treeOid,
+    ...(index ? { index_oid: index.stdout.trim() } : {}),
     head_oid: headOid,
     stash_oid: stashOid,
     repo_root: repoRoot,
@@ -250,13 +253,13 @@ export function diffWorkspaceCheckpoint(cwd, oid, { env = process.env, includeUn
  * Roll back the working tree to a previously created workspace checkpoint OID
  * without mutating Git commit history or deleting gitignored artifacts.
  */
-export function rollbackWorkspaceCheckpoint(cwd, oid, { env = process.env, includeUntracked = true, resetIndex = true } = /** @type {Record<string, any>} */ ({})) {
+export function rollbackWorkspaceCheckpoint(cwd, oid, { env = process.env, includeUntracked = true, resetIndex = true, indexOid = null } = /** @type {Record<string, any>} */ ({})) {
   const repoRoot = resolveRepoRoot(cwd, env);
   const cleanOid = validateOid(oid);
   const checkpointTreeOid = resolveTreeOid(repoRoot, cleanOid, env);
   const currentTreeOid = snapshotWorkingTreeOid(repoRoot, env, { includeUntracked });
 
-  const addedRes = git(repoRoot, ['diff', '--name-only', '-z', '--diff-filter=A', checkpointTreeOid, currentTreeOid], env);
+  const addedRes = git(repoRoot, ['diff', '--no-renames', '--name-only', '-z', '--diff-filter=A', checkpointTreeOid, currentTreeOid], env);
   if (addedRes.status !== 0) {
     throw new Error(`Failed to identify added files since checkpoint: ${(addedRes.stderr || addedRes.stdout).trim()}`);
   }
@@ -267,6 +270,19 @@ export function rollbackWorkspaceCheckpoint(cwd, oid, { env = process.env, inclu
 
   const addedFiles = addedRes.stdout.split('\0').filter(Boolean);
   const restoredFiles = changedRes.stdout.split('\0').filter(Boolean);
+
+  // Remove newly added files (and prune empty parent directories up to repoRoot) BEFORE
+  // restoring checkpoint entries so file <-> directory typechanges roll back cleanly.
+  const removedFiles = [];
+  for (const relFile of addedFiles) {
+    const absPath = resolve(repoRoot, relFile);
+    if (!withinPath(absPath, repoRoot) || absPath === join(repoRoot, '.git')) continue;
+    if (lstatSync(absPath, { throwIfNoEntry: false })) {
+      rmSync(absPath, { recursive: true, force: true });
+      pruneEmptyParentDirs(dirname(absPath), repoRoot);
+      removedFiles.push(relFile);
+    }
+  }
 
   // Restore checkpoint tree files onto disk using a temporary index so real .git/index is not polluted.
   const tempIndex = join(tmpdir(), `gempt-cp-restore-${randomUUID()}`);
@@ -284,18 +300,13 @@ export function rollbackWorkspaceCheckpoint(cwd, oid, { env = process.env, inclu
     rmSync(tempIndex, { force: true });
   }
 
-  const removedFiles = [];
-  for (const relFile of addedFiles) {
-    const absPath = resolve(repoRoot, relFile);
-    if (!withinPath(absPath, repoRoot) || absPath === join(repoRoot, '.git')) continue;
-    if (existsSync(absPath)) {
-      rmSync(absPath, { recursive: true, force: true });
-      pruneEmptyParentDirs(dirname(absPath), repoRoot);
-      removedFiles.push(relFile);
+  if (indexOid) {
+    const restored = git(repoRoot, ['read-tree', validateOid(indexOid)], env);
+    if (restored.status !== 0) throw new Error(`Failed to restore index: ${restored.stderr}`);
+    if (snapshotWorkingTreeOid(repoRoot, env, { includeUntracked }) !== checkpointTreeOid) {
+      throw new Error('Restored workspace does not match the checkpoint tree.');
     }
-  }
-
-  if (resetIndex) {
+  } else if (resetIndex) {
     const head = git(repoRoot, ['rev-parse', '--verify', 'HEAD'], env);
     if (head.status === 0) {
       git(repoRoot, ['reset', '--quiet', '--mixed', 'HEAD', '--'], env);

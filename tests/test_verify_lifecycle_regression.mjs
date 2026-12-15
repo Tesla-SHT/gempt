@@ -147,6 +147,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const original = JSON.parse(readFileSync(${JSON.stringify(packet)}, 'utf8'));
   appendFileSync(${JSON.stringify(log)}, JSON.stringify([state.verify_attempts, state.state, state.created_at, state.queued_at, original.args.goal]) + '\\n');
   const failed = state.verify_attempts === 2;
+  if (!failed) appendFileSync(${JSON.stringify(join(repo, 'base.txt'))}, 'repair-' + state.verify_attempts + '\\n');
   console.log(JSON.stringify({ type: 'result', subtype: failed ? 'error_during_execution' : 'success',
     result: failed ? 'second repair failed in child' : 'retry again', is_error: failed, session_id: 'native-77' }));
   process.exit(0);

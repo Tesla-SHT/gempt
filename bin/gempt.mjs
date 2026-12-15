@@ -75,7 +75,7 @@ const commands = {
   interrupt: {},
   'reply-tool': { failure: flag, text: string, message: string },
   'prune-worktrees': { 'max-age-hours': string },
-  worktree: { check: flag, '3way': flag, force: flag, 'max-age-hours': string, all: flag },
+  worktree: { check: flag, '3way': flag, force: flag, 'max-age-hours': string, all: flag, 'require-approval': flag, 'approval-policy': string },
   'print-mcp': { installed: flag, target: string },
   board: { 'worker-context': string, swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
     'reply-to': string, channel: string, 'request-id': string, status: flag, 'no-mentions-only': flag,
@@ -86,8 +86,8 @@ const commands = {
     claim: string, owner: string, create: string, complete: string, update: string, id: string, description: string,
     status: string, notes: string, 'owned-paths': string, 'depends-on': string, 'worktree-run-id': string,
     'worktree-path': string, claimable: flag, 'strict-paths': flag, 'dry-run': flag, verify: string,
-    'no-3way': flag, 'no-board': flag },
-  workflow: { script: string, cwd: string, description: string, prompt: string, 'args-json': string, 'wait-sec': string, wait: flag, host: string, markdown: flag },
+    'no-3way': flag, 'no-board': flag, 'require-approval': flag, 'approval-policy': string },
+  workflow: { script: string, cwd: string, description: string, prompt: string, 'args-json': string, 'wait-sec': string, wait: flag, host: string, markdown: flag, 'budget-usd': string, 'budget-tokens': string, 'soft-threshold-ratio': string },
 };
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
@@ -114,13 +114,13 @@ const usages = {
   worktree: {
     list: '[REPO_PATH] [--all]',
     diff: '<RUN_ID|PATH>',
-    apply: '<RUN_ID|PATH> [--check] [--3way]',
+    apply: '<RUN_ID|PATH> [--check] [--3way] [--require-approval] [--approval-policy POLICY]',
     discard: '<RUN_ID|PATH> [--force]',
     prune: '[REPO_PATH] [--max-age-hours N]',
   },
   'print-mcp': '[--installed] [--target PATH]',
   workflow: {
-    run: '[FLOW_OR_PATH] [--script CODE] [--prompt TEXT] [--cwd PATH] [--args-json JSON] [--description TEXT] [--wait-sec N] [--wait] [--host ID]',
+    run: '[FLOW_OR_PATH] [--script CODE] [--prompt TEXT] [--cwd PATH] [--args-json JSON] [--description TEXT] [--budget-usd N] [--budget-tokens N] [--wait-sec N] [--wait] [--host ID]',
     list: '[--cwd PATH]',
     trace: '<RUN_ID> [--markdown]',
   },
@@ -347,7 +347,7 @@ async function runBoard(action, operand, values, configPath) {
 function resolveWorktreeTarget(targetArg, sessionsDir) {
   let sourceCwd = process.cwd();
   let worktreePath;
-  let runId = null;
+  let runId = null, ownedPaths, hostConversationId;
   if (existsSync(targetArg)) {
     worktreePath = resolvePath(targetArg);
     try {
@@ -362,9 +362,11 @@ function resolveWorktreeTarget(targetArg, sessionsDir) {
     if (!run.worktree_path) throw new Error(`Run ${targetArg} has no share worktree.`);
     worktreePath = run.worktree_path;
     runId = run.run_id;
+    ownedPaths = run.owned_paths;
+    hostConversationId = run.host_conversation_id;
     if (run.source_cwd) sourceCwd = run.source_cwd;
   }
-  return { worktreePath, sourceCwd, runId };
+  return { worktreePath, sourceCwd, runId, ownedPaths, hostConversationId };
 }
 
 function listManagedWorktrees({ repoPath, all = false, sessionsDir }) {
@@ -438,34 +440,6 @@ function listManagedWorktrees({ repoPath, all = false, sessionsDir }) {
   }
   worktrees.sort((a, b) => (Number(b.active) - Number(a.active)) || ((b.mtime_ms || 0) - (a.mtime_ms || 0)));
   return { root, filter_repo: filterRepo, worktrees };
-}
-
-function applyWorktreeWith3Way(worktreePath, sourceCwd, { checkOnly = false } = {}) {
-  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(worktreePath, sourceCwd);
-  if (untrackedFiles.length) {
-    throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
-  }
-  if (!diff.trim()) return { ok: true, checked: true, applied: false, changed: false, three_way: true };
-  const sourceRoot = gitTopLevel(sourceCwd);
-  if (!sourceRoot) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
-
-  const cleanCheck = runGit(sourceRoot, ['apply', '--check', '-'], diff);
-  if (cleanCheck.status === 0) {
-    if (!checkOnly) {
-      const applied = runGit(sourceRoot, ['apply', '-'], diff);
-      if (applied.status !== 0) {
-        throw new Error(`Share worktree changes could not be applied; resolve source conflicts and retry. ${(applied.stderr || applied.stdout).trim()}`);
-      }
-    }
-    return { ok: true, checked: true, applied: !checkOnly, changed: true, three_way: false };
-  }
-
-  const threeWayArgs = ['apply', '--3way', ...(checkOnly ? ['--check'] : []), '-'];
-  const applied3 = runGit(sourceRoot, threeWayArgs, diff);
-  if (applied3.status !== 0) {
-    throw new Error(`Share worktree 3-way apply conflict with the source working tree. ${(applied3.stderr || applied3.stdout).trim()}`);
-  }
-  return { ok: true, checked: true, applied: !checkOnly, changed: true, three_way: true };
 }
 
 function discardWorktree(worktreePath, sourceCwd, { force = false, sessionsDir } = {}) {
@@ -863,7 +837,7 @@ async function main([command, ...args]) {
       if (action !== 'apply' && values.check) throw new Error('--check is only valid for gempt worktree apply.');
       if (action !== 'apply' && values['3way']) throw new Error('--3way is only valid for gempt worktree apply.');
       if (action !== 'discard' && values.force) throw new Error('--force is only valid for gempt worktree discard.');
-      const { worktreePath, sourceCwd, runId } = resolveWorktreeTarget(second, sessionsDir);
+      const { worktreePath, sourceCwd, runId, ownedPaths, hostConversationId } = resolveWorktreeTarget(second, sessionsDir);
       if (action === 'diff') {
         result = diffShareWorktree(worktreePath, sourceCwd);
         if (mode !== 'json') {
@@ -871,9 +845,12 @@ async function main([command, ...args]) {
           return;
         }
       } else if (action === 'apply') {
-        result = values['3way']
-          ? applyWorktreeWith3Way(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) })
-          : applyShareWorktree(worktreePath, sourceCwd, { checkOnly: Boolean(values.check) });
+        result = await applyShareWorktree(worktreePath, sourceCwd, {
+          source_kind: 'cli_apply', run_id: runId, sessionsDir, configPath, owned_paths: ownedPaths,
+          host_conversation_id: hostConversationId, checkOnly: Boolean(values.check), threeWay: Boolean(values['3way']),
+          approval_policy: values['approval-policy'], require_approval: values['require-approval'],
+        });
+        if (values['3way']) result.three_way ??= !result.changed;
         if (mode !== 'json') {
           console.log(formatWorktreeApply(result, { color }));
           return;
@@ -987,6 +964,7 @@ async function main([command, ...args]) {
           cwd: values.cwd ? resolvePath(values.cwd) : undefined,
           fallbackCwd: process.cwd(),
           dryRun: Boolean(values['dry-run']),
+          configPath, approval_policy: values['approval-policy'], require_approval: values['require-approval'],
           threeWay: !values['no-3way'],
           verifyCmd: values.verify || null,
           postToBoard: !values['no-board'],
@@ -1052,13 +1030,16 @@ async function main([command, ...args]) {
       if (sub === 'trace') {
         if (!second) throw new Error('gempt workflow trace requires a RUN_ID.');
         const run = readRun(second, sessionsDir, { readonly: true });
-        const trace = run.result?.trace || buildWorkflowTrace({
+        const trace = run.result?.trace || run.trace || buildWorkflowTrace({
           workflowId: run.run_id,
           description: run.title || run.result?.description || 'workflow',
           startedAtMs: Date.parse(run.started_at || run.created_at || '') || Date.now(),
           finishedAtMs: Date.parse(run.finished_at || run.updated_at || '') || Date.now(),
           phases: run.result?.phases || run.progress?.phases || [],
           runs: run.result?.runs || run.progress?.runs || [],
+          asks: run.result?.asks || run.progress?.asks || [],
+          merges: run.result?.merges || run.progress?.merges || [],
+          budgetSummary: run.budget_summary || run.result?.budget_summary || run.progress?.budget_summary || null,
         });
         if (values.markdown) {
           console.log(renderTraceMarkdown(trace));
@@ -1081,6 +1062,9 @@ async function main([command, ...args]) {
       }
       if (values.prompt !== undefined) parsedArgs.prompt = values.prompt;
       const waitSec = values['wait-sec'] !== undefined ? Number(values['wait-sec']) : (values.wait ? 10 : 0);
+      const budgetUsd = values['budget-usd'] !== undefined ? Number(values['budget-usd']) : undefined;
+      const budgetTokens = values['budget-tokens'] !== undefined ? Number(values['budget-tokens']) : undefined;
+      const softThresholdRatio = values['soft-threshold-ratio'] !== undefined ? Number(values['soft-threshold-ratio']) : undefined;
       result = await dispatchWorkflow({
         script: inlineScript || undefined,
         script_path: second || undefined,
@@ -1089,6 +1073,9 @@ async function main([command, ...args]) {
         args: parsedArgs,
         wait_sec: Number.isFinite(waitSec) ? waitSec : 0,
         host_conversation_id: values.host,
+        ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
+        ...(budgetTokens !== undefined ? { budget_tokens: budgetTokens } : {}),
+        ...(softThresholdRatio !== undefined ? { soft_threshold_ratio: softThresholdRatio } : {}),
       }, { configPath, sessionsDir });
       if (values.wait && result.run_id && ACTIVE_STATES.has(result.state)) {
         return runWait([result.run_id], { command: 'gempt wait', sessionsDir });
@@ -1096,7 +1083,14 @@ async function main([command, ...args]) {
       break;
     }
   }
-  if (result?.ok === false) throw new Error(result.error || `${command} failed.`);
+  if (result?.ok === false) {
+    const err = new Error(result.error || `${command} failed.`);
+    if (result.budget_summary) err.budget_summary = result.budget_summary;
+    if (result.handoff_packet) err.handoff_packet = result.handoff_packet;
+    if (result.handoff_packet_path) err.handoff_packet_path = result.handoff_packet_path;
+    if (result.error_code) err.code = result.error_code;
+    throw err;
+  }
   if (mode === 'json') printJson(result);
   else console.log(formatGenericResult(command, result, { color }));
 }
@@ -1105,6 +1099,16 @@ try {
   process.exitCode = (await main(process.argv.slice(2))) || 0;
 } catch (error) {
   const [, , command, firstArgument] = process.argv;
+  if (process.argv.includes('--json') && (error.receipt_id || error.budget_summary || error.handoff_packet)) {
+    printJson({
+      ok: false,
+      error: error.message,
+      ...(error.code ? { error_code: error.code } : {}),
+      ...(error.receipt_id ? { receipt_id: error.receipt_id, publish_receipt: error.publish_receipt } : {}),
+      ...(error.budget_summary ? { budget_summary: error.budget_summary } : {}),
+      ...(error.handoff_packet ? { handoff_packet: error.handoff_packet, handoff_packet_path: error.handoff_packet_path ?? null } : {}),
+    });
+  }
   console.error(formatCliError(error, {
     command,
     firstArgument,

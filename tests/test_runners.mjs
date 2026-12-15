@@ -926,6 +926,8 @@ if (sub === 'serve') {
       const full = await dispatchRun({ goal: 'Inspect with full access', cwd, cli: 'opencode', access: 'inspect' },
         { configPath, sessionsDir, env: { ...env, GEMPT_OPENCODE_FORCE_RUN: '1' } });
       assert.equal(full.sandbox, 'danger-full-access');
+      assert.equal(full.effective_isolation, 'unrestricted_inspect');
+      assert.match(full.isolation_warning, /can write files/);
       const cliCall = readCalls().findLast(({ mode }) => mode === 'run');
       assert.ok(!cliCall.args.includes('--agent'));
       assert.equal(cliCall.ocConfig.permission.webfetch, 'allow');

@@ -756,6 +756,7 @@ test('hook atomically shares each turn quota across concurrent tools, discovery 
   assert.deepEqual(reads.sort(), ['allow', 'deny', 'deny']);
   await start(20);
   assert.equal(await run('rg --files && ls'), 'allow');
+  assert.equal(await tool('read_file', { Path: 'src.mjs' }), 'allow');
   assert.equal(await tool('read_file', { Path: 'src.mjs' }), 'deny');
   assert.equal(await run('node test.mjs'), 'allow');
 });

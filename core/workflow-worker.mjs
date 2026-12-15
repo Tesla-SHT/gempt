@@ -119,6 +119,9 @@ async function main() {
       sessionsDir,
       env: process.env,
       runFile: file,
+      budget_usd: activePacket.budget_usd,
+      budget_tokens: activePacket.budget_tokens,
+      soft_threshold_ratio: activePacket.soft_threshold_ratio,
       registerCleanup(fn) { cleanupWorkspaces = fn; },
       onProgress(progress) {
         lastProgress = progress;
@@ -137,6 +140,7 @@ async function main() {
     ].filter(Boolean).join('\n\n') || 'Workflow completed.';
 
     finalizeRun('finished', {
+      budget_summary: outcome.budget_summary,
       result: {
         cli: 'workflow',
         text: summaryText,
@@ -145,6 +149,10 @@ async function main() {
         value: outcome.result,
         phases: outcome.phases,
         runs: outcome.runs,
+        asks: outcome.asks,
+        merges: outcome.merges,
+        events: outcome.events,
+        budget_summary: outcome.budget_summary,
         trace: outcome.trace,
         elapsed_sec: outcome.elapsed_sec,
       },
@@ -153,6 +161,9 @@ async function main() {
         phases: outcome.phases,
         logs: outcome.logs,
         runs: outcome.runs,
+        asks: outcome.asks,
+        merges: outcome.merges,
+        budget_summary: outcome.budget_summary,
       },
     });
   } catch (error) {
@@ -163,6 +174,11 @@ async function main() {
     } catch { /* ignore */ }
     finalizeRun(cancelled ? 'interrupted' : 'failed', {
       error: String(error?.message || error),
+      ...(error?.code ? { error_code: error.code } : {}),
+      ...(error?.budget_summary ? { budget_summary: error.budget_summary } : {}),
+      ...(error?.handoff_packet ? { handoff_packet: error.handoff_packet, handoff_packet_path: error.handoff_packet_path ?? null } : {}),
+      ...(error?.trace ? { trace: error.trace } : {}),
+      ...(error?.publish_receipt ? { receipt_id: error.receipt_id, publish_receipt: error.publish_receipt } : {}),
       progress: lastProgress || undefined,
     });
     process.exitCode = 1;

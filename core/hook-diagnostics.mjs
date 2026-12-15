@@ -47,7 +47,20 @@ export function gitDirectoryCommand(segment) {
   });
 }
 
+export function stripDiagnosticRedirects(segment) {
+  if (!segment.includes('>')) return segment;
+  const tokens = /((?:\d*|&)>[ \t]*(?:\/dev\/null|[Nn][Uu][Ll])|\d*>&\d+)(?=\s|$)|(?:[^\s'"\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+|\s+/gy;
+  let clean = '';
+  let end = 0;
+  for (const [token, redirect] of segment.matchAll(tokens)) {
+    end += token.length;
+    if (!redirect) clean += token;
+  }
+  return end === segment.length ? clean.trim() : segment;
+}
+
 export function metadataSegment(segment, cwd) {
+  segment = stripDiagnosticRedirects(segment);
   // Nested shell evaluation and redirection can read content inside a listing.
   if (/[&`$(){}<>]/.test(segment)) return false;
   if (/^node(?:\.exe)?\s+--check(?:\s+(?:--\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s'"-][^\s'"]*))?$/.test(segment)) return true;
@@ -56,9 +69,10 @@ export function metadataSegment(segment, cwd) {
   if (!verb) return false;
   if (verb.toLowerCase() === 'rev-parse') return true;
   const rest = rawArgs.trim();
-  const words = [...rest.matchAll(/(?:^|\s+)(?:"([^"\\]*)"|'([^']*)'|([^\s"'\\*?\[\]]+))(?=\s|$)/g)];
+  const words = [...rest.matchAll(/(?:^|\s+)(?:(--(?:format|pretty)=)?(?:"([^"\\]*)"|'([^']*)')|([^\s"'\\*?\[\]]+))(?=\s|$)/g)];
   if (words.map(([word]) => word).join('') !== rest) return false;
-  const args = words.map(([, doubleQuoted, singleQuoted, bare]) => doubleQuoted ?? singleQuoted ?? bare);
+  if (verb.toLowerCase() !== 'log' && words.some(([, prefix]) => prefix)) return false;
+  const args = words.map(([, prefix = '', doubleQuoted, singleQuoted, bare]) => prefix + (doubleQuoted ?? singleQuoted ?? bare));
   if (verb.toLowerCase() === 'worktree') return args[0] === 'list'
     && args.slice(1).every(arg => /^(?:--porcelain|--verbose|-v|-z)$/.test(arg));
   if (verb.toLowerCase() === 'diff') return args.every(arg => !arg.startsWith('-')
@@ -69,7 +83,8 @@ export function metadataSegment(segment, cwd) {
     || /^--(?:porcelain|untracked-files|ignored|ignore-submodules|column|find-renames)(?:=[\w,%.-]+)?$/.test(arg));
   if (verb.toLowerCase() === 'log') {
     // Options such as -p, -L and --stat turn a history probe into a diff.
-    return args.every(arg => /^(?:[^-]\S*|-\d+|-n\d*|--(?:oneline|graph|all|decorate|no-decorate|first-parent|merges|no-merges|reverse|date-order|topo-order)|--(?:max-count|format|pretty|date|since|until|author)=\S+|--)$/.test(arg));
+    return args.every(arg => /^--(?:format|pretty)=.+$/.test(arg)
+      || /^(?:[^-]\S*|-\d+|-n\d*|--(?:oneline|graph|all|decorate|no-decorate|first-parent|merges|no-merges|reverse|date-order|topo-order)|--(?:max-count|date|since|until|author)=\S+|--)$/.test(arg));
   }
   // Bare branch/tag names create refs. Only exempt listing forms.
   return args.every(arg => /^(?:-a|-r|-v{1,2}|-l|--(?:list|all|remotes|show-current)|--(?:sort|format)=\S+)$/.test(arg)

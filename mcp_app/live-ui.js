@@ -482,6 +482,11 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       meta.append(node("span", statusLabel(run)));
       if (run.root_totals) meta.append(node("span", formatRootRunTotals(run.root_totals)));
       if (run.worktree_path) meta.append(node("span", "Worktree", "run-kind"));
+      if (run.isolation_warning) {
+        const warning = node("span", run.effective_isolation, "unconfirmed-badge");
+        warning.title = run.isolation_warning;
+        meta.append(warning);
+      }
       if (run.state === "waiting_approval" || (isActiveRunState(run.state) && run.pending_approval)) meta.append(node("span", tr("Approval required"), "unconfirmed-badge"));
       if (run.remote_turn_unconfirmed) meta.append(node("span", tr("远端终态未确认"), "unconfirmed-badge"));
       const elapsed = formatElapsed(run.elapsed_sec);
@@ -753,14 +758,19 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     put("approval-risk", risk);
     $("approval-risk").hidden = !risk;
     put("approval-summary", pendingApproval.summary || pendingApproval.kind || tr("Action requires approval before continuing."));
-    const cmdText = [pendingApproval.command, pendingApproval.path].filter(Boolean).join("\n");
+    const publish = pendingApproval.kind === "publish";
+    const cmdText = (publish
+      ? [pendingApproval.target_cwd, pendingApproval.export_branch, pendingApproval.base_head_before,
+        pendingApproval.patch_sha256, ...(pendingApproval.files || []), pendingApproval.verify_cmd]
+      : [pendingApproval.command, ...(pendingApproval.paths || [pendingApproval.path])]).filter(Boolean).join("\n");
     $("approval-command").hidden = !cmdText;
     put("approval-command", cmdText);
     const disabled = controlsReadOnly || approvalBusy;
     $("approval-once").disabled = disabled;
-    $("approval-allow").disabled = disabled;
+    const onceOnly = publish || ["high", "critical"].includes(pendingApproval.risk);
+    $("approval-allow").disabled = disabled || onceOnly;
     $("approval-deny").disabled = disabled;
-    $("approval-pattern").disabled = disabled;
+    $("approval-pattern").disabled = disabled || onceOnly;
     $("approval-feedback").disabled = disabled;
     if (controlsReadOnly) {
       put("approval-status", tr("嵌入式只读视图"));

@@ -508,6 +508,7 @@ export async function createWorktreeRace({
     source_repo: sourceRepo,
     source_cwd: provisioned[0]?.source_cwd || resolvedCwd,
     verify_cmd: typeof verifyCmd === 'string' ? verifyCmd.trim() : '',
+    owned_paths: ownedPaths, config_path: configPath,
     created_at: createdAt,
     updated_at: createdAt,
     finished_at: null,
@@ -756,6 +757,7 @@ export function listWorktreeRaces(sessionsDir) {
 
 export function applyRaceWinner({
   raceId,
+  configPath, approval_policy, require_approval, owned_paths,
   winnerId = null,
   sessionsDir,
   cwd = null,
@@ -791,7 +793,10 @@ export function applyRaceWinner({
   }
 
   const targetCwd = resolvePath(cwd || winner.source_cwd || race.source_cwd || race.cwd);
-  const applyResult = applyShareWorktree(winner.worktree_path, targetCwd, {
+  const publication = applyShareWorktree(winner.worktree_path, targetCwd, {
+    source_kind: 'worktree_race', race_id: cleanRaceId, run_id: winner.run_id,
+    sessionsDir: resolvedSessionsDir, configPath: configPath || race.config_path,
+    approval_policy, require_approval, owned_paths: race.owned_paths ?? owned_paths,
     threeWay,
     includeUntracked,
     checkOnly,
@@ -800,6 +805,13 @@ export function applyRaceWinner({
     env,
   });
 
+  const finish = (applyResult) => finishRaceApply({ applyResult, checkOnly, candidates, race, winner, targetCwd,
+    resolvedSessionsDir, cleanRaceId, pruneLosers, pruneWinner, env });
+  return publication?.then ? publication.then(finish) : finish(publication);
+}
+
+function finishRaceApply({ applyResult, checkOnly, candidates, race, winner, targetCwd,
+  resolvedSessionsDir, cleanRaceId, pruneLosers, pruneWinner, env }) {
   const prunedLosers = [];
   const updatedCandidates = candidates.map((cand) => ({ ...cand }));
   const appliedAt = nowIso();
@@ -870,6 +882,7 @@ export function applyRaceWinner({
       race_id: cleanRaceId,
       winner_id: winner.id,
       apply_result: applyResult,
+      receipt_id: applyResult.receipt_id, publish_receipt: applyResult.publish_receipt,
       pruned_losers: prunedLosers,
       race: updatedRace,
     };

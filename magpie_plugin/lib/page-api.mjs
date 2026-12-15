@@ -113,7 +113,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
       method === 'POST' ? body?.workspaceScope : url.searchParams.get('workspaceScope'),
       options,
     );
-    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
+    const handlers = await loadWorktreeHandlers({ sessionsDir, configPath: options.configPath, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
     let result;
     if (action === 'worktree-diff') {
       result = await handlers.diff(id, parseWorktreeDiffQuery(url.searchParams));
@@ -153,7 +153,7 @@ export async function dispatchPageApi({ method, url, rawPath = url.pathname, rea
       method === 'POST' ? body?.workspaceScope : url.searchParams.get('workspaceScope'),
       options,
     );
-    const handlers = await loadWorktreeHandlers({ sessionsDir, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
+    const handlers = await loadWorktreeHandlers({ sessionsDir, configPath: options.configPath, env: options.env, ...(scope ? { workspaceScope: scope } : {}) });
     let result;
     if (unifiedWorktree === 'diff') {
       result = await handlers.diff(resolved.id, parseWorktreeDiffQuery(url.searchParams));

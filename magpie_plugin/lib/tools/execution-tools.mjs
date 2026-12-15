@@ -19,7 +19,7 @@ import {
 } from '../../../core/consensus.mjs';
 import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
-  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, getExecSandboxConfig,
+  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, effectiveIsolation, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
@@ -915,6 +915,7 @@ export function createExecutionTools({
         const title = normalizeTitle(args.title, goal, workdir);
         const forkSourceHasDynamicBoardTools = Boolean(swarmFork?.source?.dynamic_board_tools === true);
         const access = args.access === 'inspect' || effectiveSandbox === 'read-only' ? 'inspect' : 'change';
+        const isolation = effectiveIsolation(access, effectiveSandbox, runner.capabilities.readOnly);
         const session = {
           ...(priorSession || {}),
           ...(resolvedCli === 'codex' ? { codex_dynamic_board_tools:
@@ -958,7 +959,7 @@ export function createExecutionTools({
               ...(quotaFailover ? { source: 'quota_failover' } : (economistActive ? { source: 'economist' } : {})),
             }
           : { model: targetModel, effort, tier: effectiveTier, source: quotaFailover ? 'quota_failover' : (economistActive ? 'economist' : 'tier_default') };
-        const requestedSettings = { requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
+        const requestedSettings = { ...isolation, requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
           effective_sandbox: effectiveSandbox, effective_effort: effort, effective_route: effectiveRoute,
           ...(quotaFailover ? { quota_failover: quotaFailover } : {}),
           ...(args.access === 'inspect' ? { unrestricted_inspect: unrestrictedInspect === true } : {}) };
@@ -1074,6 +1075,9 @@ export function createExecutionTools({
           runtime_capabilities: { ...runner.capabilities, ...record.runtime_capabilities, ...res.runtimeCapabilities },
           native_session_id: res.nativeSessionId || res.runnerSessionId || nativeSessionId(record),
         };
+        const appliedIsolation = effectiveIsolation(access, res.sandbox || effectiveSandbox, runtimeMeta.applied_read_only);
+        Object.assign(runtimeMeta, appliedIsolation);
+        if (appliedIsolation.isolation_warning) warnings.push(appliedIsolation.isolation_warning);
         saveRun(execRunFile, { ...record, ...runtimeMeta });
         const boardToolMode = !explicitWorker ? 'none'
           : (res.boardToolMode || (resolvedCli === 'codex'
@@ -1161,6 +1165,7 @@ export function createExecutionTools({
           escalated: resolved.escalated,
           auto_effort: autoEffortInfo,
           sandbox: res.sandbox,
+          ...appliedIsolation,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd } : {}),
           ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
           cwd: workdir,

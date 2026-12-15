@@ -2,14 +2,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { format } from 'node:util';
 import { launchDetached } from '../magpie_plugin/lib/app-server-process.mjs';
 import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { createWorkspaceCheckpoint, rollbackWorkspaceCheckpoint } from './checkpoints.mjs';
-import { checkWorkSplitDispatch, CLI_CHOICES, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
+import { checkWorkSplitDispatch, CLI_CHOICES, getWorkflowBudgetConfig, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { createHandoffPacket, renderHandoffPacketPrompt, validateHandoffPacket } from './handoff-packet.mjs';
 import { readDispatchContext } from './host-context.mjs';
 import { antigravityApplicationData } from './live-service.mjs';
@@ -19,13 +19,19 @@ import {
   runCancelRequested, runDirectory, saveRun, waitForRun,
 } from './runs.mjs';
 import { atomicJson, isPlainObject, resolvePath, validateSessionId, withLock, withinPath } from './state.mjs';
+import {
+  createWorkflowBudgetTracker, normalizeWorkflowBudgetOptions, WorkflowBudgetExhaustedError,
+} from './workflow-budget.mjs';
 import { isFlowModuleSource, loadFlowDefaultExport, readFlowSourceSafe, resolveNamedFlow } from './workflow-loader.mjs';
 import {
   buildSchemaPromptInstruction, buildSchemaRepairPrompt, normalizeWorkflowSchema,
   parseAndValidateSchemaOutput, SchemaValidationError,
 } from './workflow-schema.mjs';
 import { buildWorkflowTrace, renderTraceMarkdown, renderTraceMermaid, upsertTraceInMarkdown } from './workflow-trace.mjs';
+import { computeWorkspaceFingerprint } from './workspace-fingerprint.mjs';
 import { applyShareWorktree, diffShareWorktree, discardShareWorktree, ensureShareWorktree } from './worktrees.mjs';
+
+export { WorkflowBudgetExhaustedError };
 
 export const WORKFLOW_KIND = 'workflow';
 const MAX_LOG_LINES = 500;
@@ -112,6 +118,7 @@ function runShellVerify(cwd, cmd, env = process.env, timeoutMs = DEFAULT_VERIFY_
     elapsed_ms: Date.now() - startedAt,
     stdout: boundUtf8(res.stdout || '', 8192),
     stderr: boundUtf8(res.stderr || '', 8192),
+    output_tail: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(-4000),
     error: ok ? null : (res.error ? res.error.message : `verify_cmd exited with code ${res.status}`),
   };
 }
@@ -249,7 +256,12 @@ export async function executeWorkflowScript({
   env = process.env,
   runFile = null,
   onProgress = null,
+  onEvent = null,
   registerCleanup = null,
+  budget_usd = undefined,
+  budget_tokens = undefined,
+  soft_threshold_ratio = undefined,
+  budget = undefined,
   // Injectable dependencies for deterministic tests
   dispatchRunImpl = null,
   consultImpl = null,
@@ -264,6 +276,12 @@ export async function executeWorkflowScript({
   }
   const resolvedConfig = resolveConfigPath(configPath || env.GEMPT_CONFIG);
   const resolvedSessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
+  const rawCfg = readJsonSafe(resolvedConfig);
+  const effectiveCfg = resolveEffectiveConfig(rawCfg, policyConversationId || hostConversationId || null);
+  const budgetConfig = normalizeWorkflowBudgetOptions(
+    { budget_usd, budget_tokens, soft_threshold_ratio, budget, args },
+    getWorkflowBudgetConfig(effectiveCfg),
+  );
   const source = resolveWorkflowSource({
     script,
     scriptPath,
@@ -289,21 +307,83 @@ export async function executeWorkflowScript({
   const logs = [];
   const printBuffer = [];
   const runs = [];
+  const asks = [];
+  const merges = [];
+  const events = [];
   const activeRunIds = new Set();
   const ephemeralWorkspaces = new Map(); // worktreeRoot -> { sourceCwd, kept: boolean }
   let currentPhase = null;
+  let lastTouchedWorktree = null;
 
   function emitProgress() {
     if (typeof onProgress === 'function') {
       onProgress({
         phase: currentPhase?.name || 'running',
-        phases: phases.map((p) => ({ ...p, logs: [...p.logs], runs: [...p.runs] })),
+        phases: phases.map((p) => ({ ...p, logs: [...p.logs], runs: [...p.runs], steps: [...(p.steps || [])] })),
         logs: [...logs],
         runs: runs.map((r) => ({ ...r })),
+        asks: asks.map((a) => ({ ...a })),
+        merges: merges.map((m) => ({ ...m })),
+        events: events.slice(-50),
+        budget_summary: budgetTracker.summary(),
         updated_at: nowIso(),
       });
     }
   }
+
+  function emitLiveEvent(type, payload = /** @type {Record<string, any>} */ ({})) {
+    const event = {
+      type,
+      method: `workflow/${type}`,
+      ts: nowIso(),
+      workflow_id: workflowRunId,
+      ...payload,
+    };
+    if (events.length < MAX_LOG_LINES) events.push(event);
+    if (typeof onEvent === 'function') {
+      try { onEvent(event); } catch { /* ignore observer errors */ }
+    }
+    if (runFile) {
+      try {
+        appendFileSync(join(dirname(runFile), 'events.jsonl'), `${JSON.stringify(event)}\n`, { mode: 0o600 });
+      } catch { /* best-effort live event journal */ }
+    }
+    emitProgress();
+    return event;
+  }
+
+  const budgetTracker = createWorkflowBudgetTracker({
+    workflowId: workflowRunId,
+    description: defaultScriptTitle(description, source.scriptPath, source.flowName),
+    cwd: resolvedCwd,
+    sessionsDir: resolvedSessions,
+    hostConversationId,
+    budget_usd: budgetConfig.budget_usd,
+    budget_tokens: budgetConfig.budget_tokens,
+    soft_threshold_ratio: budgetConfig.soft_threshold_ratio,
+    pricingConfig: effectiveCfg,
+    getStateSnapshot() {
+      const snapshotCwd = (lastTouchedWorktree && existsSync(lastTouchedWorktree))
+        ? lastTouchedWorktree
+        : resolvedCwd;
+      const completedSteps = [
+        ...runs.filter((r) => r.state === 'finished').map((r) => ({ step_id: r.run_id, kind: 'run', state: r.state, phase: r.phase, role: r.role, title: r.title })),
+        ...asks.filter((a) => a.state === 'finished').map((a) => ({ step_id: a.step_id, kind: 'ask', state: a.state, phase: a.phase, title: a.title })),
+        ...merges.filter((m) => m.state === 'finished').map((m) => ({ step_id: m.step_id, kind: 'merge', state: m.state, phase: m.phase, title: m.receipt_id || 'merge' })),
+      ];
+      return {
+        snapshot_cwd: snapshotCwd,
+        phases: phases.map((p) => ({ name: p.name, runs: [...p.runs], steps: [...(p.steps || [])] })),
+        completed_steps: completedSteps,
+      };
+    },
+    onEvent(type, payload) {
+      emitLiveEvent(type, payload);
+    },
+    onLog(line) {
+      log(line);
+    },
+  });
 
   function currentScope() {
     return parallelScopeStorage.getStore() || null;
@@ -340,7 +420,7 @@ export async function executeWorkflowScript({
 
   function ensurePhase(name) {
     if (currentPhase) return currentPhase;
-    currentPhase = { name: String(name || 'main'), started_at: nowIso(), logs: [], runs: [] };
+    currentPhase = { name: String(name || 'main'), started_at: nowIso(), logs: [], runs: [], steps: [] };
     phases.push(currentPhase);
     return currentPhase;
   }
@@ -348,7 +428,7 @@ export async function executeWorkflowScript({
   function phase(name) {
     assertNotCancelled();
     const label = String(name || '').trim() || `phase-${phases.length + 1}`;
-    currentPhase = { name: label, started_at: nowIso(), logs: [], runs: [] };
+    currentPhase = { name: label, started_at: nowIso(), logs: [], runs: [], steps: [] };
     phases.push(currentPhase);
     emitProgress();
     return label;
@@ -452,112 +532,203 @@ export async function executeWorkflowScript({
 
     const runId = randomUUID().replaceAll('-', '');
     const activePhase = ensurePhase('main');
-    const summaryEntry = {
-      run_id: runId,
-      session_id: sessionId || null,
-      cli: cli || 'auto',
-      role: role || null,
-      title: title || role || String(prompt || '').split(/\r?\n/, 1)[0].slice(0, 80),
+    const stepTitle = title || role || String(prompt || '').split(/\r?\n/, 1)[0].slice(0, 80);
+    const reservation = budgetTracker.reserve({
+      step_id: runId,
+      kind: 'run',
       phase: activePhase.name,
-      state: 'running',
-      started_at: nowIso(),
-    };
-    runs.push(summaryEntry);
-    activePhase.runs.push(runId);
-    trackRun(runId, scope);
-    onRunStarted?.(runId);
-    emitProgress();
-
-    const managedWt = findManagedWorkspace(targetCwd);
-
-    const dispatch = dispatchRunImpl || (async (dispatchArgs, dispatchOpts) => {
-      assertNotCancelled();
-      const dispatched = await dispatchRun({ ...dispatchArgs, background: true }, dispatchOpts);
-      if (scope?.controller.signal.aborted || (runFile && runCancelRequested(runFile))) {
-        await cancelRunIds([dispatched.run_id]);
-        throw new WorkflowCancelledError(`Run ${dispatched.run_id} cancelled during dispatch.`);
-      }
-      const finished = await waitForRun(dispatched.run_id, {
-        sessionsDir: resolvedSessions,
-        configPath: resolvedConfig,
-        env,
-        timeoutSec: dispatchArgs.timeout_sec ?? undefined,
-      });
-      if (ACTIVE_STATES.has(finished.state)) {
-        await cancelRunIds([dispatched.run_id]);
-        throw new Error(`Run ${finished.run_id} did not reach terminal state (${finished.state}) and was interrupted.`);
-      }
-      if (finished.state === 'interrupted') {
-        throw new WorkflowCancelledError(`Run ${finished.run_id} was interrupted.`);
-      }
-      if (finished.state !== 'finished' || !finished.result) {
-        const err = new Error(finished.error || `Run ${finished.run_id} failed (${finished.state}).`);
-        Object.assign(err, { run_id: finished.run_id, session_id: finished.session_id });
-        throw err;
-      }
-      return {
-        run_id: finished.run_id,
-        session_id: finished.session_id,
-        cli: finished.result.cli || finished.cli || cli || 'auto',
-        model: finished.result.model || finished.model || null,
-        text: finished.result.text ?? '',
-        usage: finished.result.usage || null,
-        cwd: finished.cwd,
-        worktree_path: finished.worktree_path || null,
-      };
+      cli: cli || 'auto',
+      model: model || null,
+      tier: tier || null,
+      effort: effort || null,
+      pinned_model: Boolean(model),
+      pinned_tier: Boolean(tier),
+      pinned_effort: Boolean(effort),
+      role: role || null,
+      title: stepTitle,
+      prompt: promptWithSchema,
     });
 
-    // Omit session_id on Turn 1 unless caller explicitly supplied a pre-existing session_id.
-    const dispatchArgs = {
-      run_id: runId,
-      goal: promptWithSchema,
-      cwd: targetCwd,
-      access: access || 'change',
-      workspace: 'inherit',
-      ...(sessionId ? { session_id: sessionId } : {}),
-      ...(cli && cli !== 'auto' ? { cli } : {}),
-      ...(model ? { model } : {}),
-      ...(tier ? { tier } : {}),
-      ...(effort ? { effort, reasoning_effort: effort } : {}),
-      ...(title || role ? { title: title || role } : {}),
-      ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
-      ...(Number.isInteger(maxVerifyRetries) ? { max_verify_retries: maxVerifyRetries } : {}),
-      ...(Array.isArray(ownedPaths) && ownedPaths.length ? { owned_paths: ownedPaths } : {}),
-      ...(timeoutSec !== undefined && timeoutSec !== null ? { timeout_sec: timeoutSec } : {}),
-      ...(nativeSchema ? { output_schema: normalizedSchema } : {}),
-      ...(hostConversationId ? { host_conversation_id: hostConversationId } : {}),
-    };
-
-    const dispatchOpts = {
-      env,
-      configPath: resolvedConfig,
-      sessionsDir: resolvedSessions,
-      policyConversationId,
-      workflowParent: {
-        runId: workflowRunId,
-        workflowId: workflowRunId,
-        ...(managedWt ? { worktreePath: targetCwd, sourceCwd: managedWt.sourceCwd } : {}),
-      },
-    };
-
     let rawResult;
+    let settledBudget = false;
+    let tracked = false;
+    /** @type {Record<string, any> | null} */
+    let summaryEntry = null;
+    let dispatch;
+    let dispatchArgs;
+    let dispatchOpts;
     try {
+      const effectiveTier = reservation.effective_tier;
+      const effectiveEffort = reservation.effective_effort;
+
+      summaryEntry = {
+        run_id: runId,
+        step_id: runId,
+        kind: 'run',
+        session_id: sessionId || null,
+        cli: cli || 'auto',
+        model: model || null,
+        ...(effectiveTier ? { tier: effectiveTier } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        role: role || null,
+        title: stepTitle,
+        phase: activePhase.name,
+        state: 'running',
+        started_at: nowIso(),
+      };
+      runs.push(summaryEntry);
+      activePhase.runs.push(runId);
+      activePhase.steps.push(runId);
+      trackRun(runId, scope);
+      tracked = true;
+      onRunStarted?.(runId);
+      emitProgress();
+
+      const managedWt = findManagedWorkspace(targetCwd);
+      if (managedWt) lastTouchedWorktree = targetCwd;
+
+      dispatch = dispatchRunImpl || (async (dArgs, dOpts) => {
+        assertNotCancelled();
+        const dispatched = await dispatchRun({ ...dArgs, background: true }, dOpts);
+        if (scope?.controller.signal.aborted || (runFile && runCancelRequested(runFile))) {
+          await cancelRunIds([dispatched.run_id]);
+          throw new WorkflowCancelledError(`Run ${dispatched.run_id} cancelled during dispatch.`);
+        }
+        const finished = await waitForRun(dispatched.run_id, {
+          sessionsDir: resolvedSessions,
+          configPath: resolvedConfig,
+          env,
+          timeoutSec: dArgs.timeout_sec ?? undefined,
+        });
+        if (ACTIVE_STATES.has(finished.state)) {
+          await cancelRunIds([dispatched.run_id]);
+          throw new Error(`Run ${finished.run_id} did not reach terminal state (${finished.state}) and was interrupted.`);
+        }
+        const partialUsage = finished.result?.usage || finished.usage || null;
+        const partialCostUsd = finished.result?.cost_usd ?? finished.cost_usd;
+        const partialMeta = {
+          ...(partialUsage ? { usage: partialUsage } : {}),
+          ...(partialCostUsd !== undefined ? { cost_usd: partialCostUsd } : {}),
+          ...(finished.result?.cli || finished.cli ? { cli: finished.result?.cli || finished.cli } : {}),
+          ...(finished.result?.model || finished.model ? { model: finished.result?.model || finished.model } : {}),
+        };
+        if (finished.state === 'interrupted') {
+          throw Object.assign(new WorkflowCancelledError(`Run ${finished.run_id} was interrupted.`), {
+            run_id: finished.run_id,
+            session_id: finished.session_id,
+            ...partialMeta,
+          });
+        }
+        if (finished.state !== 'finished' || !finished.result) {
+          const err = new Error(finished.error || `Run ${finished.run_id} failed (${finished.state}).`);
+          Object.assign(err, { run_id: finished.run_id, session_id: finished.session_id, ...partialMeta });
+          throw err;
+        }
+        return {
+          run_id: finished.run_id,
+          session_id: finished.session_id,
+          cli: finished.result.cli || finished.cli || cli || 'auto',
+          model: finished.result.model || finished.model || null,
+          text: finished.result.text ?? '',
+          usage: finished.result.usage || null,
+          cwd: finished.cwd,
+          worktree_path: finished.worktree_path || null,
+        };
+      });
+
+      // Omit session_id on Turn 1 unless caller explicitly supplied a pre-existing session_id.
+      dispatchArgs = {
+        run_id: runId,
+        goal: promptWithSchema,
+        cwd: targetCwd,
+        access: access || 'change',
+        workspace: 'inherit',
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(cli && cli !== 'auto' ? { cli } : {}),
+        ...(model ? { model } : {}),
+        ...(effectiveTier ? { tier: effectiveTier } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort, reasoning_effort: effectiveEffort } : {}),
+        ...(reservation.budget_pressure ? { budget_pressure: true } : {}),
+        ...(title || role ? { title: title || role } : {}),
+        ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
+        ...(Number.isInteger(maxVerifyRetries) ? { max_verify_retries: maxVerifyRetries } : {}),
+        ...(Array.isArray(ownedPaths) && ownedPaths.length ? { owned_paths: ownedPaths } : {}),
+        ...(timeoutSec !== undefined && timeoutSec !== null ? { timeout_sec: timeoutSec } : {}),
+        ...(nativeSchema ? { output_schema: normalizedSchema } : {}),
+        ...(hostConversationId ? { host_conversation_id: hostConversationId } : {}),
+      };
+
+      dispatchOpts = {
+        env,
+        configPath: resolvedConfig,
+        sessionsDir: resolvedSessions,
+        policyConversationId,
+        ...(scope ? { signal: scope.controller.signal } : {}),
+        workflowParent: {
+          runId: workflowRunId,
+          workflowId: workflowRunId,
+          ...(managedWt ? { worktreePath: targetCwd, sourceCwd: managedWt.sourceCwd } : {}),
+        },
+      };
+
       rawResult = await dispatch(dispatchArgs, dispatchOpts);
       summaryEntry.state = 'finished';
       summaryEntry.finished_at = nowIso();
       summaryEntry.cli = rawResult.cli || summaryEntry.cli;
-      summaryEntry.model = rawResult.model || null;
+      summaryEntry.model = rawResult.model || model || null;
       summaryEntry.session_id = rawResult.session_id || sessionId || null;
       summaryEntry.usage = rawResult.usage || null;
+      const assessed = budgetTracker.settle(reservation.reservation_id, {
+        step_id: runId,
+        kind: 'run',
+        phase: activePhase.name,
+        cli: summaryEntry.cli,
+        model: summaryEntry.model,
+        role: summaryEntry.role,
+        title: summaryEntry.title,
+        usage: rawResult.usage || null,
+        cost_usd: rawResult.cost_usd,
+      });
+      settledBudget = true;
+      summaryEntry.usage_known = assessed.usage_known;
+      summaryEntry.cost_known = assessed.cost_known;
+      summaryEntry.cost_usd = assessed.cost_usd;
     } catch (error) {
-      summaryEntry.state = error instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
-      summaryEntry.error = String(error?.message || error);
-      summaryEntry.session_id = error?.session_id || summaryEntry.session_id;
-      summaryEntry.finished_at = nowIso();
+      if (summaryEntry) {
+        summaryEntry.state = error instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
+        summaryEntry.error = String(error?.message || error);
+        summaryEntry.session_id = error?.session_id || summaryEntry.session_id;
+        summaryEntry.finished_at = nowIso();
+        if (error?.cli) summaryEntry.cli = error.cli;
+        if (error?.model) summaryEntry.model = error.model;
+      }
+      const partialUsage = error?.result?.usage || error?.usage || null;
+      const partialCostUsd = error?.result?.cost_usd ?? error?.cost_usd;
+      if (!settledBudget && (partialUsage || partialCostUsd !== undefined)) {
+        const assessed = budgetTracker.settle(reservation.reservation_id, {
+          step_id: runId,
+          kind: 'run',
+          phase: activePhase.name,
+          cli: summaryEntry?.cli || cli || 'auto',
+          model: summaryEntry?.model || model || null,
+          role: summaryEntry?.role || role || null,
+          title: summaryEntry?.title || stepTitle,
+          usage: partialUsage,
+          cost_usd: partialCostUsd,
+        });
+        settledBudget = true;
+        if (summaryEntry) {
+          summaryEntry.usage = partialUsage;
+          summaryEntry.usage_known = assessed.usage_known;
+          summaryEntry.cost_known = assessed.cost_known;
+          summaryEntry.cost_usd = assessed.cost_usd;
+        }
+      }
       throw error;
     } finally {
-      untrackRun(runId, scope);
-      emitProgress();
+      if (!settledBudget) budgetTracker.release(reservation.reservation_id);
+      if (tracked) untrackRun(runId, scope);
+      if (summaryEntry) emitProgress();
     }
 
     if (!normalizedSchema) {
@@ -574,23 +745,48 @@ export async function executeWorkflowScript({
       const repairPrompt = buildSchemaRepairPrompt(normalizedSchema, err.errors, err.rawText);
       const repairRunId = randomUUID().replaceAll('-', '');
       const repairSessionId = rawResult.session_id || sessionId || undefined;
-      const repairEntry = {
-        run_id: repairRunId,
-        session_id: repairSessionId || null,
-        cli: rawResult.cli || cli || 'auto',
-        role: role ? `${role} (schema repair)` : 'schema repair',
-        title: `Schema repair: ${summaryEntry.title}`,
+      const repairTitle = `Schema repair: ${summaryEntry.title}`;
+      const repairReservation = budgetTracker.reserve({
+        step_id: repairRunId,
+        kind: 'run',
         phase: activePhase.name,
-        state: 'running',
-        started_at: nowIso(),
-      };
-      runs.push(repairEntry);
-      activePhase.runs.push(repairRunId);
-      trackRun(repairRunId, scope);
-      onRunStarted?.(repairRunId);
-      emitProgress();
+        cli: rawResult.cli || cli || 'auto',
+        model: rawResult.model || model || null,
+        tier: tier || null,
+        effort: effort || null,
+        pinned_model: Boolean(model),
+        pinned_tier: Boolean(tier),
+        pinned_effort: Boolean(effort),
+        role: role ? `${role} (schema repair)` : 'schema repair',
+        title: repairTitle,
+        prompt: repairPrompt,
+      });
       let repaired;
+      let settledRepair = false;
+      let repairTracked = false;
+      /** @type {Record<string, any> | null} */
+      let repairEntry = null;
       try {
+        repairEntry = {
+          run_id: repairRunId,
+          step_id: repairRunId,
+          kind: 'run',
+          session_id: repairSessionId || null,
+          cli: rawResult.cli || cli || 'auto',
+          model: rawResult.model || model || null,
+          role: role ? `${role} (schema repair)` : 'schema repair',
+          title: repairTitle,
+          phase: activePhase.name,
+          state: 'running',
+          started_at: nowIso(),
+        };
+        runs.push(repairEntry);
+        activePhase.runs.push(repairRunId);
+        activePhase.steps.push(repairRunId);
+        trackRun(repairRunId, scope);
+        repairTracked = true;
+        onRunStarted?.(repairRunId);
+        emitProgress();
         // Explicitly clear output_schema so <gempt_result_json> tags do not conflict with native schema decoders.
         const repairArgs = {
           ...dispatchArgs,
@@ -598,6 +794,9 @@ export async function executeWorkflowScript({
           goal: repairPrompt,
           access: 'inspect',
           ...(repairSessionId ? { session_id: repairSessionId } : {}),
+          ...(repairReservation.effective_tier ? { tier: repairReservation.effective_tier } : {}),
+          ...(repairReservation.effective_effort ? { effort: repairReservation.effective_effort, reasoning_effort: repairReservation.effective_effort } : {}),
+          ...(repairReservation.budget_pressure ? { budget_pressure: true } : {}),
           verify_cmd: undefined,
           owned_paths: undefined,
           output_schema: undefined,
@@ -606,16 +805,58 @@ export async function executeWorkflowScript({
         repaired = await dispatch(repairArgs, dispatchOpts);
         repairEntry.state = 'finished';
         repairEntry.finished_at = nowIso();
-        repairEntry.model = repaired.model || rawResult.model || null;
+        repairEntry.model = repaired.model || rawResult.model || model || null;
         repairEntry.usage = repaired.usage || null;
+        const repairAssessed = budgetTracker.settle(repairReservation.reservation_id, {
+          step_id: repairRunId,
+          kind: 'run',
+          phase: activePhase.name,
+          cli: repairEntry.cli,
+          model: repairEntry.model,
+          role: repairEntry.role,
+          title: repairEntry.title,
+          usage: repaired.usage || null,
+          cost_usd: repaired.cost_usd,
+        });
+        settledRepair = true;
+        repairEntry.usage_known = repairAssessed.usage_known;
+        repairEntry.cost_known = repairAssessed.cost_known;
+        repairEntry.cost_usd = repairAssessed.cost_usd;
       } catch (repairErr) {
-        repairEntry.state = repairErr instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
-        repairEntry.error = String(repairErr?.message || repairErr);
-        repairEntry.finished_at = nowIso();
+        if (repairEntry) {
+          repairEntry.state = repairErr instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
+          repairEntry.error = String(repairErr?.message || repairErr);
+          repairEntry.finished_at = nowIso();
+          if (repairErr?.cli) repairEntry.cli = repairErr.cli;
+          if (repairErr?.model) repairEntry.model = repairErr.model;
+        }
+        const partialUsage = repairErr?.result?.usage || repairErr?.usage || null;
+        const partialCostUsd = repairErr?.result?.cost_usd ?? repairErr?.cost_usd;
+        if (!settledRepair && (partialUsage || partialCostUsd !== undefined)) {
+          const repairAssessed = budgetTracker.settle(repairReservation.reservation_id, {
+            step_id: repairRunId,
+            kind: 'run',
+            phase: activePhase.name,
+            cli: repairEntry?.cli || rawResult.cli || cli || 'auto',
+            model: repairEntry?.model || rawResult.model || model || null,
+            role: repairEntry?.role || (role ? `${role} (schema repair)` : 'schema repair'),
+            title: repairEntry?.title || repairTitle,
+            usage: partialUsage,
+            cost_usd: partialCostUsd,
+          });
+          settledRepair = true;
+          if (repairEntry) {
+            repairEntry.usage = partialUsage;
+            repairEntry.usage_known = repairAssessed.usage_known;
+            repairEntry.cost_known = repairAssessed.cost_known;
+            repairEntry.cost_usd = repairAssessed.cost_usd;
+          }
+        }
         throw repairErr;
       } finally {
-        untrackRun(repairRunId, scope);
-        emitProgress();
+        if (!settledRepair) budgetTracker.release(repairReservation.reservation_id);
+        if (repairTracked) untrackRun(repairRunId, scope);
+        if (repairEntry) emitProgress();
       }
       const parsedRepaired = parseAndValidateSchemaOutput(repaired.text ?? '', normalizedSchema);
       return { value: parsedRepaired, meta: { ...rawResult, repaired_run_id: repairRunId, text: repaired.text } };
@@ -661,6 +902,7 @@ export async function executeWorkflowScript({
     let turnCount = 0;
     let activeTurnRunId = null;
     let lastRunId = null;
+    let lastOwnedPaths = spec.owned_paths;
     let lastResult = null;
     let lastMeta = null;
 
@@ -687,6 +929,7 @@ export async function executeWorkflowScript({
       const effectiveCwd = turnOverrides.cwd
         ? assertAllowedPath(resolve(resolvedCwd, turnOverrides.cwd), 'turn cwd')
         : ensureWorkspaceReady();
+      lastOwnedPaths = turnOverrides.owned_paths ?? spec.owned_paths;
       try {
         const { value, meta } = await executeSingleTurn({
           cli: turnOverrides.cli || cli,
@@ -702,7 +945,7 @@ export async function executeWorkflowScript({
           schema: effectiveSchema,
           verifyCmd: turnOverrides.verify_cmd ?? spec.verify_cmd,
           maxVerifyRetries: turnOverrides.max_verify_retries ?? spec.max_verify_retries,
-          ownedPaths: turnOverrides.owned_paths ?? spec.owned_paths,
+          ownedPaths: lastOwnedPaths,
           timeoutSec: turnOverrides.timeout_sec ?? spec.timeout_sec,
           onRunStarted(rid) {
             activeTurnRunId = rid;
@@ -757,6 +1000,7 @@ export async function executeWorkflowScript({
     Object.defineProperties(handle, {
       cli: { enumerable: true, get: () => cli },
       role: { enumerable: true, get: () => role },
+      access: { enumerable: true, get: () => access },
       workspace: { enumerable: true, get: () => workspaceMode },
       worktree: { enumerable: true, get: () => workspacePath },
       cwd: { enumerable: true, get: () => workspacePath || baseCwd },
@@ -764,6 +1008,7 @@ export async function executeWorkflowScript({
       sessionId: { enumerable: true, get: () => sessionId },
       last_run_id: { enumerable: true, get: () => lastRunId },
       lastRunId: { enumerable: true, get: () => lastRunId },
+      owned_paths: { get: () => lastOwnedPaths },
       lastResult: { enumerable: true, get: () => lastResult },
       lastMeta: { enumerable: true, get: () => lastMeta },
       turnCount: { enumerable: true, get: () => turnCount },
@@ -802,29 +1047,137 @@ export async function executeWorkflowScript({
       normalizedSchema ? buildSchemaPromptInstruction(normalizedSchema, { nativeEnforced: false }) : '',
     ].join('');
 
-    const runConsult = consultImpl || (async (consultArgs) => {
-      const { createExecutionTools } = await import('../magpie_plugin/lib/tools.mjs');
-      const tools = createExecutionTools({
-        configPath: resolvedConfig,
-        sessionsDir: resolvedSessions,
-        env,
-        options: { exec: true },
-        policyConversationId,
-      });
-      return tools.consult.execute(consultArgs);
+    const activePhase = ensurePhase('main');
+    const askId = `ask-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const askTitle = String(spec.title || spec.goal.trim().split(/\r?\n/, 1)[0]).slice(0, 80);
+    const explicitModels = Array.isArray(spec.models) && spec.models.length ? spec.models : null;
+    const pinnedModel = Boolean(spec.model || explicitModels);
+    const pinnedTier = Boolean(spec.tier);
+    const pinnedEffort = Boolean(spec.effort);
+    const scope = currentScope();
+    const reservation = budgetTracker.reserve({
+      step_id: askId,
+      kind: 'ask',
+      phase: activePhase.name,
+      cli: 'consult',
+      model: spec.model || explicitModels?.[0] || null,
+      tier: spec.tier || null,
+      effort: spec.effort || null,
+      pinned_model: pinnedModel,
+      pinned_tier: pinnedTier,
+      pinned_effort: pinnedEffort,
+      title: askTitle,
+      prompt: fullGoal,
     });
 
-    const response = await runConsult({
-      goal: fullGoal,
-      cwd: consultCwd,
-      ...(spec.mode ? { mode: spec.mode } : {}),
-      ...(Array.isArray(spec.models) && spec.models.length ? { models: spec.models } : {}),
-      ...(spec.tier ? { tier: spec.tier } : {}),
-      ...(spec.effort ? { effort: spec.effort } : {}),
-      ...(Array.isArray(spec.file_paths) && spec.file_paths.length ? { file_paths: spec.file_paths } : {}),
-      ...(spec.session_id ? { session_id: spec.session_id } : {}),
-      ...(hostConversationId ? { host_conversation_id: hostConversationId } : {}),
-    });
+    let response;
+    let settledBudget = false;
+    /** @type {Record<string, any> | null} */
+    let askEntry = null;
+    try {
+      const effectiveTier = reservation.effective_tier;
+      const effectiveEffort = reservation.effective_effort;
+
+      askEntry = {
+        step_id: askId,
+        kind: 'ask',
+        phase: activePhase.name,
+        mode: spec.mode || 'consult',
+        cli: 'consult',
+        model: spec.model || explicitModels?.[0] || null,
+        ...(effectiveTier ? { tier: effectiveTier } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        title: askTitle,
+        state: 'running',
+        started_at: nowIso(),
+      };
+      asks.push(askEntry);
+      activePhase.steps.push(askId);
+      emitProgress();
+
+      const runConsult = consultImpl || (async (consultArgs, consultOpts) => {
+        const { createExecutionTools } = await import('../magpie_plugin/lib/tools.mjs');
+        const tools = createExecutionTools({
+          configPath: resolvedConfig,
+          sessionsDir: resolvedSessions,
+          env,
+          options: { exec: true },
+          policyConversationId,
+        });
+        return tools.consult.execute(consultArgs, consultOpts);
+      });
+
+      assertNotCancelled();
+      response = await runConsult({
+        goal: fullGoal,
+        cwd: consultCwd,
+        ...(spec.mode ? { mode: spec.mode } : {}),
+        ...(explicitModels ? { models: explicitModels } : {}),
+        ...(spec.model ? { model: spec.model } : {}),
+        ...(effectiveTier ? { tier: effectiveTier } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort, reasoning_effort: effectiveEffort } : {}),
+        ...(reservation.budget_pressure ? { budget_pressure: true } : {}),
+        ...(Array.isArray(spec.file_paths) && spec.file_paths.length ? { file_paths: spec.file_paths } : {}),
+        ...(spec.session_id ? { session_id: spec.session_id } : {}),
+        ...(hostConversationId ? { host_conversation_id: hostConversationId } : {}),
+      }, scope ? { signal: scope.controller.signal } : {});
+      askEntry.state = 'finished';
+      askEntry.finished_at = nowIso();
+      if (response && typeof response === 'object') {
+        askEntry.model = response.served_model || response.model || askEntry.model || null;
+        if (response.tier) askEntry.tier = response.tier;
+        if (response.session_id) askEntry.session_id = response.session_id;
+        askEntry.usage = response.usage || null;
+      }
+      const assessed = budgetTracker.settle(reservation.reservation_id, {
+        step_id: askId,
+        kind: 'ask',
+        phase: activePhase.name,
+        cli: 'consult',
+        model: askEntry.model,
+        title: askTitle,
+        usage: response && typeof response === 'object' ? (response.usage || null) : null,
+        cost_usd: response && typeof response === 'object' ? response.cost_usd : undefined,
+      });
+      settledBudget = true;
+      askEntry.usage_known = assessed.usage_known;
+      askEntry.cost_known = assessed.cost_known;
+      askEntry.cost_usd = assessed.cost_usd;
+      if (scope?.controller.signal.aborted || (runFile && runCancelRequested(runFile))) {
+        throw new WorkflowCancelledError('Parallel scope cancelled.');
+      }
+    } catch (error) {
+      if (askEntry) {
+        askEntry.state = error instanceof WorkflowCancelledError ? 'interrupted' : 'failed';
+        askEntry.error = String(error?.message || error);
+        askEntry.finished_at = nowIso();
+      }
+      const partialUsage = error?.result?.usage || error?.usage || null;
+      const partialCostUsd = error?.result?.cost_usd ?? error?.cost_usd;
+      if (!settledBudget && (partialUsage || partialCostUsd !== undefined)) {
+        const assessed = budgetTracker.settle(reservation.reservation_id, {
+          step_id: askId,
+          kind: 'ask',
+          phase: activePhase.name,
+          cli: 'consult',
+          model: askEntry?.model || spec.model || explicitModels?.[0] || null,
+          title: askTitle,
+          usage: partialUsage,
+          cost_usd: partialCostUsd,
+        });
+        settledBudget = true;
+        if (askEntry) {
+          askEntry.usage = partialUsage;
+          askEntry.usage_known = assessed.usage_known;
+          askEntry.cost_known = assessed.cost_known;
+          askEntry.cost_usd = assessed.cost_usd;
+        }
+      }
+      throw error;
+    } finally {
+      if (!settledBudget) budgetTracker.release(reservation.reservation_id);
+      if (askEntry) emitProgress();
+    }
 
     const text = typeof response === 'string'
       ? response
@@ -843,8 +1196,9 @@ export async function executeWorkflowScript({
     if (items.length === 0) return [];
     const scope = { runs: new Set(), controller: new AbortController() };
     return parallelScopeStorage.run(scope, async () => {
+      let promises = [];
       try {
-        const promises = items.map((item, index) => {
+        promises = items.map((item, index) => {
           try {
             const val = typeof fn === 'function' ? fn(item, index) : item;
             return Promise.resolve(val);
@@ -858,6 +1212,7 @@ export async function executeWorkflowScript({
         if (scope.runs.size > 0) {
           await cancelRunIds([...scope.runs]);
         }
+        await Promise.allSettled(promises);
         throw error;
       }
     });
@@ -960,37 +1315,52 @@ export async function executeWorkflowScript({
   async function merge(target, opts = {}) {
     assertNotCancelled();
     const targetPath = resolveTargetWorktree(target);
+    const activePhase = ensurePhase('main');
+    const mergeId = `merge-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const mergeEntry = {
+      step_id: mergeId,
+      kind: 'merge',
+      phase: activePhase.name,
+      title: `merge:${target?.role || basename(targetPath)}`,
+      worktree: targetPath,
+      target_cwd: resolvedCwd,
+      state: 'running',
+      applied: false,
+      started_at: nowIso(),
+      receipt_id: null,
+      publish_receipt: null,
+    };
+    merges.push(mergeEntry);
+    activePhase.steps.push(mergeId);
+    emitProgress();
+
     if (targetPath === resolvedCwd) {
+      mergeEntry.state = 'finished';
+      mergeEntry.finished_at = nowIso();
+      emitProgress();
       return { ok: true, applied: false, note: 'Target is already the primary workspace.' };
     }
-    const checkpoint = wt.createWorkspaceCheckpoint(resolvedCwd, { env });
     let applied;
     try {
-      applied = wt.applyShareWorktree(targetPath, resolvedCwd, {
-        env: shareEnv,
-        threeWay: opts.three_way !== false,
-        includeUntracked: opts.include_untracked !== false,
+      applied = await wt.applyShareWorktree(targetPath, resolvedCwd, {
+        env: shareEnv, sessionsDir: resolvedSessions, configPath: resolvedConfig,
+        source_kind: 'workflow_merge', workflow_id: workflowRunId, run_id: target?.lastRunId,
+        host_conversation_id: hostConversationId, owned_paths: target?.owned_paths ?? opts.owned_paths,
+        approval_policy: opts.approval_policy, require_approval: opts.require_approval,
+        threeWay: opts.three_way !== false, includeUntracked: opts.include_untracked !== false,
+        verify_cmd: opts.verify_cmd,
+        checkpoint: () => { assertNotCancelled(); return wt.createWorkspaceCheckpoint(resolvedCwd, { env, captureIndex: true }); },
+        verify: (cmd) => runShellVerify(resolvedCwd, cmd, env, opts.verify_timeout_ms ?? DEFAULT_VERIFY_TIMEOUT_MS),
+        rollback: (checkpoint) => wt.rollbackWorkspaceCheckpoint(resolvedCwd, checkpoint.oid, { env, indexOid: checkpoint.index_oid }),
       });
     } catch (error) {
-      if (checkpoint?.ok && checkpoint.oid) {
-        try { wt.rollbackWorkspaceCheckpoint(resolvedCwd, checkpoint.oid, { env }); } catch { /* ignore */ }
-      }
+      mergeEntry.state = 'failed';
+      mergeEntry.finished_at = nowIso();
+      mergeEntry.error = String(error?.message || error);
+      mergeEntry.receipt_id = error?.receipt_id || null;
+      mergeEntry.publish_receipt = error?.publish_receipt || null;
+      emitProgress();
       throw error;
-    }
-
-    let verify = null;
-    if (typeof opts.verify_cmd === 'string' && opts.verify_cmd.trim()) {
-      verify = runShellVerify(resolvedCwd, opts.verify_cmd.trim(), env, opts.verify_timeout_ms ?? DEFAULT_VERIFY_TIMEOUT_MS);
-      if (!verify.ok) {
-        if (checkpoint?.ok && checkpoint.oid) {
-          try { wt.rollbackWorkspaceCheckpoint(resolvedCwd, checkpoint.oid, { env }); } catch { /* ignore */ }
-        }
-        throw Object.assign(new Error(`Merge verification failed and was rolled back: ${verify.error}`), {
-          code: 'MERGE_VERIFY_FAILED',
-          verify,
-          rolled_back_to: checkpoint?.oid || null,
-        });
-      }
     }
 
     if (opts.keep === true) {
@@ -999,13 +1369,19 @@ export async function executeWorkflowScript({
         ephemeralWorkspaces.get(managed.worktreeRoot).kept = true;
       }
     }
+    const { checkpoint_oid, verify, receipt_id, publish_receipt, ...details } = applied;
+    mergeEntry.state = 'finished';
+    mergeEntry.finished_at = nowIso();
+    mergeEntry.applied = true;
+    mergeEntry.receipt_id = receipt_id || null;
+    mergeEntry.publish_receipt = publish_receipt || null;
+    emitProgress();
     return {
       ok: true,
       applied: true,
       worktree: targetPath,
-      checkpoint_oid: checkpoint?.oid || null,
-      details: applied,
-      verify,
+      checkpoint_oid: checkpoint_oid || null,
+      details, verify: verify || null, receipt_id, publish_receipt,
     };
   }
 
@@ -1160,12 +1536,43 @@ export async function executeWorkflowScript({
       });
 
     const history = [];
+    const advisories = [];
     let finalVerdict = 'revise';
     let finalSummary = '';
     let finalFeedback = '';
+    const isPatchProducing = targetHandle.access !== 'inspect';
+    let prevWorkspaceFp = null;
+    let sameFpStreak = 0;
+    let maxNoDiffStreak = 0;
 
     for (let round = 1; round <= maxRounds; round += 1) {
       assertNotCancelled();
+      if (isPatchProducing) {
+        const targetPath = targetHandle.worktree || targetHandle.cwd;
+        const roundFp = computeWorkspaceFingerprint(targetPath, { env });
+        if (roundFp !== null) {
+          if (prevWorkspaceFp !== null && roundFp === prevWorkspaceFp) {
+            sameFpStreak += 1;
+            if (sameFpStreak > maxNoDiffStreak) maxNoDiffStreak = sameFpStreak;
+            if (sameFpStreak >= 2) {
+              const advisory = {
+                type: 'refine_no_diff_streak',
+                round,
+                streak: sameFpStreak,
+                workspace_fingerprint: roundFp,
+                cwd: targetPath,
+                role: targetHandle.role || null,
+              };
+              advisories.push(advisory);
+              log(`[refine advisory] refine_no_diff_streak: workspace unchanged for ${sameFpStreak} consecutive iteration(s) at round ${round} (fp=${roundFp.slice(0, 12)})`);
+              emitLiveEvent('refine_no_diff_streak', advisory);
+            }
+          } else {
+            prevWorkspaceFp = roundFp;
+            sameFpStreak = 1;
+          }
+        }
+      }
       const manifest = buildL0ChangeManifest(targetHandle);
       let evaluation;
       if (isFnEvaluator) {
@@ -1228,6 +1635,8 @@ export async function executeWorkflowScript({
       summary: finalSummary,
       feedback: finalFeedback,
       history,
+      no_diff_streak: maxNoDiffStreak,
+      advisories,
     };
   }
 
@@ -1239,6 +1648,10 @@ export async function executeWorkflowScript({
       finishedAtMs: Date.now(),
       phases,
       runs,
+      asks,
+      merges,
+      budgetSummary: budgetTracker.summary(),
+      pricingConfig: effectiveCfg,
     });
     return {
       ...built,
@@ -1263,6 +1676,9 @@ export async function executeWorkflowScript({
     merge,
     git,
     trajectory,
+    budget: {
+      summary: () => budgetTracker.summary(),
+    },
     trace: {
       snapshot: snapshotTrace,
       mermaid: () => snapshotTrace().mermaid(),
@@ -1310,8 +1726,34 @@ export async function executeWorkflowScript({
       await cancelRunIds([...activeRunIds]);
     }
     if (runtimeErr instanceof WorkflowCancelledError) throw runtimeErr;
+    const partialTrace = buildWorkflowTrace({
+      workflowId: workflowRunId,
+      description: defaultScriptTitle(description, source.scriptPath, source.flowName),
+      startedAtMs,
+      finishedAtMs: Date.now(),
+      phases,
+      runs,
+      asks,
+      merges,
+      budgetSummary: budgetTracker.summary(),
+      pricingConfig: effectiveCfg,
+    });
+    if (runtimeErr instanceof WorkflowBudgetExhaustedError || runtimeErr?.code === 'WORKFLOW_BUDGET_EXHAUSTED') {
+      runtimeErr.trace = partialTrace;
+      runtimeErr.events = events;
+      throw runtimeErr;
+    }
     const formatted = formatScriptError(runtimeErr, 2);
-    const wrapped = Object.assign(new Error(formatted, { cause: runtimeErr }), { code: runtimeErr?.code });
+    const wrapped = Object.assign(new Error(formatted, { cause: runtimeErr }), {
+      code: runtimeErr?.code,
+      budget_summary: budgetTracker.summary(),
+      trace: partialTrace,
+      events,
+    });
+    if (runtimeErr?.publish_receipt) Object.assign(wrapped, {
+      receipt_id: runtimeErr.receipt_id, publish_receipt: runtimeErr.publish_receipt,
+      rollback_confirmed: runtimeErr.rollback_confirmed, rollback_error: runtimeErr.rollback_error,
+    });
     throw wrapped;
   } finally {
     cleanupAllEphemeralWorkspaces();
@@ -1319,6 +1761,7 @@ export async function executeWorkflowScript({
 
   const finishedAtMs = Date.now();
   const elapsedSec = Number(((finishedAtMs - startedAtMs) / 1000).toFixed(2));
+  const budgetSummary = budgetTracker.summary();
   const finalTrace = buildWorkflowTrace({
     workflowId: workflowRunId,
     description: defaultScriptTitle(description, source.scriptPath, source.flowName),
@@ -1326,6 +1769,10 @@ export async function executeWorkflowScript({
     finishedAtMs,
     phases,
     runs,
+    asks,
+    merges,
+    budgetSummary,
+    pricingConfig: effectiveCfg,
   });
   return {
     ok: true,
@@ -1338,6 +1785,10 @@ export async function executeWorkflowScript({
     result: returnValue === undefined ? null : sanitizeJsonValue(returnValue),
     phases,
     runs,
+    asks,
+    merges,
+    events,
+    budget_summary: budgetSummary,
     trace: finalTrace,
   };
 }
@@ -1374,7 +1825,7 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
   if (!source.isModule) {
     try {
       new AsyncFunction('phase', 'log', 'print', 'harness', 'agent', 'ask', 'synthesize', 'refine',
-        'parallel', 'pipeline', 'handoff', 'merge', 'git', 'trajectory', 'trace', 'args', 'prompt',
+        'parallel', 'pipeline', 'handoff', 'merge', 'git', 'trajectory', 'budget', 'trace', 'args', 'prompt',
         'CWD', 'cwd', 'WORKFLOW_ID', 'workflowId', 'CONVERSATION_ID', 'WORKSPACES', 'console', source.code);
     } catch (syntaxErr) {
       throw new Error(formatScriptError(syntaxErr, 2));
@@ -1390,6 +1841,7 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
   const bypass = workSplitBypass(config, hostId, workSplit);
   const gate = checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'workflow' }, { bypass });
   if (!gate.allowed) throw new Error(gate.reason);
+  const budgetConfig = normalizeWorkflowBudgetOptions(args, getWorkflowBudgetConfig(cfg));
 
   const runId = randomUUID().replaceAll('-', '');
   const sessionId = `wf-${runId.slice(0, 12)}`;
@@ -1417,7 +1869,10 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
     policy_conversation_id: policyHost,
     config_path: config,
     script_path: source.scriptPath,
-    progress: { phase: 'queued', phases: [], logs: [], runs: [], updated_at: nowIso() },
+    ...(budgetConfig.budget_usd !== null ? { budget_usd: budgetConfig.budget_usd } : {}),
+    ...(budgetConfig.budget_tokens !== null ? { budget_tokens: budgetConfig.budget_tokens } : {}),
+    soft_threshold_ratio: budgetConfig.soft_threshold_ratio,
+    progress: { phase: 'queued', phases: [], logs: [], runs: [], asks: [], merges: [], updated_at: nowIso() },
   };
   saveRun(file, record, { sessionsDir: sessions });
 
@@ -1436,6 +1891,9 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
     policyConversationId: policyHost,
     configPath: config,
     sessionsDir: sessions,
+    budget_usd: budgetConfig.budget_usd,
+    budget_tokens: budgetConfig.budget_tokens,
+    soft_threshold_ratio: budgetConfig.soft_threshold_ratio,
   });
 
   const child = await launchDetachedImpl(resolveNodeExecutable({ env }), [workflowWorkerPath, '--packet', packetPath], {
@@ -1467,6 +1925,12 @@ export async function dispatchWorkflow(args = /** @type {Record<string, any>} */
         state: settled.state,
         title,
         ...(settled.result || {}),
+        ...(settled.budget_summary ? { budget_summary: settled.budget_summary } : {}),
+        ...(settled.handoff_packet ? { handoff_packet: settled.handoff_packet, handoff_packet_path: settled.handoff_packet_path ?? null } : {}),
+        ...(settled.receipt_id ? { receipt_id: settled.receipt_id } : {}),
+        ...(settled.publish_receipt ? { publish_receipt: settled.publish_receipt } : {}),
+        ...(settled.trace ? { trace: settled.trace } : {}),
+        ...(settled.error_code ? { error_code: settled.error_code } : {}),
         ...(settled.error ? { error: settled.error } : {}),
       };
     }

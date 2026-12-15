@@ -87,6 +87,17 @@ export function getExecSandboxConfig(cfg, { access, sandbox } = /** @type {Recor
   };
 }
 
+export function effectiveIsolation(access, sandbox, readOnly) {
+  if (sandbox === 'read-only') {
+    if (readOnly === 'os_sandbox') return { effective_isolation: 'os_sandbox_ro' };
+    return { effective_isolation: readOnly && readOnly !== 'none' ? 'tool_policy_ro' : 'unrestricted_inspect',
+      isolation_warning: `Inspect uses ${readOnly || 'unknown'} runner controls without an OS read-only sandbox.` };
+  }
+  if (access === 'inspect') return { effective_isolation: 'unrestricted_inspect',
+    isolation_warning: `unrestricted_inspect enables ${sandbox}. This inspection can write files.` };
+  return { effective_isolation: sandbox === 'danger-full-access' ? 'danger_full_access' : 'workspace_write' };
+}
+
 export const hasRuntimeConfig = (cfg) => Boolean(cfg && Object.keys(cfg).some((key) => !['ui', 'profiles', 'conversation_bindings', 'scope_meta'].includes(key)));
 export const getUiLanguage = (cfg) => UI_LANGUAGES.includes(cfg?.ui?.language) ? cfg.ui.language : 'auto';
 
@@ -171,6 +182,21 @@ export function normalizeEconomistConfig(raw) {
 
 export function getEconomistConfig(cfg) {
   return normalizeEconomistConfig(cfg?.economist);
+}
+
+export function getWorkflowBudgetConfig(cfg) {
+  const raw = cfg?.workflow && typeof cfg.workflow === 'object' && !Array.isArray(cfg.workflow) ? cfg.workflow : {};
+  const parsePositive = (val) => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  };
+  const budget_usd = parsePositive(raw.budget_usd);
+  const rawTokens = parsePositive(raw.budget_tokens);
+  const budget_tokens = rawTokens === null ? null : Math.trunc(rawTokens);
+  const rawSoft = Number(raw.soft_threshold_ratio);
+  const soft_threshold_ratio = Number.isFinite(rawSoft) && rawSoft > 0 && rawSoft < 1 ? rawSoft : 0.8;
+  return { budget_usd, budget_tokens, soft_threshold_ratio };
 }
 
 export function normalizeApprovalPolicy(value) {
@@ -971,6 +997,11 @@ const settingRules = {
       && Object.entries(value).every(([k, v]) => RUNNER_IDS.includes(k) && cleanText(v)),
   },
   limits: { consult_timeout_sec: (value) => value === null || (Number.isFinite(value) && value >= 0) },
+  workflow: {
+    budget_usd: (value) => value === null || (Number.isFinite(value) && value > 0),
+    budget_tokens: (value) => value === null || (Number.isSafeInteger(value) && value > 0),
+    soft_threshold_ratio: (value) => value === null || (Number.isFinite(value) && value > 0 && value < 1),
+  },
   ui: { language: (value) => UI_LANGUAGES.includes(value) },
 };
 

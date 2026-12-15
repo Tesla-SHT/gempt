@@ -656,7 +656,7 @@ export async function dispatchRun(args, {
           access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: getWorkSplit(preCfg),
           allowUpgrade: !legacyNative, explicitSessionId: resume, explicitFresh: Boolean(args.fresh),
           explicitTier: args.tier || undefined, explicitModel: args.model || undefined,
-          explicitEffort: args.reasoning_effort || undefined,
+          explicitEffort: args.reasoning_effort || undefined, budgetPressure: Boolean(args.budget_pressure),
           fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
           target, candidates, priorsBySession, cfg: preCfg, sessionsDir: sessions,
         });

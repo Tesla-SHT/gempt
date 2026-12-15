@@ -322,7 +322,11 @@ export function createWorktreeHandlers(deps) {
         }
       }
 
-      const result = deps.applyShareWorktree(target.worktree, target.source, {
+      const result = await deps.applyShareWorktree(target.worktree, target.source, {
+        source_kind: 'http_apply', run_id: id, host_conversation_id: target.run.host_conversation_id,
+        sessionsDir: deps.sessionsDir, configPath: deps.configPath || target.run.config_path,
+        owned_paths: target.run.owned_paths ?? body.owned_paths,
+        approval_policy: body.approval_policy, require_approval: body.require_approval === true,
         checkOnly: body?.check === true,
         includeUntracked,
         threeWay,
@@ -344,7 +348,8 @@ export function createWorktreeHandlers(deps) {
       };
     } catch (error) {
       const conflict = /conflict|could not be applied|untracked file|already exists/i.test(error.message);
-      return errorResult(error.status || (conflict ? 409 : 500), error.code || (conflict ? 'apply_conflict' : 'apply_failed'), error.message, id);
+      return errorResult(error.status || (conflict ? 409 : 500), error.code || (conflict ? 'apply_conflict' : 'apply_failed'), error.message, id,
+        error.receipt_id ? { receipt_id: error.receipt_id, publish_receipt: error.publish_receipt } : null);
     }
   }
 
@@ -379,9 +384,9 @@ export function createWorktreeHandlers(deps) {
   return { diff, apply, discard };
 }
 
-export async function loadWorktreeHandlers({ sessionsDir, env = process.env, root, workspaceRoots, workspaceScope } = /** @type {Record<string, any>} */ ({})) {
+export async function loadWorktreeHandlers({ sessionsDir, configPath, env = process.env, root, workspaceRoots, workspaceScope } = /** @type {Record<string, any>} */ ({})) {
   const [{ readRun }, worktrees] = await Promise.all([
     import('../../core/runs.mjs'), import('../../core/worktrees.mjs'),
   ]);
-  return createWorktreeHandlers({ readRun, sessionsDir, env, root, workspaceRoots, workspaceScope, ...worktrees });
+  return createWorktreeHandlers({ readRun, sessionsDir, configPath, env, root, workspaceRoots, workspaceScope, ...worktrees });
 }

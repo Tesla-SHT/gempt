@@ -632,7 +632,7 @@ test('approval_policy config option and approval-gate classify, gate, approve_on
   assert.equal(readRun(runId, sessionsDir).pending_approval, null);
   assert.equal(readRun(runId, sessionsDir).state, 'running');
 
-  // 2) allow_pattern persists allowlist for session/workspace
+  // 2) allow_pattern does NOT persist destructive/high-risk rules, but persists safe strict-mode commands
   const p2 = createPendingApproval(runId, { kind: 'command', command: 'git reset --hard HEAD' }, { sessionsDir });
   const resAllow = resolvePendingApproval(runId, {
     approval_id: p2.id,
@@ -640,11 +640,26 @@ test('approval_policy config option and approval-gate classify, gate, approve_on
     pattern: 'git reset --hard *',
   }, { sessionsDir });
   assert.equal(resAllow.ok, true);
-  assert.equal(resAllow.pattern, 'git reset --hard *');
-  const allowlist = readApprovalAllowlist({ sessionsDir, sessionId: 'exec-apr-1', cwd: root });
-  assert.ok(allowlist.some((entry) => entry.pattern === 'git reset --hard *'));
+  assert.equal(resAllow.allowlist_entry, undefined);
+  const destructiveAllowlist = readApprovalAllowlist({ sessionsDir, sessionId: 'exec-apr-1', cwd: root });
+  assert.equal(destructiveAllowlist.some((entry) => entry.pattern === 'git reset --hard *'), false);
   assert.equal(
-    evaluateApproval({ policy: 'gate_destructive', operation: { kind: 'command', command: 'git reset --hard origin/main' }, allowlist }).action,
+    evaluateApproval({ policy: 'gate_destructive', operation: { kind: 'command', command: 'git reset --hard origin/main' }, allowlist: destructiveAllowlist }).action,
+    'require_approval',
+  );
+
+  const p2Safe = createPendingApproval(runId, { kind: 'command', command: 'npm test', cwd: root }, { sessionsDir });
+  const resAllowSafe = resolvePendingApproval(runId, {
+    approval_id: p2Safe.id,
+    decision: 'allow_pattern',
+    pattern: 'npm test',
+  }, { sessionsDir });
+  assert.equal(resAllowSafe.ok, true);
+  assert.ok(resAllowSafe.allowlist_entry);
+  const safeAllowlist = readApprovalAllowlist({ sessionsDir, sessionId: 'exec-apr-1', cwd: root });
+  assert.ok(safeAllowlist.some((entry) => entry.pattern === 'npm test'));
+  assert.equal(
+    evaluateApproval({ policy: 'strict', operation: { kind: 'command', command: 'npm test', cwd: root, sessionId: 'exec-apr-1' }, allowlist: safeAllowlist }).action,
     'allow',
   );
 

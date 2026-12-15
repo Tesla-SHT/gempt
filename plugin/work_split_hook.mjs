@@ -6,7 +6,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path
 const runtime = existsSync(new URL('./runtime/core/host-context.mjs', import.meta.url)) ? './runtime/' : '../';
 const [
   { WORKLOAD },
-  { cleanupHookState, gitDirectoryCommand, metadataSegment },
+  { cleanupHookState, gitDirectoryCommand, metadataSegment, stripDiagnosticRedirects },
   { bindToolCwd, readDispatchContext, readHostContext, updateHostContext },
   { atomicJson, isValidSessionId, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir, sessionPolicyHost },
@@ -223,7 +223,7 @@ export function splitShellSegments(command) {
   return segments;
 }
 
-const nonEngineeringCmdRe = /^(?:(?:sudo|env|nohup)\s+)*(?:google-chrome(?:-stable)?|chromium(?:-browser)?|chrome|westlake|xdg-open|open|systemctl\s+--user)\b/i;
+const nonEngineeringCmdRe = /^(?:(?:sudo|nohup)\s+)*(?:google-chrome(?:-stable)?|chromium(?:-browser)?|chrome|westlake|xdg-open|open)(?=\s|$)/i;
 
 function isConfiguredNonCodeDir(dir, cfg) {
   const list = cfg?.routing_policy?.non_code_workspaces;
@@ -272,15 +272,59 @@ function isDefinitelyNonCodeWorkspace(roots, cwd, cfg) {
   return sawDocArtifact;
 }
 
-function isNonEngineeringCommand(segments, exempt, readCwd) {
-  if (!segments?.length) return false;
-  return segments.every((segment) => {
-    const clean = String(segment || '').trim();
-    if (!clean) return true;
-    if (metadataSegment(clean, readCwd) || gemptCommand(clean) || externalReadSegment(clean, exempt)) return true;
-    if (nonEngineeringCmdRe.test(clean)) return true;
-    return false;
-  });
+const curlOutputFlagsRe = /^--(?:output|output-document|upload-file|remote-name|remote-name-all|dump-header|cookie-jar)(?:=|$)/;
+const curlShortOutputFlagsRe = /^-[^-]*[oOTDc]/;
+const antigravityEnvVarRe = /\$(?:ANTIGRAVITY_(?:LS_ADDRESS|CSRF_TOKEN)\b|\{ANTIGRAVITY_(?:LS_ADDRESS|CSRF_TOKEN)\})/;
+
+function isExemptMaintenancePath(rawToken, target, exempt) {
+  if (!target || /^['"]~\//.test(rawToken)) return false;
+  if (!isAbsolute(target) && !target.startsWith('~/')) return false;
+  const resolved = target.startsWith('~/') ? resolvePath(target) : target;
+  return typeof exempt === 'function' && exempt(resolved);
+}
+
+function isNonEngineeringCommand(segment, exempt) {
+  const clean = stripDiagnosticRedirects(segment);
+  if (/[`<>()]|\$[\[{]|\$\(/.test(clean.replace(/\$\{ANTIGRAVITY_(?:LS_ADDRESS|CSRF_TOKEN)\}/g, ''))) return false;
+  if (/^env(?:\s|$)/.test(clean)) return /^env(?:\s+-0)?$/.test(clean);
+  if (/^(?:true|false|:|echo|printf|du|df|pwd|whoami|id|uname|which|printenv|command\s+-v)(?:\s|$)/.test(clean)) return true;
+  if (/^date(?:\s|$)/.test(clean)) return /^date(?:\s+(?:-[uIR]+|--utc|--iso-8601(?:=\w+)?|\+.*))*$/.test(clean);
+  if (/^crontab\s+-l$|^systemctl\s+--user\s+(?:status|list-timers|list-units|cat|is-active)(?:\s|$)/.test(clean)) return true;
+  if (/^journalctl\s+--user(?:\s|$)/.test(clean)) {
+    return clean.split(/\s+/).slice(2).every(arg => !arg.startsWith('-')
+      || /^(?:-[unfbrxeoqak]+\d*|--(?:no-pager|no-hostname|user-unit|unit|since|until|lines|output|boot|follow|reverse|grep|priority|list-boots|disk-usage)(?:=.+)?)$/.test(arg));
+  }
+  if (nonEngineeringCmdRe.test(clean)) return true;
+  const rawWords = clean.match(/"[^"]*"|'[^']*'|[^\s"']+/g) || [];
+  const activeRawWords = [];
+  for (const word of rawWords) {
+    if (word.startsWith('#')) break;
+    activeRawWords.push(word);
+  }
+  if (!activeRawWords.length) return false;
+  const words = activeRawWords.map((word) => word.replace(/^(['"])(.*)\1$/, '$2'));
+  const [first, second] = words;
+  if (first === 'agentctl' && !/[/\\]/.test(first)) return true;
+  if (/^(?:agentctl|prune-agent-sessions\.py)$/.test(basename(first)) && isExemptMaintenancePath(activeRawWords[0], first, exempt)) {
+    return true;
+  }
+  const isBarePython = !/[/\\]/.test(first) && /^python3?(?:\.exe)?$/i.test(first);
+  const isExemptPython = /^python3?(?:\.exe)?$/i.test(basename(first)) && isExemptMaintenancePath(activeRawWords[0], first, exempt);
+  if ((isBarePython || isExemptPython) && second
+      && /^(?:agentctl|prune-agent-sessions\.py)$/.test(basename(second))
+      && isExemptMaintenancePath(activeRawWords[1], second, exempt)) {
+    return true;
+  }
+  if (!/[/\\]/.test(first) && /^(?:curl|wget)(?:\.exe)?$/i.test(first)) {
+    if (!activeRawWords.slice(1).some((word) => antigravityEnvVarRe.test(word))) return false;
+    let checkingFlags = true;
+    for (const arg of words.slice(1)) {
+      if (checkingFlags && arg === '--') { checkingFlags = false; continue; }
+      if (checkingFlags && (curlOutputFlagsRe.test(arg) || curlShortOutputFlagsRe.test(arg))) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function gemptCliDispatch(command) {
@@ -434,15 +478,18 @@ function exemptWorkspacePath(target, roots, cwd) {
 }
 
 function externalReadSegment(segment, outside) {
+  segment = stripDiagnosticRedirects(segment);
   // Exempt only statically identifiable operands. Expansions, redirections,
   // and options with unknown operands keep the normal exploration gate.
   if (/[`$(){}<>]/.test(segment)) return false;
   const words = segment.match(/"[^"]*"|'[^']*'|[^\s"']+/g);
   if (!words?.length || words.some((word) => word.includes('\\') && process.platform !== 'win32')) return false;
+  if (words.some(word => /^['"]~\//.test(word))) return false;
+  const resolveExternalTarget = (target) => target.startsWith('~/') ? resolvePath(target) : target;
   const [verb, ...args] = words.map((word) => word.replace(/^(['"])(.*)\1$/, '$2'));
   if (/^find(?:\.exe)?$/i.test(verb)) {
     const [root, ...predicates] = args;
-    if (!root || root.startsWith('-') || /[*?]/.test(root) || !outside(root)) return false;
+    if (!root || root.startsWith('-') || /[*?]/.test(root) || !outside(resolveExternalTarget(root))) return false;
     for (let index = 0; index < predicates.length; index++) {
       const op = predicates[index];
       if (op === '-print' || op === '-print0') continue;
@@ -454,7 +501,7 @@ function externalReadSegment(segment, outside) {
   if (/^sed(?:\.exe)?$/i.test(verb)) {
     const [quiet, script, ...paths] = args;
     return quiet === '-n' && /^\d+(?:,\d+)?p$/.test(script)
-      && paths.length > 0 && paths.every((path) => !path.startsWith('-') && outside(path));
+      && paths.length > 0 && paths.every((path) => !path.startsWith('-') && outside(resolveExternalTarget(path)));
   }
   const read = /^(?:cat|head|tail|wc|Get-Content|gc|type)(?:\.exe)?$/i.test(verb);
   const rgFiles = /^(?:rg|ripgrep)(?:\.exe)?$/i.test(verb) && args.includes('--files');
@@ -482,7 +529,7 @@ function externalReadSegment(segment, outside) {
   }
   if (search) paths.shift(); // The first operand is the pattern.
   if (listing && !paths.length) return outside('.');
-  return paths.length > 0 && paths.every((path) => path !== '-' && outside(path));
+  return paths.length > 0 && paths.every((path) => path !== '-' && outside(path.startsWith('~/') ? resolvePath(path) : path));
 }
 
 const reviewRoute = 'For 1–5 known files use synchronous gpt_ask(file_paths). Use gpt_run(access="inspect", workspace="inherit") only for purely read-only reviews or audits where no edits or test runs are expected, including large repos, call chains across >2–3 files, long logs or ledgers. Request compact findings with file:line references.';
@@ -986,7 +1033,7 @@ export async function handle(payload) {
     }
     if (name !== 'run_command' && targets.length && targets.every(exempt)) return allow;
     const cwd = readCwd || (targets[0] && dirname(targets[0])) || '.';
-    const writes = write ? targets : strictShell ? [] : segments.flatMap(shellWriteTargets);
+    const writes = write ? targets : segments.flatMap(shellWriteTargets);
     const gatedWrite = writes.find(path => !exempt(path) && (quotas.workspace_writes === 0 || (quotas.source_writes === 0 && sourceWrite(path, input))));
     if (gatedWrite || (write && !targets.length && quotas.workspace_writes === 0)) {
       const problem = await runnerProblem(family, cfg).catch(() => null);
@@ -998,10 +1045,8 @@ export async function handle(payload) {
     // Domain-aware relaxation: do not hijack non-code everyday/admin workspaces (e.g. course selection, PDFs, browser ops)
     // under balanced/copilot modes unless touching source files, while retaining the 32 KiB direct-read cap.
     const hasSourceTarget = targets.some((target) => sourceWrite(target, input));
-    const nonEngineeringAllow = ['balanced', 'copilot'].includes(ordinary) && !hasSourceTarget && (
-      isDefinitelyNonCodeWorkspace(roots, cwd, cfg)
-      || (name === 'run_command' && !writes.length && isNonEngineeringCommand(segments, exempt, readCwd))
-    );
+    const localMode = !strictShell && ['balanced', 'copilot'].includes(ordinary);
+    const nonEngineeringAllow = localMode && !hasSourceTarget && isDefinitelyNonCodeWorkspace(roots, cwd, cfg);
     if (nonEngineeringAllow && !['read_file', 'view_file'].includes(name)) return allow;
     let readBytes = 0;
     if (ordinary === 'balanced' && ['read_file', 'view_file'].includes(name)) {
@@ -1016,7 +1061,9 @@ export async function handle(payload) {
     const charges = { explore_count: Number(readTools.has(name)), cmd_count: Number(checked === null) };
     for (const segment of checked || []) {
       if (metadataSegment(segment, readCwd) || gemptCommand(segment) || (!strictShell && externalReadSegment(segment, exempt))) continue;
-      charges[readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count']++;
+      if (localMode && !writes.length && isNonEngineeringCommand(segment, exempt)) continue;
+      const counter = readCommand.test(gitDirectoryCommand(segment)) ? 'explore_count' : 'cmd_count';
+      charges[counter] = strictShell ? charges[counter] + 1 : 1;
     }
     if (!charges.explore_count && !charges.cmd_count) return allow;
     const recent = recentFailures(getRunSnapshot, { conversationId });

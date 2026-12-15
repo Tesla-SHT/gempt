@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { normalizeApprovalPolicy, resolveSessionsDir } from './config.mjs';
-import { readRun } from './runs.mjs';
-import { runDirectory, updateRunState } from './runs-io.mjs';
+import { runDirectory, TERMINAL_STATES, updateRunState } from './runs-io.mjs';
 import { atomicJson, resolvePath, withLockSync, withinPath } from './state.mjs';
 
 export const VALID_APPROVAL_DECISIONS = Object.freeze(['approve_once', 'allow_pattern', 'deny']);
@@ -87,10 +86,11 @@ function matchesOwnedPath(relPath, patterns) {
 
 function normalizeCandidatePaths(operation) {
   const list = [];
-  if (typeof operation?.path === 'string' && operation.path.trim()) list.push(operation.path.trim());
-  if (Array.isArray(operation?.paths)) {
-    for (const item of operation.paths) {
-      if (typeof item === 'string' && item.trim()) list.push(item.trim());
+  if (typeof operation?.path === 'string' && operation.path) list.push(operation.path);
+  for (const collection of [operation?.paths, operation?.files]) {
+    if (!Array.isArray(collection)) continue;
+    for (const item of collection) {
+      if (typeof item === 'string' && item) list.push(item);
     }
   }
   return [...new Set(list)];
@@ -127,7 +127,8 @@ function deriveSuggestedPattern(operation, matchedRules) {
  */
 export function classifyOperation(operation = /** @type {Record<string, any>} */ ({})) {
   const kind = String(operation?.kind || (operation?.command ? 'command' : operation?.path || operation?.paths?.length ? 'file_write' : 'operation')).trim();
-  const command = typeof operation?.command === 'string' ? operation.command.trim() : '';
+  const command = Array.isArray(operation.command) ? operation.command.join(' ')
+    : typeof operation.command === 'string' ? operation.command.trim() : '';
   const candidatePaths = normalizeCandidatePaths(operation);
   const primaryPath = candidatePaths[0] || '';
   const ownedPaths = Array.isArray(operation?.ownedPaths ?? operation?.owned_paths)
@@ -155,6 +156,13 @@ export function classifyOperation(operation = /** @type {Record<string, any>} */
         if (!reasons.includes(rule.summary)) reasons.push(rule.summary);
       }
     }
+  }
+
+  if (operation.destructive || (kind === 'publish' && operation.verify_cmd)) {
+    destructive = true;
+    raiseRisk('high');
+    matchedRules.push(kind === 'publish' ? 'publish_risk' : 'destructive_change');
+    reasons.push(operation.verify_cmd ? 'Runs a host verification command' : 'Deletes or replaces files');
   }
 
   if (ownedPaths.length && candidatePaths.length) {
@@ -201,44 +209,21 @@ export function classifyOperation(operation = /** @type {Record<string, any>} */
     matchedRules,
     command,
     path: primaryPath,
+    paths: candidatePaths,
+    signature: command || candidatePaths.length ? JSON.stringify([kind, operation.command || '', command ? operation.cwd : null,
+      [...new Set(candidatePaths.map((path) => resolve(operation.cwd || '.', path)))].sort()]) : null,
     suggestedPattern: deriveSuggestedPattern(operation, matchedRules),
     summary,
   };
 }
 
-function patternMatchesTarget(pattern, target) {
-  const cleanPattern = String(pattern || '').trim();
-  const cleanTarget = String(target || '').trim();
-  if (!cleanPattern || !cleanTarget) return false;
-  if (cleanPattern === '*' || cleanPattern === cleanTarget) return true;
-  if (cleanPattern.includes('*') || cleanPattern.includes('?')) {
-    const escaped = cleanPattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replaceAll('*', '.*')
-      .replaceAll('?', '.');
-    return new RegExp(`^${escaped}$`, 'i').test(cleanTarget);
-  }
-  return cleanTarget === cleanPattern || cleanTarget.startsWith(cleanPattern + ' ') || cleanTarget.startsWith(cleanPattern + '/');
-}
+export { classifyOperation as classifyOperationRisk };
 
 export function matchesAllowlist(operation, allowlist = [], classification = null) {
   if (!Array.isArray(allowlist) || !allowlist.length) return null;
   const cls = classification || classifyOperation(operation);
-  const command = cls.command;
-  const targetPath = normalizeSlash(cls.path);
-  for (const entry of allowlist) {
-    const pattern = typeof entry === 'string' ? entry.trim() : String(entry?.pattern || '').trim();
-    if (!pattern) continue;
-    if (pattern.startsWith('rule:')) {
-      const ruleName = pattern.slice(5).trim();
-      if (ruleName && cls.matchedRules.includes(ruleName)) return entry;
-      continue;
-    }
-    if (command && patternMatchesTarget(pattern, command)) return entry;
-    if (targetPath && patternMatchesTarget(normalizeSlash(pattern), targetPath)) return entry;
-    if (cls.kind && pattern === `kind:${cls.kind}`) return entry;
-  }
-  return null;
+  if (cls.kind === 'publish' || cls.destructive || cls.outOfScope || cls.escalation || !cls.signature) return null;
+  return allowlist.find((entry) => entry?.signature === cls.signature && inScope(entry, operation)) || null;
 }
 
 /**
@@ -285,15 +270,9 @@ function readAllowlistStore(filePath) {
   }
 }
 
-function sameWorkspace(a, b) {
-  if (!a || !b) return false;
-  try {
-    const ra = resolvePath(a);
-    const rb = resolvePath(b);
-    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-  } catch {
-    return a === b;
-  }
+function inScope(entry, { sessionId, cwd }) {
+  if (entry.scope === 'session') return typeof sessionId === 'string' && Boolean(sessionId.trim()) && entry.session_id === sessionId;
+  return ['workspace', 'cwd'].includes(entry.scope) && Boolean(entry.cwd && entry.cwd === cwd);
 }
 
 export function readApprovalAllowlist({ sessionsDir, sessionId = null, cwd = null } = /** @type {Record<string, any>} */ ({})) {
@@ -302,11 +281,7 @@ export function readApprovalAllowlist({ sessionsDir, sessionId = null, cwd = nul
   const entries = readAllowlistStore(file);
   return entries.filter((entry) => {
     if (!entry || typeof entry.pattern !== 'string' || !entry.pattern.trim()) return false;
-    if (entry.scope === 'global') return true;
-    if (entry.session_id && sessionId && entry.session_id === sessionId) return true;
-    if (entry.cwd && cwd && sameWorkspace(entry.cwd, cwd)) return true;
-    if (!entry.session_id && !entry.cwd) return true;
-    return false;
+    return inScope(entry, { sessionId, cwd });
   });
 }
 
@@ -316,26 +291,28 @@ export function addApprovalAllowlistEntry({
   cwd = null,
   pattern,
   kind = null,
+  signature = null,
+  operation = null,
   scope = 'session',
 } = /** @type {Record<string, any>} */ ({})) {
   const cleanPattern = typeof pattern === 'string' ? pattern.trim() : '';
   if (!cleanPattern) throw Object.assign(new Error('Approval allowlist pattern must be a non-empty string.'), { status: 400 });
+  if (!inScope({ scope, session_id: sessionId, cwd }, { sessionId, cwd })) return null;
+  signature ??= operation ? classifyOperation(operation).signature : null;
   const file = allowlistFilePath(sessionsDir);
   mkdirSync(join(resolveSessionsDir(sessionsDir), 'approvals'), { recursive: true });
   return withLockSync(`${file}.lock`, () => {
     const entries = readAllowlistStore(file);
-    const normalizedCwd = cwd ? resolvePath(cwd) : null;
     const existing = entries.find((entry) => entry.pattern === cleanPattern
-      && (entry.session_id || null) === (sessionId || null)
-      && sameWorkspace(entry.cwd || '', normalizedCwd || ''));
+      && entry.scope === scope && entry.signature === signature && inScope(entry, { sessionId, cwd }));
     if (existing) return existing;
     const record = {
       id: `allow_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
       pattern: cleanPattern,
       ...(kind ? { kind } : {}),
-      scope: scope || (sessionId ? 'session' : 'workspace'),
+      scope, signature,
       ...(sessionId ? { session_id: sessionId } : {}),
-      ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
+      ...(cwd ? { cwd } : {}),
       created_at: new Date().toISOString(),
     };
     entries.push(record);
@@ -356,40 +333,45 @@ export function readApprovalDecision(runDir, approvalId) {
   const file = approvalDecisionPath(runDir, approvalId);
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (parsed && typeof parsed === 'object' && VALID_APPROVAL_DECISIONS.includes(parsed.decision)) {
+    if (parsed?.id === approvalId && VALID_APPROVAL_DECISIONS.includes(parsed.decision)) {
       return parsed;
     }
   } catch { /* Not yet decided. */ }
   return null;
 }
 
-export function createPendingApproval(runId, operation, { sessionsDir, classification = null } = /** @type {Record<string, any>} */ ({})) {
-  const cls = classification || classifyOperation(operation);
-  const now = new Date().toISOString();
-  const pending = {
+export function pendingApprovalRecord(operation, cls = classifyOperation(operation)) {
+  return {
     id: `apr_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
     kind: cls.kind,
     summary: cls.summary,
     command: cls.command || null,
     path: cls.path || null,
+    ...(cls.kind !== 'publish' ? { paths: cls.paths, signature: cls.signature } : {}),
+    ...(cls.kind === 'publish' ? { receipt_id: operation.receipt_id, patch_sha256: operation.patch_sha256,
+      base_head_before: operation.base_head_before, files: operation.files, verify_cmd: operation.verify_cmd,
+      target_cwd: operation.target_cwd, export_branch: operation.export_branch } : {}),
     risk: cls.risk,
     reasons: cls.reasons,
     suggested_pattern: cls.suggestedPattern,
-    created_at: now,
+    created_at: new Date().toISOString(),
   };
+}
+
+export function createPendingApproval(runId, operation, { sessionsDir, classification = null } = /** @type {Record<string, any>} */ ({})) {
+  const pending = pendingApprovalRecord(operation, classification || classifyOperation(operation));
+  const now = pending.created_at;
   const dir = runDirectory(runId, sessionsDir);
   const stateFile = join(dir, 'state.json');
-  updateRunState(stateFile, (latest) => ({
-    ...latest,
-    state: 'waiting_approval',
-    pending_approval: pending,
-    waiting_since: now,
-    progress: {
-      ...(latest.progress && typeof latest.progress === 'object' ? latest.progress : {}),
-      phase: 'waiting_approval',
-      updated_at: now,
-    },
-  }), { sessionsDir });
+  updateRunState(stateFile, (latest) => {
+    if (latest.pending_approval || TERMINAL_STATES.has(latest.state)) {
+      throw Object.assign(new Error('Approval already pending or run finished.'), { status: 409 });
+    }
+    return {
+      ...latest, state: 'waiting_approval', pending_approval: pending, waiting_since: now,
+      progress: { ...latest.progress, phase: 'waiting_approval', updated_at: now },
+    };
+  }, { sessionsDir });
   return pending;
 }
 
@@ -398,6 +380,7 @@ export function resolvePendingApproval(runId, {
   decision,
   pattern,
   feedback,
+  scope = 'session',
 } = /** @type {Record<string, any>} */ ({}), { sessionsDir } = /** @type {Record<string, any>} */ ({})) {
   if (!VALID_APPROVAL_DECISIONS.includes(decision)) {
     throw Object.assign(
@@ -405,12 +388,23 @@ export function resolvePendingApproval(runId, {
       { status: 400 },
     );
   }
-  const record = readRun(runId, sessionsDir);
+  const dir = runDirectory(runId, sessionsDir);
+  let result;
+  updateRunState(join(dir, 'state.json'), (record) => {
+    if (record.run_id !== runId) throw Object.assign(new Error('Run ID mismatch.'), { status: 409 });
+    result = settleApproval(record, dir, { approval_id, decision, pattern, feedback, sessionsDir, scope });
+    return record;
+  }, { sessionsDir });
+  return result;
+}
+
+function settleApproval(record, dir, { approval_id, decision, pattern, feedback, sessionsDir, scope }) {
+  const runId = record.run_id;
   const pending = record.pending_approval;
-  if (!pending || typeof pending !== 'object' || !pending.id) {
+  if (record.state !== 'waiting_approval' || !pending?.id || existsSync(approvalDecisionPath(dir, pending.id))) {
     throw Object.assign(new Error('Run has no pending approval request.'), { status: 409 });
   }
-  if (approval_id && approval_id !== pending.id) {
+  if (approval_id !== pending.id) {
     throw Object.assign(new Error(`Pending approval ID mismatch (expected '${pending.id}').`), { status: 409 });
   }
 
@@ -422,14 +416,16 @@ export function resolvePendingApproval(runId, {
   }
 
   let allowEntry = null;
-  if (decision === 'allow_pattern') {
+  const allowlistBlocked = pending.kind === 'publish' || ['high', 'critical'].includes(pending.risk);
+  if (decision === 'allow_pattern' && !allowlistBlocked) {
     allowEntry = addApprovalAllowlistEntry({
       sessionsDir,
       sessionId: record.session_id || null,
-      cwd: record.source_cwd || record.cwd || null,
+      cwd: record.cwd || null,
       pattern: effectivePattern,
       kind: pending.kind,
-      scope: 'session',
+      signature: pending.signature,
+      scope,
     });
   }
 
@@ -444,27 +440,14 @@ export function resolvePendingApproval(runId, {
     decided_at: decidedAt,
   };
 
-  const dir = runDirectory(runId, sessionsDir);
   atomicJson(approvalDecisionPath(dir, pending.id), decisionRecord);
-
-  const stateFile = join(dir, 'state.json');
-  updateRunState(stateFile, (latest) => {
-    const history = Array.isArray(latest.approval_history) ? latest.approval_history.slice(-49) : [];
-    history.push({ ...decisionRecord, summary: pending.summary, kind: pending.kind, risk: pending.risk });
-    return {
-      ...latest,
-      state: latest.state === 'waiting_approval' ? 'running' : latest.state,
-      pending_approval: null,
-      waiting_since: null,
-      last_approval_decision: decisionRecord,
-      approval_history: history,
-      progress: {
-        ...(latest.progress && typeof latest.progress === 'object' ? latest.progress : {}),
-        phase: latest.state === 'waiting_approval' ? 'running' : (latest.progress?.phase ?? latest.state),
-        updated_at: decidedAt,
-      },
-    };
-  }, { sessionsDir });
+  const history = Array.isArray(record.approval_history) ? record.approval_history.slice(-49) : [];
+  history.push({ ...decisionRecord, summary: pending.summary, kind: pending.kind, risk: pending.risk });
+  Object.assign(record, {
+    state: 'running', pending_approval: null, waiting_since: null,
+    last_approval_decision: decisionRecord, approval_history: history,
+    progress: { ...record.progress, phase: 'running', updated_at: decidedAt },
+  });
 
   return {
     ok: true,

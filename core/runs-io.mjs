@@ -353,7 +353,7 @@ export function compactRunReceipt(record, stall) {
     receipt.unlock_hint = `gpt_ctl(action="interrupt", run_id="${record.run_id}")`;
   }
   for (const key of ['run_id', 'session_id', 'state', 'cli', 'model', 'tier', 'sandbox', 'cwd', 'worktree_path',
-    'elapsed_sec', 'created_at', 'finished_at', 'waiting_since']) {
+    'effective_isolation', 'isolation_warning', 'elapsed_sec', 'created_at', 'finished_at', 'waiting_since']) {
     const value = record[key] ?? result[key];
     if (value != null && value !== '' && !(key === 'waiting_since' && receipt.finished_at)) {
       receipt[key] = typeof value === 'string' ? fitString(value, 384) : value;
@@ -383,8 +383,17 @@ export function compactRunReceipt(record, stall) {
   if (Number.isInteger(failedCount) && failedCount > failures.length) receipt.failed_command_count = failedCount;
   if (record.verify_status) receipt.verify_status = fitString(String(record.verify_status), 32);
   if (Number.isInteger(record.verify_attempts) && record.verify_attempts > 0) receipt.verify_attempts = record.verify_attempts;
+  if (record.early_stop === true) receipt.early_stop = true;
+  if (record.early_stop_reason) receipt.early_stop_reason = fitString(String(record.early_stop_reason), 64);
+  if (record.verify_failure_fingerprint) receipt.verify_failure_fingerprint = fitString(String(record.verify_failure_fingerprint), 64);
   if (record.error_reason) receipt.error_reason = fitString(String(record.error_reason), 64);
   if (record.failure_stage) receipt.failure_stage = fitString(String(record.failure_stage), 64);
+  const budgetSummary = record.budget_summary || result.budget_summary;
+  if (budgetSummary && typeof budgetSummary === 'object') receipt.budget_summary = budgetSummary;
+  if (record.handoff_packet && typeof record.handoff_packet === 'object') {
+    receipt.handoff_packet_id = fitString(String(record.handoff_packet.id || ''), 64);
+    if (record.handoff_packet_path) receipt.handoff_packet_path = fitString(String(record.handoff_packet_path), 384);
+  }
   const hostVerification = record.verification && typeof record.verification === 'object' ? record.verification : null;
   const verification = hostVerification || result.verification;
   if (verification) {

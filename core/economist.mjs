@@ -600,6 +600,7 @@ function selectCheaperFreshCandidate({
   warmPriorTokens = 0,
   classifierHint,
   sharedBreaker,
+  budgetPressure = false,
 }) {
   const modelProfiles = cfg?.routing_policy?.model_effort_profiles;
   const taskEffort = classifyTaskEffort({
@@ -614,7 +615,8 @@ function selectCheaperFreshCandidate({
     modelProfiles,
   });
 
-  const lowComplexity = classifierHint?.complexity === 'low'
+  const lowComplexity = budgetPressure
+    || classifierHint?.complexity === 'low'
     || (classifierHint?.complexity !== 'high' && (
       String(access || '').trim().toLowerCase() === 'inspect'
       || taskEffort.score <= 2
@@ -665,7 +667,7 @@ function selectCheaperFreshCandidate({
     candidateModels.push(clean);
   }
 
-  const desiredEffort = (taskEffort.score <= 0 || String(access || '').toLowerCase() === 'inspect' || classifierHint?.complexity === 'low')
+  const desiredEffort = (budgetPressure || taskEffort.score <= 0 || String(access || '').toLowerCase() === 'inspect' || classifierHint?.complexity === 'low')
     ? 'low'
     : 'medium';
 
@@ -694,7 +696,9 @@ function selectCheaperFreshCandidate({
         cost,
         baselineCost,
         downgraded: candModel !== baseModel || candEffort !== baseEffort,
-        reason: candModel !== baseModel ? 'fresh_cheaper_model_and_effort' : 'fresh_lower_effort',
+        reason: budgetPressure
+          ? (candModel !== baseModel ? 'budget_pressure_cheaper_model_and_effort' : 'budget_pressure_lower_effort')
+          : (candModel !== baseModel ? 'fresh_cheaper_model_and_effort' : 'fresh_lower_effort'),
       };
     }
   }
@@ -871,7 +875,9 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     hasWarmCard = false,
     sharedBreaker = null,
     classifierHint = null,
+    budgetPressure = false,
   } = input;
+  const underBudgetPressure = Boolean(budgetPressure || input.budget_pressure);
 
   const ecoCfg = getEconomistConfig(cfg);
   const warmTtlMs = ecoCfg.warm_ttl_sec * 1000;
@@ -1175,7 +1181,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   const freshEval = allowTuning
     ? selectCheaperFreshCandidate({
         baseModel: freshBaseModel, baseEffort: freshBaseEffort, baseTier: freshBaseTier, target, cfg, goal, context, constraints, access,
-        fileCount, deltaNew, hasWarmCard, warmPriorTokens, classifierHint, sharedBreaker,
+        fileCount, deltaNew, hasWarmCard, warmPriorTokens, classifierHint, sharedBreaker, budgetPressure: underBudgetPressure,
       })
     : (() => {
         const cmFresh = modelUnitCost(freshBaseModel);

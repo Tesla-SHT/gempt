@@ -5,6 +5,17 @@ import { openDatabaseSync } from './sqlite.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 
 const SCHEMA_VERSION = 4;
+const PUBLISH_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS publish_receipts (
+  receipt_id TEXT PRIMARY KEY, source_kind TEXT NOT NULL, run_id TEXT, workflow_id TEXT, swarm_id TEXT, race_id TEXT,
+  worktree_path TEXT NOT NULL, target_cwd TEXT NOT NULL, base_head_before TEXT, target_head_after TEXT,
+  patch_sha256 TEXT NOT NULL, files_json TEXT NOT NULL, verify_cmd TEXT, approval_id TEXT, approval_run_id TEXT,
+  approval_policy TEXT NOT NULL, authorization TEXT, status TEXT NOT NULL, verify_ok INTEGER, verify_exit_code INTEGER,
+  verify_output_tail TEXT, rollback_confirmed INTEGER, rollback_error TEXT, conflict_cleaned INTEGER, cleanup_error TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publish_run ON publish_receipts(run_id, created_at);
+`;
 const RUN_ID_RE = /^[a-f0-9]{32}$/;
 const META_COLUMNS = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, CAST(ino AS REAL) AS ino, ctime_ms';
 const FULL_COLUMNS = `${META_COLUMNS}, state_json`;
@@ -190,6 +201,17 @@ export function runStoreEnabled() {
   return !disabled();
 }
 
+export function withPublishStoreSync(sessionsDir, operation) {
+  if (!disabled()) return withRunStoreSync(sessionsDir, operation, undefined, { retryOnReset: true });
+  const db = openDatabaseSync(resolveRunDbPath(sessionsDir));
+  try {
+    db.exec(PUBLISH_SCHEMA_SQL);
+    return operation(db);
+  } finally {
+    db.close();
+  }
+}
+
 function disposePooledEntry(dbPath, entry) {
   if (!entry) return;
   if (entry.timer) {
@@ -328,6 +350,7 @@ export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true 
         || !db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'")) {
       db.transaction(initialize);
     }
+    db.exec(PUBLISH_SCHEMA_SQL);
     return db;
   } catch (error) {
     db.close();

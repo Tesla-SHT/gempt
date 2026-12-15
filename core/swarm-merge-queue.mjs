@@ -51,6 +51,7 @@ function runVerifyCommand(cwd, cmd, { env = process.env, timeoutMs = 120_000 } =
     elapsed_ms: elapsedMs,
     stdout: trimDetail(stdout, 1000),
     stderr: trimDetail(stderr, 1000),
+    output_tail: [stdout, stderr].filter(Boolean).join('\n').slice(-4000),
     error: errorMessage,
   };
 }
@@ -86,6 +87,7 @@ export async function runSwarmMergeQueue({
   verifyTimeoutMs = 120_000,
   postToBoard = true,
   actor = 'integrator',
+  configPath, approval_policy, require_approval, owned_paths,
   env = process.env,
 } = /** @type {Record<string, any>} */ ({})) {
   const id = validateSwarmId(swarmId);
@@ -145,6 +147,8 @@ export async function runSwarmMergeQueue({
     let blockedCount = 0;
     let dryRunOkCount = 0;
     let conflictCount = 0;
+    let aborted = false;
+    let abortReason = null;
 
     for (const task of ordered) {
       const unmetDeps = (task.depends_on || []).filter((depId) => {
@@ -254,7 +258,6 @@ export async function runSwarmMergeQueue({
         continue;
       }
 
-      const checkpoint = createWorkspaceCheckpoint(targetCwd, { env, includeUntracked: true });
       const effectiveVerifyCmd = (typeof task.verify_cmd === 'string' && task.verify_cmd.trim())
         || (typeof verifyCmd === 'string' && verifyCmd.trim())
         || null;
@@ -264,26 +267,16 @@ export async function runSwarmMergeQueue({
       let verifyResult = null;
 
       try {
-        applyShareWorktree(wtPath, targetCwd, {
-          checkOnly: true,
-          threeWay,
-          includeUntracked,
-          env,
+        applyRes = await applyShareWorktree(wtPath, targetCwd, {
+          threeWay, includeUntracked, env, sessionsDir: resolvedSessionsDir, configPath,
+          source_kind: 'swarm_queue', swarm_id: id, run_id: task.worktree_run_id,
+          approval_policy, require_approval, owned_paths: task.owned_paths?.length ? task.owned_paths : owned_paths,
+          host_conversation_id: swarmRow?.host_conversation_id, verify_cmd: effectiveVerifyCmd,
+          checkpoint: () => createWorkspaceCheckpoint(targetCwd, { env, captureIndex: true }),
+          verify: (cmd) => runVerifyCommand(targetCwd, cmd, { env, timeoutMs: verifyTimeoutMs }),
+          rollback: (checkpoint) => rollbackWorkspaceCheckpoint(targetCwd, checkpoint.oid, { env, indexOid: checkpoint.index_oid }),
         });
-        applyRes = applyShareWorktree(wtPath, targetCwd, {
-          checkOnly: false,
-          threeWay,
-          includeUntracked,
-          env,
-        });
-
-        if (effectiveVerifyCmd) {
-          failureStage = 'verify';
-          verifyResult = runVerifyCommand(targetCwd, effectiveVerifyCmd, { env, timeoutMs: verifyTimeoutMs });
-          if (!verifyResult.ok) {
-            throw new Error(verifyResult.error || `Verification command failed: ${effectiveVerifyCmd}`);
-          }
-        }
+        verifyResult = applyRes.verify;
 
         const usedThreeWay = Boolean(applyRes && 'three_way' in applyRes && applyRes.three_way);
         const mergeNoteParts = [
@@ -306,7 +299,7 @@ export async function runSwarmMergeQueue({
             from: actor,
             kind: 'summary',
             text: `[merged] #${task.id} ${task.title} (${mergeNoteParts.join(', ')})`,
-            meta: { merge_queue: true, task_id: task.id, checkpoint_oid: checkpoint.oid },
+            meta: { merge_queue: true, task_id: task.id, checkpoint_oid: applyRes.checkpoint_oid },
           }, { db, skipRateLimit: true });
           boardSeq = msg.seq;
         }
@@ -318,19 +311,17 @@ export async function runSwarmMergeQueue({
           owner: task.owner,
           worktree_path: wtPath,
           outcome: 'merged',
-          checkpoint_oid: checkpoint.oid,
+          checkpoint_oid: applyRes.checkpoint_oid,
+          receipt_id: applyRes.receipt_id, publish_receipt: applyRes.publish_receipt,
           changed: Boolean(applyRes?.changed),
           three_way: usedThreeWay,
           verify: verifyResult,
           board_seq: boardSeq,
         });
       } catch (err) {
+        if (applyRes) throw Object.assign(err, { receipt_id: applyRes.receipt_id, publish_receipt: applyRes.publish_receipt });
+        if (err.verify) { failureStage = 'verify'; verifyResult = err.verify; }
         const failureDetail = trimDetail(err?.message || String(err));
-        const rollback = rollbackWorkspaceCheckpoint(targetCwd, checkpoint.oid, {
-          env,
-          includeUntracked: true,
-          resetIndex: true,
-        });
 
         completeSwarmTask(resolvedDbPath, id, task.id, {
           owner: task.owner || actor,
@@ -352,14 +343,17 @@ export async function runSwarmMergeQueue({
               merge_queue: true,
               task_id: task.id,
               stage: failureStage,
-              checkpoint_oid: checkpoint.oid,
-              rolled_back: rollback.rolled_back,
+              checkpoint_oid: err.checkpoint_oid,
+              rolled_back: Boolean(err.rollback_confirmed),
             },
           }, { db, skipRateLimit: true });
           boardSeq = msg.seq;
         }
 
         blockedCount += 1;
+        const rollbackConfirmed = err?.rollback_confirmed ?? err?.publish_receipt?.rollback_confirmed ?? null;
+        const rollbackError = err?.rollback_error ?? err?.publish_receipt?.rollback_error ?? null;
+        const rollbackFailed = rollbackConfirmed === false || err?.publish_receipt?.status === 'rollback_failed';
         results.push({
           task_id: task.id,
           title: task.title,
@@ -368,15 +362,23 @@ export async function runSwarmMergeQueue({
           outcome: 'blocked',
           failure_stage: failureStage,
           error: failureDetail,
-          checkpoint_oid: checkpoint.oid,
-          rolled_back: Boolean(rollback.rolled_back),
+          checkpoint_oid: err.checkpoint_oid,
+          receipt_id: err.receipt_id, publish_receipt: err.publish_receipt,
+          rolled_back: Boolean(err.rollback_confirmed),
+          rollback_confirmed: rollbackConfirmed,
+          rollback_error: rollbackError,
           verify: verifyResult,
           board_seq: boardSeq,
         });
+        if (rollbackFailed) {
+          aborted = true;
+          abortReason = 'rollback_failed';
+          break;
+        }
       }
     }
 
-    const ok = blockedCount === 0 && conflictCount === 0;
+    const ok = !aborted && blockedCount === 0 && conflictCount === 0;
     return {
       ok,
       merge_queue: true,
@@ -386,6 +388,8 @@ export async function runSwarmMergeQueue({
       three_way: Boolean(threeWay),
       verify_cmd: verifyCmd || null,
       order: ordered.map((t) => t.id),
+      aborted,
+      abort_reason: abortReason,
       summary: {
         queued: ordered.length,
         merged: mergedCount,
@@ -397,9 +401,11 @@ export async function runSwarmMergeQueue({
       results,
       skipped,
       ...(!ok ? {
-        error: dryRun
-          ? `Merge queue dry-run detected ${conflictCount} conflict(s).`
-          : `Merge queue blocked ${blockedCount} task(s); rolled back failed merges cleanly.`,
+        error: aborted
+          ? `Merge queue aborted (${abortReason}) after task '${results.at(-1)?.task_id || 'unknown'}' left target workspace unverified/dirty.`
+          : dryRun
+            ? `Merge queue dry-run detected ${conflictCount} conflict(s).`
+            : `Merge queue blocked ${blockedCount} task(s). See individual publish receipts.`,
       } : {}),
     };
   } finally {

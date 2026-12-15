@@ -247,6 +247,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
           swarmId,
           cwd: swarmCwd,
           dryRun: Boolean(args.dry_run),
+          configPath: options.configPath, approval_policy: args.approval_policy, require_approval: args.require_approval,
           threeWay: args.three_way !== false,
           verifyCmd: args.verify_cmd,
           postToBoard: true,

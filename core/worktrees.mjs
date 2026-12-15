@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { publishWorktree } from './publish-receipt.mjs';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -454,7 +455,7 @@ export function diffShareWorktree(worktreePath, sourceCwd, envOrOptions = proces
   const baseOid = resolveWorktreeBaseOid(root, sourceCwd, env, options.baseOid);
   const selectedFiles = normalizeSelectedFiles(options.files);
   const pathArgs = selectedFiles ? ['--', ...selectedFiles] : ['--'];
-  const diff = git(root, ['diff', '--binary', baseOid, ...pathArgs], env);
+  const diff = git(root, ['diff', '--binary', ...(options.publish ? ['--no-renames', '--no-ext-diff', '--no-textconv'] : []), baseOid, ...pathArgs], env);
   if (diff.status !== 0) throw new Error(`Failed to diff share worktree: ${(diff.stderr || diff.stdout).trim()}`);
   const stat = git(root, ['diff', '--stat', baseOid, ...pathArgs], env);
   if (stat.status !== 0) throw new Error(`Failed to stat share worktree: ${(stat.stderr || stat.stdout).trim()}`);
@@ -484,6 +485,7 @@ export function exportShareWorktreeAsBranch(worktreePath, branchName, {
   baseOid = null,
   includeUntracked = true,
   force = false,
+  snapshot = null,
   checkOnly = false,
   env = process.env,
 } = /** @type {Record<string, any>} */ ({})) {
@@ -515,12 +517,12 @@ export function exportShareWorktreeAsBranch(worktreePath, branchName, {
   if (headRes.status !== 0 || !headRes.stdout.trim()) {
     throw new Error(`Failed to resolve worktree HEAD: ${(headRes.stderr || headRes.stdout).trim()}`);
   }
-  const headOid = headRes.stdout.trim();
+  const headOid = snapshot?.head_oid || headRes.stdout.trim();
   const status = git(root, ['status', '--porcelain=v1', '-z', ...(includeUntracked ? ['--untracked-files=all'] : ['--untracked-files=no'])], env);
   if (status.status !== 0) {
     throw new Error(`Failed to inspect worktree status: ${(status.stderr || status.stdout).trim()}`);
   }
-  const hasWorkingChanges = status.stdout.length > 0;
+  const hasWorkingChanges = snapshot ? snapshot.dirty : status.stdout.length > 0;
   if (!hasWorkingChanges && headOid === resolvedBase) {
     return {
       ok: true,
@@ -553,11 +555,13 @@ export function exportShareWorktreeAsBranch(worktreePath, branchName, {
     const tempIndex = join(tmpdir(), `gempt-wt-export-${randomUUID()}`);
     const extraGitEnv = { GIT_INDEX_FILE: tempIndex };
     try {
-      const readTree = git(root, ['read-tree', headOid], env, 30_000, undefined, extraGitEnv);
+      const readTree = git(root, ['read-tree', snapshot ? resolvedBase : headOid], env, 30_000, undefined, extraGitEnv);
       if (readTree.status !== 0) {
         throw new Error(`Failed to read worktree HEAD tree: ${(readTree.stderr || readTree.stdout).trim()}`);
       }
-      const add = git(root, ['add', includeUntracked ? '-A' : '-u'], env, 30_000, undefined, extraGitEnv);
+      const add = snapshot
+        ? (snapshot.patchText ? git(root, ['apply', '--cached', '-'], env, 30_000, snapshot.patchText, extraGitEnv) : readTree)
+        : git(root, ['add', includeUntracked ? '-A' : '-u'], env, 30_000, undefined, extraGitEnv);
       if (add.status !== 0) {
         throw new Error(`Failed to stage worktree changes for branch export: ${(add.stderr || add.stdout).trim()}`);
       }
@@ -600,41 +604,41 @@ export function exportShareWorktreeAsBranch(worktreePath, branchName, {
   };
 }
 
-export function applyShareWorktree(worktreePath, sourceCwd, {
-  checkOnly = false,
-  includeUntracked = false,
-  threeWay = false,
-  files = null,
-  exportBranch = null,
-  baseOid = null,
-  forceBranch = false,
-  env = process.env,
-} = /** @type {Record<string, any>} */ ({})) {
+export function applyShareWorktree(worktreePath, sourceCwd, options = /** @type {Record<string, any>} */ ({})) {
+  const { checkOnly = false, includeUntracked = false, threeWay = false, files, exportBranch,
+    baseOid, forceBranch = false, env = process.env } = options;
   const root = shareWorktreeRoot(worktreePath, sourceCwd, env);
-  if (typeof exportBranch === 'string' && exportBranch.trim()) {
-    return exportShareWorktreeAsBranch(root, exportBranch.trim(), {
-      sourceCwd,
-      baseOid,
-      includeUntracked,
-      force: forceBranch,
-      checkOnly,
-      env,
-    });
-  }
-  const selectedFiles = normalizeSelectedFiles(files);
-  const { diff, untracked_files: untrackedFiles } = diffShareWorktree(root, sourceCwd, env, {
-    files: selectedFiles,
-    baseOid,
-  });
-  if (untrackedFiles.length && !includeUntracked) {
-    throw new Error(`Cannot apply share worktree with ${untrackedFiles.length} untracked file(s); add them to Git first: ${untrackedFiles.slice(0, 5).join(', ')}`);
-  }
-  const additions = includeUntracked ? diffUntrackedFiles(root, untrackedFiles, env) : '';
-  const patchText = diff + additions;
-  if (!patchText.trim()) return { ok: true, checked: true, applied: false, changed: false };
   const source = gitPath(sourceCwd, '--show-toplevel', env);
   if (!source) throw new Error(`Share worktree source is not a Git repository: ${sourceCwd}`);
+  const branch = typeof exportBranch === 'string' && exportBranch.trim();
+  const selectedFiles = branch ? null : normalizeSelectedFiles(files);
+  const head = () => {
+    const current = git(source, ['rev-parse', '--verify', 'HEAD'], env);
+    if (current.status !== 0) throw new Error('Cannot resolve publish target HEAD.');
+    return current.stdout.trim();
+  };
+  const prepare = () => {
+    const preview = diffShareWorktree(root, source, env, { files: selectedFiles, baseOid, publish: true });
+    const untracked = preview.untracked_files;
+    if (untracked.length && !includeUntracked && !branch) {
+      throw new Error(`Cannot apply share worktree with ${untracked.length} untracked file(s); add them to Git first: ${untracked.slice(0, 5).join(', ')}`);
+    }
+    const patchText = preview.diff + (includeUntracked ? diffUntrackedFiles(root, untracked, env) : '');
+    const stats = patchText ? git(source, ['apply', '--numstat', '-z', '-'], env, 30_000, patchText) : null;
+    if (stats && stats.status !== 0) throw new Error(`Cannot enumerate publish patch: ${stats.stderr}`);
+    const paths = (stats?.stdout || '').split('\0').filter(Boolean).map((line) => line.split('\t').slice(2).join('\t'));
+    const dirty = branch && (includeUntracked && untracked.length || git(root, ['diff', '--quiet', 'HEAD'], env).status !== 0);
+    return { patchText, source, files: [...new Set(paths)].sort(), dirty, base_oid: preview.base_oid, head_oid: preview.head_oid,
+      hash: createHash('sha256').update(patchText).digest('hex'), destructive: /^(deleted file mode |old mode |@@ -\d+(?:,\d+)? \+0,0 @@)/m.test(patchText) };
+  };
+  const apply = (snapshot) => branch ? exportShareWorktreeAsBranch(root, branch, {
+    sourceCwd, baseOid: snapshot.base_oid, includeUntracked, force: forceBranch, checkOnly, env, snapshot,
+  }) : applyPatch(source, snapshot.patchText, { checkOnly, threeWay, selectedFiles, env });
+  return publishWorktree(root, resolvePath(sourceCwd), options, prepare, apply, head);
+}
 
+function applyPatch(source, patchText, { checkOnly, threeWay, selectedFiles, env }) {
+  if (!patchText.trim()) return { ok: true, checked: true, applied: false, changed: false };
   const checked = git(source, ['apply', '--check', '-'], env, 30_000, patchText);
   if (checked.status === 0) {
     if (!checkOnly) {
@@ -656,32 +660,62 @@ export function applyShareWorktree(worktreePath, sourceCwd, {
     throw new Error(`Share worktree changes conflict with the source working tree; no changes applied. ${(checked.stderr || checked.stdout).trim()}`);
   }
 
-  if (checkOnly) {
-    const check3 = git(source, ['apply', '--check', '--3way', '-'], env, 30_000, patchText);
-    if (check3.status !== 0) {
-      throw new Error(`Share worktree changes conflict with the source working tree even with 3-way merge; no changes applied. ${(check3.stderr || check3.stdout).trim()}`);
+  const temporary = { GIT_INDEX_FILE: join(tmpdir(), `gempt-merge-${randomUUID()}`) };
+  let mergedPatch;
+  try {
+    const head = git(source, ['rev-parse', '--verify', 'HEAD'], env);
+    if (head.status === 0) {
+      const seeded = git(source, ['read-tree', 'HEAD'], env, 30_000, undefined, temporary);
+      if (seeded.status !== 0) throw new Error(seeded.stderr);
+    } else {
+      const original = git(source, ['write-tree'], env);
+      if (original.status !== 0) throw new Error(original.stderr);
+      const seeded = git(source, ['read-tree', original.stdout.trim()], env, 30_000, undefined, temporary);
+      if (seeded.status !== 0) throw new Error(seeded.stderr);
     }
-    return {
-      ok: true,
-      checked: true,
-      applied: false,
-      changed: true,
-      three_way: true,
-      ...(selectedFiles ? { files: selectedFiles } : {}),
-    };
+    const updated = git(source, ['add', '-u'], env, 30_000, undefined, temporary);
+    if (updated.status !== 0) throw new Error(updated.stderr);
+    const baseTreeRes = git(source, ['write-tree'], env, 30_000, undefined, temporary);
+    if (baseTreeRes.status !== 0) throw new Error(baseTreeRes.stderr);
+    const baseTree = baseTreeRes.stdout.trim();
+    const merged = git(source, ['apply', '--cached', '--3way', '-'], env, 30_000, patchText, temporary);
+    if (merged.status !== 0) throw new Error(merged.stderr || merged.stdout);
+    const delta = git(source, ['diff', '--binary', '--cached', '--no-renames', baseTree], env, 30_000, undefined, temporary);
+    if (delta.status !== 0) throw new Error(delta.stderr);
+    mergedPatch = delta.stdout;
+  } catch (error) {
+    if (checkOnly) {
+      throw new Error(`Share worktree changes conflict with the source working tree even with 3-way merge; no changes applied. ${error.message}`);
+    }
+    throw Object.assign(new Error(`Share worktree 3-way merge reported conflicts. ${error.message}`), {
+      conflict_cleaned: true, cleanup_error: null,
+    });
+  } finally {
+    try {
+      rmSync(temporary.GIT_INDEX_FILE, { force: true });
+      rmSync(`${temporary.GIT_INDEX_FILE}.lock`, { force: true });
+    } catch (error) {
+      throw Object.assign(new Error(`3-way merge index cleanup failed: ${error.message}`), {
+        conflict_cleaned: false, cleanup_error: error.message,
+      });
+    }
   }
-
-  const applied3 = git(source, ['apply', '--3way', '-'], env, 30_000, patchText);
-  if (applied3.status !== 0) {
-    const unmerged = git(source, ['diff', '--name-only', '--diff-filter=U'], env);
-    const conflictFiles = unmerged.status === 0 ? unmerged.stdout.split(/\r?\n/).filter(Boolean) : [];
-    const detail = conflictFiles.length ? ` Conflicted file(s): ${conflictFiles.join(', ')}` : '';
-    throw new Error(`Share worktree 3-way merge reported conflicts; resolve conflicts in the source tree.${detail} ${(applied3.stderr || applied3.stdout).trim()}`.trim());
+  if (mergedPatch) {
+    const applyArgs = checkOnly ? ['apply', '--check', '-'] : ['apply', '-'];
+    const applied = git(source, applyArgs, env, 30_000, mergedPatch);
+    if (applied.status !== 0) {
+      if (checkOnly) {
+        throw new Error(`Share worktree changes conflict with the source working tree even with 3-way merge; no changes applied. ${(applied.stderr || applied.stdout).trim()}`);
+      }
+      throw Object.assign(new Error(`3-way merge conflict: ${applied.stderr || applied.stdout}`), {
+        conflict_cleaned: true, cleanup_error: null,
+      });
+    }
   }
   return {
     ok: true,
     checked: true,
-    applied: true,
+    applied: !checkOnly,
     changed: true,
     three_way: true,
     ...(selectedFiles ? { files: selectedFiles } : {}),
