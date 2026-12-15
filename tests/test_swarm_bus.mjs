@@ -929,9 +929,9 @@ test('MCP tools, Magpie plugin tools, and CLI subcommands expose gpt_swarm / gpt
   const configPath = join(dir, 'config.json');
   const env = { ...process.env, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_CONFIG: configPath };
 
-  assert.deepEqual(TOOLS.map((x) => x.name), ['gpt_run', 'gpt_ask', 'gpt_ctl', 'gpt_swarm', 'gpt_board']);
+  assert.deepEqual(TOOLS.map((x) => x.name), ['gpt_run', 'gpt_ask', 'gpt_ctl', 'gpt_swarm', 'gpt_board', 'gpt_media']);
   const magpieTools = createGemptTools({ configPath, sessionsDir, env, options: { exec: false } });
-  assert.deepEqual(Object.keys(magpieTools).sort(), ['ask', 'board', 'ctl', 'run', 'swarm']);
+  assert.deepEqual(Object.keys(magpieTools).sort(), ['ask', 'board', 'ctl', 'media', 'run', 'swarm']);
 
   // Read-only Magpie tools reject writable swarm add when exec: false.
   await assert.rejects(

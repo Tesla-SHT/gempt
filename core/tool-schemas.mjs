@@ -159,4 +159,15 @@ export const TOOLS = [
       mentions_only: { type: 'boolean', default: true },
       reply_to_seq: { type: 'integer' },
     }),
+  tool('gpt_media', 'Generate an image, music or video via Magpie. Returns output_path, mime, bytes and elapsed_ms. Existing files are preserved.', {
+    modality: { type: 'string', enum: ['image', 'music', 'video'] },
+    prompt: { type: 'string', minLength: 1 },
+    model: { type: 'string', description: 'Optional provider/model override.' },
+    resolution: { type: 'string', enum: ['1K', '2K', '4K'] },
+    size: { type: 'string', description: 'Image dimensions, e.g. 1536x1024.' },
+    aspect_ratio: { type: 'string', description: 'Image or video ratio, e.g. 16:9.' },
+    format: { type: 'string', enum: ['png', 'jpeg', 'webp', 'mp3', 'mp4', 'gif'] },
+    reference_images: { type: 'array', maxItems: 4, items: { type: 'string' }, description: 'Local paths or image data URLs. Up to 3 for video.' },
+    output_path: { type: 'string', description: 'New file path. Defaults to a unique file in media.outputDir or ./media.' },
+  }, ['modality', 'prompt']),
 ];

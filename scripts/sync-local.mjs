@@ -28,6 +28,8 @@ function normalizeSpecPath(value) {
 
 export const BUNDLE_PARITY_FILES = Object.freeze([
   'core/assets/http-ui/app.js',
+  'core/fresh-policy.mjs',
+  'core/media.mjs',
   'core/run-journal.mjs',
   'magpie_plugin/lib/page-api.mjs',
 ]);

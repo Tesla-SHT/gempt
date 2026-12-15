@@ -584,6 +584,19 @@
                 <output id="gateway-result" class="control-hint" aria-live="polite"></output>
               </fieldset>
               <fieldset>
+                <legend>媒体模型</legend>
+                <p class="control-hint">自动跟随 Magpie 设置，未指定时使用可用模型。手动选择仅对 GemPT 生效。</p>
+                <label class="advanced-field">生图模型<select id="media-imageGen"></select></label>
+                <div class="advanced-row media-image-options">
+                  <label class="advanced-field">图像分辨率<select id="media-imageResolution"></select></label>
+                  <label class="advanced-field">生图超时（秒）<input id="media-imageTimeout" type="number" min="0" max="2147483" step="1"></label>
+                </div>
+                <label class="advanced-field">音乐模型<select id="media-musicGen"></select></label>
+                <label class="advanced-field">视频模型<select id="media-videoGen"></select></label>
+                <label class="advanced-field">视觉理解模型<select id="media-vision"></select></label>
+                <label class="advanced-field">媒体输出目录<input id="media-outputDir" spellcheck="false"></label>
+              </fieldset>
+              <fieldset>
                 <legend>模型与渠道</legend>
                 <label class="advanced-field">Chore 模型<input id="utility-model" list="gateway-models" maxlength="256" required></label>
                 <datalist id="gateway-models"></datalist>

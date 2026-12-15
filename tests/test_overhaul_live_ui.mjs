@@ -1,11 +1,73 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 import { createEventSubscriber, createHttpTransport } from '../magpie_plugin/ui/http.js';
+import { resolveBuildDeps } from '../mcp_app/build.mjs';
+
+async function loadBundledUiTestModules() {
+  try {
+    const [liveUi, markdown] = await Promise.all([
+      import('../mcp_app/live-ui.js'),
+      import('../mcp_app/markdown.js'),
+    ]);
+    return {
+      patchStream: liveUi.patchStream,
+      quoteActions: liveUi.quoteActions,
+      sessionTurns: liveUi.sessionTurns,
+      showIsolationWarning: liveUi.showIsolationWarning,
+      renderMarkdown: markdown.renderMarkdown,
+    };
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+    const deps = await resolveBuildDeps();
+    const outDir = mkdtempSync(join(tmpdir(), 'gempt-live-ui-test-'));
+    try {
+      const esbuildDir = deps.packageDirs?.esbuild || join(deps.nodeModulesDirs[0], 'esbuild');
+      const esbuild = createRequire(join(esbuildDir, 'package.json'))(esbuildDir);
+      const root = fileURLToPath(new URL('..', import.meta.url));
+      const liveOut = join(outDir, 'live-ui.mjs');
+      const mdOut = join(outDir, 'markdown.mjs');
+      await esbuild.build({
+        entryPoints: [join(root, 'mcp_app/live-ui.js')],
+        outfile: liveOut,
+        bundle: true,
+        format: 'esm',
+        platform: 'browser',
+        nodePaths: deps.nodeModulesDirs,
+      });
+      await esbuild.build({
+        entryPoints: [join(root, 'mcp_app/markdown.js')],
+        outfile: mdOut,
+        bundle: true,
+        format: 'esm',
+        platform: 'browser',
+        nodePaths: deps.nodeModulesDirs,
+      });
+      const [liveUi, markdown] = await Promise.all([
+        import(pathToFileURL(liveOut).href),
+        import(pathToFileURL(mdOut).href),
+      ]);
+      return {
+        patchStream: liveUi.patchStream,
+        quoteActions: liveUi.quoteActions,
+        sessionTurns: liveUi.sessionTurns,
+        showIsolationWarning: liveUi.showIsolationWarning,
+        renderMarkdown: markdown.renderMarkdown,
+      };
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+      await deps.cleanup();
+    }
+  }
+}
+
+const { patchStream, quoteActions, sessionTurns, showIsolationWarning, renderMarkdown } = await loadBundledUiTestModules();
 import {
   bindDeepLinkHashChange,
   buildLauncherFallbackCommand,
@@ -89,6 +151,22 @@ function createFakeDom() {
 
     get childElementCount() {
       return this.children.length;
+    }
+
+    get classList() {
+      return { add: (...classes) => { this.className = [this.className, ...classes].join(' '); } };
+    }
+
+    insertBefore(child, next) {
+      child.remove();
+      if (!next) return this.append(child);
+      child.parentNode = this;
+      this.children.splice(this.children.indexOf(next), 0, child);
+    }
+
+    replaceWith(child) {
+      this.parentNode.insertBefore(child, this);
+      this.remove();
     }
 
     append(...nodes) {
@@ -185,6 +263,7 @@ function createFakeDom() {
     body,
     activeElement: null,
     createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_namespace, tag) => new FakeElement(tag),
     createDocumentFragment: () => new FakeElement('#FRAGMENT'),
   };
   return { document: doc, FakeElement };
@@ -208,6 +287,102 @@ function withFakeDom(fn) {
     throw err;
   }
 }
+
+test('Live suppresses unrestricted inspect only and orders all turns with the selected snapshot', () => {
+  assert.equal(showIsolationWarning({ effective_isolation: 'unrestricted_inspect', isolation_warning: 'read' }), false);
+  assert.equal(showIsolationWarning({ effective_isolation: 'fallback', isolation_warning: 'write' }), true);
+  const current = { run_id: 'new', session_id: 's', started_at: 3, goal: 'expanded' };
+  const older = { run_id: 'old', session_id: 's', started_at: 1 };
+  const middle = { run_id: 'middle', session_id: 's', started_at: 2 };
+  assert.deepEqual(sessionTurns(current, [{ ...current, goal: 'preview' }, middle, { session_id: 'other' }], [older, middle]), [older, middle, current]);
+  const source = readFileSync(join(REPO_ROOT, 'mcp_app/live-ui.js'), 'utf8');
+  assert.match(source, /waiting_approval.*unconfirmed-badge/);
+  assert.match(source, /remote_turn_unconfirmed.*unconfirmed-badge/);
+  assert.match(source, /agy\("goal", goal/);
+  assert.match(source, /"steer", "user_message", "ask_gemini_reply"/);
+  assert.match(source, /"agy-bubble"[\s\S]*?dataset\.quotable/);
+  assert.match(source, /"msg-block"[\s\S]*?renderMarkdown[\s\S]*?dataset\.quotable/);
+  assert.doesNotMatch(source.slice(source.indexOf('function renderTurnStrip'), source.indexOf('function renderControls')), /openSessionDetail|list\.replaceChildren/);
+});
+
+test('keyed stream patches keep sibling identity, defer active selections and flush changed blocks', () => {
+  withFakeDom(({ document }) => {
+    const stream = document.createElement('ol');
+    const block = (key, revision) => ({ key, revision, build() {
+      const item = document.createElement('li');
+      item.textContent = revision;
+      return item;
+    } });
+    const first = block('goal', 'AGY');
+    assert.ok(patchStream(stream, [first, block('answer', 'GPT')], null));
+    const [goal, answer] = stream.children;
+    const range = { rangeCount: 1, isCollapsed: false, toString: () => 'GPT', getRangeAt: () => ({ intersectsNode: (node) => node === stream }) };
+    const update = [first, block('answer', 'GPT reply')];
+    assert.equal(patchStream(stream, update, range), false);
+    assert.equal(stream.children[1], answer);
+    assert.equal(answer.textContent, 'GPT');
+    assert.equal(patchStream(stream, update, null), true);
+    assert.equal(stream.children[0], goal);
+    assert.equal(stream.children[1].textContent, 'GPT reply');
+    assert.equal(patchStream(stream, update, null), false);
+    patchStream(stream, [block('old', 'history'), first], null);
+    assert.equal(stream.children[1], goal);
+    assert.equal(stream.children.length, 2);
+  });
+});
+
+test('selection pill gates sidecar actions, quotes each line, and keeps the draft separate from direct send', async () => {
+  const captured = {};
+  const bridge = {
+    ui: { addArtifactComment(payload) { captured.comment = payload; } },
+    agent: { sendMessage(text) { captured.sent = text; } },
+  };
+  const actions = { toast() {}, copy(value) { captured.clipboard = value; }, followUp(value) { captured.draft = value; } };
+  const items = quoteActions('one\ntwo', 'run-id', bridge, actions);
+  assert.equal(items.length, 4);
+  assert.deepEqual(quoteActions('x', 'id', null, actions).map(([name]) => name), items.slice(2).map(([name]) => name));
+  const [attach, send, followUp, copy] = items.map(([, action]) => action);
+  await attach();
+  assert.deepEqual(captured.comment.selection, { content: 'one\ntwo' });
+  assert.equal(captured.comment.sidecarViewLink, `${SIDECAR_URI}#live/run-id`);
+  assert.equal(captured.sent, undefined);
+  await followUp();
+  await send();
+  await copy();
+  assert.equal(captured.draft, '> one\n> two\n\n');
+  assert.equal(captured.sent, '> one\n> two');
+  assert.equal(captured.clipboard, captured.sent);
+});
+
+test('offline Markdown uses Prism token classes, MathML delimiters, sandboxed previews and local media', () => {
+  withFakeDom(() => {
+    for (const [language, snippet, token] of [
+      ['js', 'const x = 1', 'keyword'], ['ts', 'interface User {}', 'keyword'], ['python', 'def foo():', 'keyword'],
+      ['go', 'func main() {}', 'keyword'], ['rust', 'fn main() {}', 'keyword'], ['bash', 'echo $HOME', 'variable'],
+      ['json', '{"id":1}', 'property'], ['yaml', 'id: 1', 'property'], ['css', 'p { color: red; }', 'property'],
+      ['html', '<section>hello</section>', 'tag'], ['sql', 'SELECT id FROM users', 'keyword'], ['diff', '+hello', 'inserted'],
+    ]) {
+      const root = renderMarkdown('```' + language + '\n' + snippet + '\n```');
+      assert.ok(root.findOne((item) => item.className.includes(`token ${token}`)), language);
+    }
+    const root = renderMarkdown(String.raw`Cost $100 or $200. $x^2$ and \(y_i\) and $$\frac{1}{2}$$ and \[\sqrt{3}\]` + '\n\n`$code$`');
+    assert.match(root.textContent, /Cost \$100 or \$200/);
+    assert.equal(root.findAll((item) => item.tagName === 'MATH').length, 4);
+    for (const tag of ['MSUP', 'MSUB', 'MFRAC', 'MSQRT']) assert.ok(root.findOne((item) => item.tagName === tag), tag);
+    const html = renderMarkdown('```html\n<p>hello</p><script>bad()</script><meta http-equiv="refresh" content="0">\n```');
+    const toggle = html.findOne((item) => item.textContent === 'Preview');
+    toggle.dispatch('click');
+    const frame = html.findOne((item) => item.tagName === 'IFRAME');
+    assert.equal(frame.getAttribute('sandbox'), '');
+    assert.match(frame.srcdoc, /default-src 'none'/);
+    assert.doesNotMatch(frame.srcdoc, /<script|refresh/i);
+    assert.equal(toggle.textContent, 'Raw');
+    toggle.dispatch('click');
+    assert.equal(frame.hidden, true);
+    const media = renderMarkdown('![remote](https://example.org/a.png) ![x](data:image/png;base64,AAAA) ![y](data:audio/ogg;base64,AAAA) ![z](data:video/mp4;base64,AAAA)');
+    assert.deepEqual(media.findAll((item) => item.src).map((item) => item.tagName), ['IMG', 'AUDIO', 'VIDEO']);
+  });
+});
 
 test('worktree-drawer parses unified diffs, classifies lines, and builds colorized DOM spans without innerHTML', () => {
   const sampleDiff = [
@@ -255,6 +430,9 @@ test('worktree-drawer parses unified diffs, classifies lines, and builds coloriz
     assert.ok(pre.findOne((n) => n.className.includes('diff-hunk') && n.textContent.includes('@@ -1,3 +1,4 @@')));
     assert.ok(pre.findOne((n) => n.className.includes('diff-add') && n.textContent.includes('+const b = 3;')));
     assert.ok(pre.findOne((n) => n.className.includes('diff-remove') && n.textContent.includes('-const b = 2;')));
+    const short = buildDiffPre('@@ -1,2 +1,2 @@\n context\n-old\n+new', true);
+    assert.doesNotMatch(short.textContent, /context/);
+    assert.match(short.textContent, /-old\n\+new/);
   });
 });
 
@@ -335,6 +513,13 @@ test('worktree-drawer builds selective apply payloads, extracts 409 conflicts, a
     await new Promise((r) => setTimeout(r, 10));
 
     assert.equal(drawer.isOpen(), true);
+    assert.deepEqual(drawer.getState().selectedFiles, ['a.js', 'b.js']);
+    container.findOne((item) => item.className.includes('wt-fold')).dispatch('click');
+    const locate = container.findOne((item) => item.className === 'wt-locate');
+    locate.value = '1';
+    locate.dispatch('change');
+    assert.deepEqual(container.findAll((item) => item.tagName === 'DETAILS').map((card) => card.open), [false, true]);
+    container.findOne((item) => item.className.includes('wt-context')).dispatch('click');
     assert.deepEqual(drawer.getState().selectedFiles, ['a.js', 'b.js']);
 
     // Click Apply -> triggers 409 conflict banner

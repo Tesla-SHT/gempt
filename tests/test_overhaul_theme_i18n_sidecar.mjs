@@ -312,6 +312,25 @@ test('mcp_app/theme.js manages system/light/dark state, localStorage persistence
   ctrl.destroy();
 });
 
+test('Live follows sidecar colors after leaving an explicit theme and shares one controller with Console', () => {
+  const panel = makeMockElement('div');
+  const doc = makeMockDocument({ 'view-console': panel });
+  const root = doc.documentElement;
+  root.hasAttribute = (key) => key === 'data-sidecar';
+  root.style = { getPropertyValue: () => '#fafafa' };
+  doc.defaultView = { getComputedStyle: () => ({ backgroundColor: root.getAttribute('data-theme') === 'dark' ? 'rgb(20, 20, 20)' : 'rgb(250, 250, 250)' }) };
+  const options = { doc, storage: null, matchMedia: () => ({ matches: true }) };
+  const controller = mountThemeControls(options);
+  assert.equal(controller, mountThemeControls(options));
+  assert.equal(controller.getEffective(), 'light');
+  controller.setMode('dark');
+  assert.equal(panel.dataset.theme, 'dark');
+  controller.setMode('system');
+  assert.equal(panel.dataset.theme, 'light');
+  assert.equal(root.getAttribute('data-theme'), null);
+  controller.destroy();
+});
+
 test('console-economics.js surfaces real $USD spend, savings, and baseline in KPIs and recent rows', (t) => {
   assert.equal(fmtUsd({}, null), '—');
   assert.equal(fmtUsd({}, 0), '$0.00');

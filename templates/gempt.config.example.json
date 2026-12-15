@@ -6,6 +6,15 @@
     "api_key_env": "GEMPT_MAGPIE_API_KEY",
     "cli_path": ""
   },
+  "media": {
+    "imageGen": "",
+    "videoGen": "",
+    "musicGen": "",
+    "vision": "",
+    "imageResolution": "",
+    "imageTimeout": 0,
+    "outputDir": ""
+  },
   "codex": {
     "cli_path": "",
     "default_sandbox": "workspace-write",

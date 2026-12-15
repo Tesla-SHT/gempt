@@ -2015,6 +2015,7 @@ button.recent-text:hover { text-decoration: underline; }
 .advanced-field textarea { resize: vertical; }
 .advanced-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-block-end: 8px; }
 .advanced-row .advanced-field { margin: 0; }
+.media-image-options { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
 .advanced-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .advanced-settings output { margin-inline-start: 5px; overflow-wrap: anywhere; }
 #codex-cli-status { overflow-wrap: anywhere; margin-block: 4px 8px; }

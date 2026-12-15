@@ -27,7 +27,9 @@ export function createGemptTools({ options = /** @type {Record<string, any>} */ 
         if (key === 'swarm' && args.action === 'add' && args.access !== 'inspect' && !isExecEnabled(options, env)) {
           throw new Error('Writable gempt_swarm add is disabled. Enable the GemPT plugin option `exec: true`.');
         }
-        const overrides = { ...host, configPath: resolveConfigPath(host.configPath || env.GEMPT_CONFIG),
+        const overrides = { ...host,
+          ...(key === 'media' && !isExecEnabled(options, env) && !host.root && !env.GEMPT_WORKSPACE_ROOT && { root: process.cwd() }),
+          configPath: resolveConfigPath(host.configPath || env.GEMPT_CONFIG),
           sessionsDir: resolveSessionsDir(host.sessionsDir || env.GEMPT_SESSIONS_DIR) };
         const { handleTool } = await import('../../../core/mcp-server.mjs');
         const result = await handleTool(name, args, env, overrides, callCtx);

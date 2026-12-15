@@ -96,14 +96,14 @@ test('balanced checks every write target before granting diagnostic or host exem
   }
 });
 
-test('copilot charges redirected commands and retains the under-target read budget', async t => {
+test('copilot charges redirected commands and retains the profile budget when under target', async t => {
   const { run, counts } = await fixture(t, 'copilot');
   await run('ls /repo > out.txt');
   assert.deepEqual(counts(), [0, 1]);
   await run('echo hi > src/a.js');
   assert.deepEqual(counts(), [1, 1]);
   const quotas = turnQuotas({ profile: 'copilot', status: 'under_target' });
-  assert.deepEqual([quotas.non_metadata_commands, quotas.workspace_reads], [3, 4]);
+  assert.deepEqual([quotas.non_metadata_commands, quotas.workspace_reads], [4, 8]);
 });
 
 for (const mode of ['delegate', 'autopilot']) {

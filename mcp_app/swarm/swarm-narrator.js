@@ -4,8 +4,49 @@ import { icon } from "../icons.js";
 import { linkTarget } from "../live-state.js";
 import { tr } from "./i18n.js";
 import { basename, node } from "./board.js";
+import { workerTimeMs } from "./overview.js";
+
+const bi = (zh, en) => locale() === "en" ? en : zh;
+const sections = ["attention", "workstreams", "milestones", "risks"];
+const validCardId = id => typeof id === "string" && /^[a-z0-9-]{1,40}$/.test(id);
+const idleLimit = 60_000;
+
+export function narratorStatus(overview, now = Date.now(), model = overview.view?.json) {
+  const narrator = overview.narrator;
+  const alert = (overview.system_attention || overview.systemAttention || overview.attention || []).find(item =>
+    item && !item.historical && (item.agent ?? item.member) === narrator?.name && ["quota", "error"].includes(item.kind));
+  const raw = overview.narratorState || narrator?.state || narrator?.status || "absent";
+  const paused = ["paused", "stopped", "failed"].includes(raw) || (raw === "waiting" && (alert || narrator?.quota_paused_seq));
+  const state = paused ? "paused" : raw;
+  const quota = narrator?.reason === "quota" || narrator?.failure?.kind === "quota" || narrator?.quota_paused_seq || alert?.kind === "quota";
+  const reason = paused ? (quota ? "quota" : "error") : "";
+  const detail = narrator?.detail || narrator?.failure?.text || alert?.detail || alert?.text || narrator?.error || "";
+  const seq = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  const read = Math.max(seq(model?.as_of_seq), seq(narrator?.last_read_seq));
+  const lag = Math.max(0, seq(overview.head) - read);
+  const touched = Number(narrator?.transcriptMtime) || workerTimeMs(narrator?.updated_at || overview.view?.jsonMtime || model?.updated_at);
+  const idle = touched ? Math.max(0, now - touched) : 0;
+  const watching = Boolean(model && narrator && state !== "working" && lag > 0);
+  const stale = watching && (narrator.stale === true || lag >= 10 || idle > idleLimit);
+  const recheckMs = watching && !stale && touched ? idleLimit - idle + 1 : 0;
+  return { state, reason, detail, read, lag, stale, recheckMs };
+}
+
+export function narratorFeedbackPrefix(model, id) {
+  if (!validCardId(id)) return "";
+  const known = sections.some(key => Array.isArray(model?.[key]) && model[key].some(item => item?.id === id));
+  return known ? `user feedback on card ${id}: ` : "";
+}
+
+export function narratorCopyOnly(overview, writeBlocked = false) {
+  const { source, narrator, view } = overview;
+  if (source === "native" || narrator?.origin === "native" || view?.origin === "native") return true;
+  return source === "hybrid" && (writeBlocked || narrator?.origin !== "gempt");
+}
 
 export function swarmNarrator(ctx) {
+  let idleTimer;
+
   function readFrame(item) {
     if (!item.path || item.restricted_reason) return Promise.resolve(null);
     const key = JSON.stringify([item.path, item.seq ?? null]);
@@ -84,6 +125,7 @@ export function swarmNarrator(ctx) {
   }
 
   function removeNarratorFrame() {
+    clearTimeout(idleTimer);
     clearTimeout(ctx.narratorWatchdog);
     ctx.narratorFrame?.remove();
     ctx.narratorFrame = null;
@@ -96,6 +138,43 @@ export function swarmNarrator(ctx) {
     renderNarrator();
   }
 
+  function renderNarratorStatus() {
+    clearTimeout(idleTimer);
+    if (!ctx.overview) return;
+    const { narrator, view } = ctx.overview;
+    const model = ctx.narratorLastGood;
+    const { state, reason, detail, read, lag, stale, recheckMs } = narratorStatus(ctx.overview, Date.now(), model);
+    if (ctx.active && recheckMs) idleTimer = setTimeout(renderNarratorStatus, recheckMs);
+    const date = ctx.formatStamp(model?.updated_at || view?.jsonMtime);
+    const status = ctx.$("swarm-narrator-status");
+    const key = JSON.stringify([locale(), narrator?.name, state, reason, detail, read, lag, stale, date, ctx.narratorFailure]);
+    if (status.dataset.key === key) return;
+    status.dataset.key = key;
+    status.replaceChildren();
+    const badge = (type, text) => {
+      const label = node("span", text, "sw-narrator-badge");
+      label.dataset.state = type;
+      status.append(label);
+      return label;
+    };
+    if (narrator) {
+      status.append(node("span", narrator.name));
+      if (state === "working") badge(state, bi("更新中", "Updating"));
+      if (state === "waiting") badge(state, bi("监听中", "Watching"));
+      if (state === "killed") badge(state, tr("已终止"));
+      if (state === "paused") {
+        const warning = badge(state, reason === "quota" ? bi("配额不足，已暂停", "Paused · Quota") : bi("出错，已暂停", "Paused · Error"));
+        warning.dataset.reason = reason;
+        if (detail) status.append(node("span", detail, "sw-narrator-notice"));
+      }
+      if (stale) badge("stale", tr("记录员更新不及时"));
+    }
+    const cursor = narrator && bi(`已读至 #${read} · 落后 ${lag} 条`, `Read #${read} · ${lag} ${lag === 1 ? "post" : "posts"} behind`);
+    const freshness = [cursor, date && tr("记录员更新于 {0}", date)].filter(Boolean).join(" · ");
+    if (freshness) status.append(node("span", freshness, "sw-narrator-freshness"));
+    if (ctx.narratorFailure) status.append(node("span", tr("记录员视图无法加载，已切换到纯文本视图。"), "sw-narrator-notice"));
+  }
+
   function renderNarrator() {
     const root = ctx.$("swarm-narrator"), body = ctx.$("swarm-narrator-body"), mode = ctx.$("swarm-narrator-mode");
     const view = ctx.overview?.view;
@@ -106,17 +185,15 @@ export function swarmNarrator(ctx) {
     const narrator = ctx.overview?.narrator;
     root.hidden = !model && !narrator && !view?.html;
     if (root.hidden) { removeNarratorFrame(); return; }
-    const date = ctx.formatStamp(model?.updated_at || view?.jsonMtime);
-    const stale = narrator?.stale ?? Boolean(narrator && ctx.overview.head - Math.max(model?.as_of_seq || 0, narrator.last_read_seq || 0) >= 10
-      && narrator.state !== "working");
-    ctx.put("swarm-narrator-status", [narrator?.name, date && tr("记录员更新于 {0}", date),
-      stale && tr("记录员更新不及时"), ctx.narratorFailure && tr("记录员视图无法加载，已切换到纯文本视图。")].filter(Boolean).join(" · "));
     const template = typeof view?.html === "string" && new TextEncoder().encode(view.html).length <= 65536 ? view.html : "";
     const key = template && (view.htmlKey || template);
     if (ctx.narratorFailure && body.dataset.failedKey !== key) ctx.narratorFailure = false;
     mode.hidden = !template;
     mode.textContent = tr(ctx.narratorRequested && !ctx.narratorFailure ? "纯文本视图" : "自定义视图");
-    if (template && ctx.narratorRequested && !ctx.narratorFailure && ctx.active) {
+    const custom = template && ctx.narratorRequested && !ctx.narratorFailure && ctx.active;
+    if (!custom || ctx.narratorFrameKey !== key) removeNarratorFrame();
+    renderNarratorStatus();
+    if (custom) {
       const dataModel = model || {};
       const meta = { head: ctx.overview.head, narrator, members: ctx.overview.roster.map(({ name, role, state }) => ({ name, role, status: state })) };
       const data = JSON.stringify([dataModel, meta]);
@@ -129,7 +206,6 @@ export function swarmNarrator(ctx) {
         }
         return;
       }
-      removeNarratorFrame();
       body.replaceChildren();
       const frame = node("iframe");
       frame.title = tr("自定义视图");
@@ -147,15 +223,15 @@ export function swarmNarrator(ctx) {
       ctx.narratorWatchdog = setTimeout(narratorFallback, 3000);
       return;
     }
-    removeNarratorFrame();
-    const canFeedback = !ctx.opaqueWriteBlocked && narrator?.origin !== "native" && view?.origin !== "native";
-    const plainKey = JSON.stringify([locale(), model, canFeedback]);
+    const copyOnly = narratorCopyOnly(ctx.overview, ctx.opaqueWriteBlocked);
+    const canFeedback = copyOnly || !ctx.opaqueWriteBlocked;
+    const plainKey = JSON.stringify([locale(), model, canFeedback, copyOnly]);
     if (body.dataset.key === plainKey && body.childElementCount) return;
     body.dataset.key = plainKey;
     body.replaceChildren();
     if (!model) return;
     if (model.headline) body.append(node("p", model.headline, "sw-narrator-headline"));
-    for (const name of ["attention", "workstreams", "milestones", "risks"]) {
+    for (const name of sections) {
       if (!Array.isArray(model[name]) || !model[name].length) continue;
       const group = node("div", "", "sw-narrator-items");
       const heading = { attention: "需要关注", workstreams: "线程", milestones: "里程碑", risks: "风险" };
@@ -167,8 +243,8 @@ export function swarmNarrator(ctx) {
         for (const ref of Array.isArray(item.refs) ? item.refs.slice(0, 12) : []) {
           if (Number.isSafeInteger(ref?.seq) && ref.seq > 0 && ref.seq <= ctx.overview.head) row.append(ctx.citation(ref.seq));
         }
-        if (canFeedback && typeof item.id === "string") {
-          const feedback = node("button", tr("反馈"), "btn-ghost");
+        if (canFeedback && validCardId(item.id)) {
+          const feedback = node("button", copyOnly ? bi("复制反馈前缀", "Copy feedback prefix") : tr("反馈"), "btn-ghost");
           feedback.type = "button";
           feedback.onclick = () => requestFeedback(item.id);
           row.append(feedback);
@@ -203,11 +279,12 @@ export function swarmNarrator(ctx) {
   }
 
   function requestFeedback(id) {
-    const valid = typeof id === "string" && /^[a-z0-9-]{1,40}$/.test(id)
-      && ["attention", "workstreams", "milestones", "risks"].some(key =>
-        Array.isArray(ctx.narratorLastGood?.[key]) && ctx.narratorLastGood[key].some(item => item?.id === id));
-    if (!valid) return;
-    if (ctx.overview?.narrator?.origin === "native" || ctx.overview?.view?.origin === "native") return;
+    const prefix = narratorFeedbackPrefix(ctx.narratorLastGood, id);
+    if (!prefix || !ctx.overview) return;
+    if (narratorCopyOnly(ctx.overview, ctx.opaqueWriteBlocked)) {
+      void ctx.copy(prefix, bi("已复制反馈前缀，请粘贴到协调者会话并补充反馈。", "Feedback prefix copied. Paste it in the coordinator chat and add your feedback."));
+      return;
+    }
     if (ctx.opaqueWriteBlocked) { ctx.showToast?.(tr("嵌入式只读视图")); return; }
     const swarmId = ctx.selectedSwarmId, feedbackScope = ctx.scope;
     const dialog = node("dialog", "", "sw-feedback-dialog");

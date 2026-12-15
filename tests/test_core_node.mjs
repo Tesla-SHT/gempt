@@ -49,7 +49,7 @@ const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.m
 const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
 test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
-  const contract = JSON.stringify(TOOLS, (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
+  const contract = JSON.stringify(TOOLS.slice(0, 5), (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
   assert.equal(createHash('sha256').update(contract).digest('hex'), '7a485043bb951107b54931de9a74c8dca5aa9bb6a9ee5f4df5ecfbe23b81cd19');
   const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
@@ -778,9 +778,9 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   receipt('b', 'other-host', 500_000);
   assert.doesNotMatch(JSON.stringify(invoke(2, 0)), /fresh share/);
   transcript(18_000);
-  const onTarget = invoke(2, 1).injectSteps[0].systemMessage;
-  assert.match(onTarget.systemMessage, /on_target.*Never dispatch solely to pad metrics/);
-  assert.match(onTarget.metadata.user_markdown, /10% \(on_target, target 15%\)/);
+  const control = () => JSON.parse(readFileSync(hookStatePath(f.configPath, 'ratio-host'))).fresh_control;
+  assert.deepEqual(invoke(2, 1), {});
+  assert.equal(control().status, 'on_target');
   writeFileSync(join(f.root, 'usage.jsonl'), JSON.stringify({ t: Date.now(), model: 'gpt', in: 80_000 }) + '\n');
   const api = async conversationId => (await dispatchPageApi({ method: 'GET', url: new URL('http://localhost/api/token-ratio') },
     { ...f, conversationId, magpieConfigDir: f.root })).body;
@@ -793,21 +793,18 @@ test('hook and API share the host fresh ratio independently of the rolling ledge
   assert.equal(current.actual_gpt_share, rolling.actual_gpt_share);
   assert.deepEqual(invoke(2, 3), {});
   transcript(38_000);
-  const underTarget = invoke(8, 0).injectSteps[0].systemMessage;
-  assert.match(underTarget.systemMessage, /under_target/);
-  assert.match(underTarget.metadata.user_markdown, /5% \(under_target, target 15%\)/);
+  assert.deepEqual(invoke(8, 0), {});
+  assert.equal(control().status, 'under_target');
   assert.equal((await api('ratio-host')).session.actual_gpt_share, 5);
   receipt('a', 'ratio-host', 38_000);
   assert.deepEqual(invoke(8, 1), {});
-  const overTarget = invoke(15, 0).injectSteps[0].systemMessage;
-  assert.match(overTarget.systemMessage, /over_target.*Keep consults compact.*Never dispatch solely to pad metrics/);
-  assert.match(overTarget.metadata.user_markdown, /50% \(over_target, target 15%\)/);
-  assert.doesNotMatch(onTarget.systemMessage + underTarget.systemMessage + overTarget.systemMessage, /\d+(?:\.\d+)?%/);
+  assert.deepEqual(invoke(15, 0), {});
+  assert.equal(control().status, 'over_target');
+  assert.equal(control().share, 50);
 
   receipt('a', 'ratio-host', 50_800);
-  const stillOverTarget = invoke(20, 0).injectSteps[0].systemMessage;
-  assert.equal(stillOverTarget.systemMessage, overTarget.systemMessage);
-  assert.match(stillOverTarget.metadata.user_markdown, /57\.2% \(over_target, target 15%\)/);
+  assert.deepEqual(invoke(20, 0), {});
+  assert.equal(control().share, 57.2);
   assert.deepEqual(invoke(20, 1), {});
 });
 
@@ -3082,7 +3079,7 @@ test('standalone NDJSON MCP serves the inline launcher and preserves cross-direc
   send({ method: 'notifications/initialized' });
   assert.deepEqual((await request('ping')).result, {});
   const { tools } = (await request('tools/list')).result;
-  assert.deepEqual(tools.map(({ name }) => name), ['gpt_run', 'gpt_ask', 'gpt_ctl', 'gpt_swarm', 'gpt_board']);
+  assert.deepEqual(tools.map(({ name }) => name), ['gpt_run', 'gpt_ask', 'gpt_ctl', 'gpt_swarm', 'gpt_board', 'gpt_media']);
   assert.deepEqual(tools.filter(({ _meta }) => _meta).map(({ name, _meta }) => ({ name, _meta })),
     ['gpt_run', 'gpt_swarm'].map((name) => ({ name, _meta: { ui: { resourceUri: launcherResource.uri } } })));
   assert.ok(tools.every((tool) => !Object.hasOwn(tool, 'meta')));

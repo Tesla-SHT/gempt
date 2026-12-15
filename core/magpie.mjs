@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import {
   DEFAULT_MAGPIE_URL, DEFAULT_TIERS, DEFAULT_UTILITY, expandUser,
-  isPairingModelId, normalizeGatewayUrl, readJsonSafe,
+  isPairingModelId, normalizeGatewayUrl, normalizeMedia, readJsonSafe, resolveMagpieConfigDir,
 } from './config.mjs';
 
 const MODEL_UNAVAILABLE_ERR_RE = /model_not_found|model_not_in_accessible_catalog|not supported when using|does not exist|no longer supported|model[^.\n]*not available|unknown model/i;
@@ -42,7 +42,7 @@ export function matchesMagpieConfigDir(baseUrl, magpieConfigDir) {
 
 export function magpieCatalogFingerprint(magpieConfigDir, baseUrl = DEFAULT_MAGPIE_URL) {
   if (!matchesMagpieConfigDir(baseUrl, magpieConfigDir)) return '';
-  return ['gateway.json', 'providers.json', 'logins.json', 'usage.jsonl'].map((name) => {
+  return ['gateway.json', 'providers.json', 'settings.json', 'logins.json', 'usage.jsonl'].map((name) => {
     try {
       const st = statSync(join(magpieConfigDir, name));
       return `${st.mtimeMs}:${st.size}`;
@@ -85,9 +85,10 @@ export function readMagpieLocalAvailability(magpieConfigDir) {
   const deadProviders = new Set();
   const latestActiveByProvider = new Map();
   const unavailableModels = new Set();
+  const mediaIds = new Set();
 
   if (!magpieConfigDir) {
-    return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups };
+    return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups, mediaIds };
   }
 
   const providersDoc = readJsonSafe(join(magpieConfigDir, 'providers.json'));
@@ -96,6 +97,14 @@ export function readMagpieLocalAvailability(magpieConfigDir) {
       const pid = typeof provider?.id === 'string' ? provider.id.trim() : '';
       if (!pid) continue;
       if (provider.noModels === true) noModelsProviders.add(pid);
+      if (Array.isArray(provider.models)) {
+        for (const model of provider.models) {
+          if (typeof model !== 'string' || !/^\S{1,256}$/.test(model)) continue;
+          if (['image', 'music', 'video'].includes(classifyModelModality(model))) {
+            mediaIds.add(model.startsWith(`${pid}/`) ? model : `${pid}/${model}`);
+          }
+        }
+      }
       if (typeof provider.key === 'string' && provider.key.trim()) keyedProviders.add(pid);
       if (Array.isArray(provider.delisted)) {
         for (const model of provider.delisted) {
@@ -189,7 +198,7 @@ export function readMagpieLocalAvailability(magpieConfigDir) {
     }
   }
 
-  return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups };
+  return { noModelsProviders, delistedModels, deadProviders, unavailableModels, groups, mediaIds };
 }
 
 export function defaultGatewayFromEnv() {
@@ -253,6 +262,39 @@ export function resolveExcludedTokens(cfg) {
 function isExcludedModel(id, excludedTokens) {
   const lower = String(id || '').toLowerCase();
   return excludedTokens.some((tok) => lower.includes(tok));
+}
+
+function blockedLocally(id, availability) {
+  const provider = id.split('/')[0];
+  return availability && (availability.noModelsProviders.has(provider) || availability.deadProviders.has(provider)
+    || availability.delistedModels.has(id) || availability.unavailableModels.has(id));
+}
+
+export function classifyModelModality(modelId) {
+  const id = String(modelId || '').trim().toLowerCase().split('/').pop();
+  if (/(?:^|[-_.])(?:embed(?:ding)?s?|rerank(?:er)?)(?:[-_.]|$)/.test(id)) return 'embedding';
+  if (/(?:^|[-_.])(?:whisper|stt|transcribe|speech-to-text)(?:[-_.]|$)/.test(id)) return 'audio_stt';
+  if (/(?:^|[-_.])(?:tts|text-to-speech)(?:[-_.]|$)/.test(id)) return 'audio_tts';
+  if (/^(?:veo|sora|seedance|grok-imagine-video|happywan|wan-)/.test(id)) return 'video';
+  if (/^(?:lyria|music|suno)/.test(id)) return 'music';
+  if (/^(?:(?:gemini-)?nano-banana|gpt-image|imagen|seedream|grok-imagine-image)|-image(?:$|-preview\b)/.test(id)) return 'image';
+  return 'text';
+}
+
+const preferredMedia = { image: 'gemini-app/nano-banana-3', music: 'gemini-app/lyria-3.5', video: 'gemini-app/veo-3' };
+
+export function resolveMediaSettings(config, probe) {
+  const media = normalizeMedia(config?.media);
+  const inherited = normalizeMedia(probe?.media_settings);
+  for (const [modality, preferred] of Object.entries(preferredMedia)) {
+    const field = `${modality}Gen`;
+    const ids = probe?.media_models?.[modality] || [];
+    media[field] ||= inherited[field] || (ids.includes(preferred) ? preferred : ids[0]) || '';
+  }
+  media.vision ||= inherited.vision || probe?.gemini_models?.[0] || '';
+  media.imageResolution ||= inherited.imageResolution;
+  media.imageTimeout ||= inherited.imageTimeout;
+  return media;
 }
 
 function isGptOrCodexModel(item) {
@@ -334,7 +376,7 @@ export function pickDelegatePlan(probe) {
   const subscription = pickSubscriptionPlan(probe);
   if (subscription) return subscription;
   const available = (probe.models || []).filter(id => isPairingModelId(id)
-    && !/(?:embedding|rerank|image|tts|whisper|veo)/i.test(id));
+    && classifyModelModality(id) === 'text');
   const preferred = available.filter(id => /(?:^|[/-])gpt(?:[/-]|$)/i.test(id));
   const models = preferred.length ? preferred : available;
   return pickTierPlan(models, probe.utility_candidates?.length ? probe.utility_candidates : models);
@@ -376,20 +418,14 @@ export function pickTierPlan(models, utilityIds) {
   };
 }
 
-function isGeminiCandidate(id, excludedTokens) {
-  const raw = String(id || '').trim();
-  const lower = raw.toLowerCase();
-  if (!raw || isExcludedModel(raw, excludedTokens)) return false;
-  if (!lower.includes('gemini')) return false;
-  return !['embedding', 'tts', 'image', 'imagen', 'veo'].some((bad) => lower.includes(bad));
-}
-
 function emptyProbeResult(url, error) {
   return {
     reachable: false,
     url,
     total_models: 0,
     models: [],
+    text_models: [],
+    media_models: { image: [], music: [], video: [] },
     unavailable_models: [],
     codex_models: [],
     openai_models: [],
@@ -402,20 +438,31 @@ function emptyProbeResult(url, error) {
 
 export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs = 2000, excludedTokens = [], options = {}) {
   const cleanedUrl = String(baseUrl || DEFAULT_MAGPIE_URL).replace(/\/+$/, '');
-  const magpieConfigDir = typeof options?.magpieConfigDir === 'string' ? options.magpieConfigDir.trim() : '';
+  const magpieConfigDir = resolveMagpieConfigDir(options?.magpieConfigDir);
+  const local = matchesMagpieConfigDir(cleanedUrl, magpieConfigDir);
+  const settings = local ? readJsonSafe(join(magpieConfigDir, 'settings.json')) : null;
+  const { outputDir, ...mediaSettings } = normalizeMedia(settings);
+  const availability = local ? readMagpieLocalAvailability(magpieConfigDir) : null;
+  const mediaModels = { image: [], music: [], video: [] };
+  const allowed = id => id && !(apiKey && (id === apiKey || (apiKey.length >= 8 && id.includes(apiKey)))) && !isExcludedModel(id, excludedTokens);
+  for (const id of availability?.mediaIds || []) {
+    if (allowed(id) && !blockedLocally(id, availability)) mediaModels[classifyModelModality(id)].push(id);
+  }
+  const mediaFields = { media_models: mediaModels, media_settings: mediaSettings };
+  const failure = (error) => ({ ...emptyProbeResult(cleanedUrl, error), ...mediaFields });
   let parsed;
   try {
-    parsed = new URL(`${cleanedUrl}/v1/models`);
+    parsed = new URL(`${cleanedUrl.replace(/\/v1$/, '')}/v1/models`);
   } catch (err) {
-    return Promise.resolve(emptyProbeResult(cleanedUrl, err.message));
+    return Promise.resolve(failure(err.message));
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return Promise.resolve(emptyProbeResult(cleanedUrl, `Unsupported scheme: ${parsed.protocol}`));
+    return Promise.resolve(failure(`Unsupported scheme: ${parsed.protocol}`));
   }
 
   const client = parsed.protocol === 'https:' ? https : http;
   const headers = { Accept: 'application/json' };
-  if (apiKey && !/^[\x20-\x7e]+$/.test(apiKey)) return Promise.resolve(emptyProbeResult(cleanedUrl, 'Invalid gateway credential.'));
+  if (apiKey && !/^[\x20-\x7e]+$/.test(apiKey)) return Promise.resolve(failure('Invalid gateway credential.'));
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
   return new Promise((resolveProbe) => {
@@ -424,7 +471,7 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
-      resolveProbe(result);
+      resolveProbe({ ...result, ...mediaFields });
     };
 
     const req = client.request(
@@ -452,13 +499,10 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
             const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
             if (totalBytes > maxBytes || !Array.isArray(body?.data)) throw new Error('Invalid model catalog');
             const models = body.data;
-            const availability = matchesMagpieConfigDir(cleanedUrl, magpieConfigDir)
-              ? readMagpieLocalAvailability(magpieConfigDir)
-              : null;
             const candidates = [];
             for (const item of models) {
               const id = typeof item?.id === 'string' ? item.id : '';
-              if (!id || (apiKey && (id === apiKey || (apiKey.length >= 8 && id.includes(apiKey)))) || isExcludedModel(id, excludedTokens)) continue;
+              if (!allowed(id)) continue;
               candidates.push({ item, id });
             }
 
@@ -470,16 +514,7 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
                 groupCandidates.push(id);
                 continue;
               }
-              const providerId = id.includes('/') ? id.split('/')[0] : '';
-              const blocked = Boolean(
-                availability && (
-                  availability.noModelsProviders.has(providerId)
-                  || availability.deadProviders.has(providerId)
-                  || availability.delistedModels.has(id)
-                  || availability.unavailableModels.has(id)
-                ),
-              );
-              if (blocked) unavailableSet.add(id);
+              if (blockedLocally(id, availability)) unavailableSet.add(id);
               else survivingIds.add(id);
             }
 
@@ -510,6 +545,7 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
             }
 
             const visibleIds = [];
+            const textModels = [];
             const codexSet = new Set();
             const openaiSet = new Set();
             const geminiSet = new Set();
@@ -520,9 +556,13 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
               const label = String(item?.magpie_label || '').toLowerCase();
               const isGroup = id.startsWith('group/') || id.startsWith('auto/') || label.includes('routing group');
               visibleIds.push(id);
-              if (isGeminiCandidate(id, excludedTokens)) {
-                geminiSet.add(id);
+              const modality = classifyModelModality(id);
+              if (modality !== 'text') {
+                if (mediaModels[modality] && !mediaModels[modality].includes(id)) mediaModels[modality].push(id);
+                continue;
               }
+              textModels.push(id);
+              if (id.toLowerCase().includes('gemini')) geminiSet.add(id);
               if (isGroup) {
                 if (isUtilityCandidate(item, excludedTokens)) utilSet.add(id);
               } else if (id.startsWith('codex/')) {
@@ -546,6 +586,7 @@ export function probeMagpie(baseUrl = DEFAULT_MAGPIE_URL, apiKey = '', timeoutMs
               url: cleanedUrl,
               total_models: visibleIds.length,
               models: visibleIds,
+              text_models: textModels,
               unavailable_models: [...unavailableSet],
               codex_models: codexModels,
               openai_models: openaiModels,

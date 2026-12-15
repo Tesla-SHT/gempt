@@ -130,7 +130,7 @@ test('PP#3: recentFailures is conversation-scoped and ignores upstream quota/inf
 });
 
 test('PP#4: non-code everyday workspaces and browser/campus ops are not hijacked under balanced mode', (t) => {
-  assert.equal(turnQuotas({ profile: 'balanced', status: 'under_target', deep: false }, false).workspace_reads, 1);
+  assert.equal(turnQuotas({ profile: 'balanced', status: 'under_target' }).workspace_reads, 2);
 
   const root = makeTemp(t);
   const docsDir = join(root, 'courses');

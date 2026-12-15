@@ -128,7 +128,7 @@ function renderWorkSplit(state) {
 
 function renderPairings(state) {
     const list = ctx.$('pairing-options');
-    const models = state.magpie?.models || [];
+    const models = state.magpie?.text_models || state.magpie?.models || [];
     const unavailable = new Set(state.magpie?.unavailable_models || []);
     for (const [family, current] of Object.entries(state.pairings || {})) {
       let select = list.querySelector(`[name="pair-${family}"]`);

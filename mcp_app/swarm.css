@@ -183,8 +183,28 @@
     overflow: auto;
     padding: 12px var(--reading-pad) 24px;
   }
-  .swarm-overview-col { display: grid; gap: 12px; }
-  .swarm-threads { display: grid; gap: 10px; }
+  .swarm-overview-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .swarm-threads { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .sw-progress-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+  .sw-task-ring { width: 52px; height: 52px; flex: none; }
+  .sw-task-ring circle { stroke: var(--line); stroke-width: 4; fill: none; }
+  .sw-task-ring .progress { stroke: var(--info); }
+  .sw-task-ring text { fill: var(--fg); font: 650 11px var(--mono); }
+  .sw-progress-caption { display: grid; gap: 4px; font-size: 12px; }
+  .sw-progress-caption span, .sw-active-run span { font-size: 11px; color: var(--muted-ink); }
+  .sw-member-shortcuts, .sw-active-runs, .sw-channel-tabs, .sw-agent-toggles {
+    display: flex; gap: 5px; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin;
+  }
+  .sw-member-shortcuts { flex: 1 1 160px; }
+  .sw-bee-filter { flex: none; display: grid; justify-items: center; gap: 3px; background: transparent; color: var(--muted-ink); font-size: 11px; padding: 4px; border: none; border-radius: 6px; }
+  .sw-bee-filter span:last-child { max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sw-active-runs { flex-basis: 100%; gap: 8px; }
+  .sw-active-run { flex: 1 0 min(200px, 85%); min-width: 0; display: grid; align-content: start; text-align: start; gap: 4px; padding: 9px 12px; border: 1px solid var(--line); border-inline-start: 3px solid var(--info); background: var(--surface); border-radius: 6px; color: var(--fg); font-size: 12px; }
+  .sw-active-run[data-state="waiting_reply"] { border-inline-start-color: var(--warn); }
+  .sw-active-run > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sw-active-run .sw-run-detail { color: var(--fg); }
+  .sw-active-run:hover, .sw-bee-filter:hover, .sw-channel-tab:hover, .sw-agent-toggle:hover { background: var(--hover); color: var(--fg); }
+  :is(.sw-active-run, .sw-bee-filter, .sw-channel-tab, .sw-agent-toggle):focus-visible { outline-offset: -2px; }
   .swarm-card {
     border: 1px solid var(--line);
     border-radius: 8px;
@@ -312,6 +332,11 @@
   .swarm-worker-state[data-state="waiting"] { color: var(--ok); }
   .swarm-worker-state[data-state="waiting_reply"] { color: var(--warn); font-weight: 600; }
   .swarm-worker-state[data-state="killed"] { color: var(--err); }
+  .swarm-worker-state:is([data-state="needs_you"], [data-state="stuck"], [data-state="error"], [data-state="waiting_on"]) {
+    color: var(--warn); font-weight: 650; background: color-mix(in srgb, currentColor 10%, transparent); padding: 2px 6px; border-radius: 4px; overflow-wrap: anywhere;
+  }
+  .swarm-worker-state[data-state="error"] { color: var(--err); }
+  .sw-member-search { width: 100%; margin-block-end: 8px; padding: 7px 10px; background: var(--bg); border: 1px solid var(--panel-border); border-radius: 6px; color: var(--fg); }
   .swarm-cli-pill {
     display: inline-flex;
     align-items: center;
@@ -716,6 +741,15 @@
   .sw-tool-row, .sw-hive-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
   .sw-tool-row select, #swarm-target, .sw-tool-row input:not([type="checkbox"],[type="range"]) { background: var(--bg); color: var(--fg); border: 1px solid var(--panel-border); border-radius: 6px; padding: 4px 7px; min-width: 0; max-width: 100%; }
   #swarm-search { flex: 1; }
+  #swarm-history-status { max-width: 52%; color: var(--muted-ink); }
+  #swarm-filter-toggle.active::after { content: ""; display: inline-block; margin-inline-start: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--info); }
+  .sw-channel-tabs { flex: 1 1 150px; gap: 2px; }
+  #swarm-channel-actions { max-width: 100%; font-size: 12px; }
+  #swarm-channel-actions[open], .sw-agent-toggles { flex-basis: 100%; }
+  .sw-channel-tab, .sw-agent-toggle { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--muted-ink); font-size: 12px; white-space: nowrap; }
+  .sw-channel-tab[aria-selected="true"], .sw-agent-toggle[aria-pressed="true"] { color: var(--fg); background: var(--swarm-tab); font-weight: 600; }
+  .sw-channel-tab.archived, .sw-agent-toggle[aria-pressed="false"] { text-decoration: line-through; color: var(--faint); }
+  .sw-chip-count { color: var(--muted-ink); font: 11px var(--mono); background: color-mix(in srgb, var(--fg) 6%, transparent); padding: 1px 5px; border-radius: 8px; }
   .sw-playback button, .sw-hive-tools button { border: 1px solid var(--panel-border); background: var(--bg); color: var(--muted-ink); padding: 3px 8px; border-radius: 6px; }
   .sw-playback [aria-pressed="true"] { font-weight: 650; color: var(--fg); background: var(--selected); }
   .sw-tool-row label, #swarm-target-label { font-size: 12px; color: var(--muted-ink); }
@@ -899,6 +933,11 @@
   #swarm-reel summary { padding: 8px; }
   #swarm-narrator { border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
   #swarm-narrator header { justify-content: space-between; color: var(--muted-ink); font-size: 12px; }
+  #swarm-narrator-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .sw-narrator-badge { font-weight: 600; color: var(--info); padding: 2px 6px; border-radius: 4px; background: color-mix(in srgb, currentColor 10%, transparent); }
+  .sw-narrator-badge:is([data-state="paused"], [data-state="stale"]) { color: var(--warn); }
+  .sw-narrator-notice, .sw-narrator-badge[data-reason="error"] { color: var(--err); }
+  .sw-narrator-freshness { font-variant-numeric: tabular-nums; }
   #swarm-narrator iframe { display: block; width: 100%; min-height: 120px; border: 0; }
   .sw-narrator-items h3 { font-size: 12px; color: var(--muted-ink); }
   .sw-narrator-items p { overflow-wrap: anywhere; }

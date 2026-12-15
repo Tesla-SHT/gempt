@@ -1,13 +1,100 @@
 import { formatRootRunTotals, orderRunFamily } from "../../magpie_plugin/ui/app.js";
-import { memberGroups } from "../swarm-view-state.js";
 import { createBeeAvatar } from "../swarm-visuals.js";
 import { errorText, locale } from "../../magpie_plugin/ui/i18n.js";
 import { bindFormSubmit } from "../../magpie_plugin/ui/form.js";
 import { tr, WORKER_STATUS_LABELS } from "./i18n.js";
 import { agentPaletteIndex, node } from "./board.js";
+import { workerVisualState } from "./overview.js";
 
 const bi = (zh, en, ...args) => (locale() === "en" ? en : zh).replace(/\{(\d+)\}/g, (_, i) => args[i] ?? "");
 const CUSTOM_MODEL_SENTINEL = "__custom__";
+const isCoordinator = worker => worker.role === "coordinator" || worker.name === "coordinator";
+const isKilled = worker => worker.killed || (worker.state || worker.status) === "killed";
+const issueKinds = new Set(["stuck", "error", "failure", "quota"]);
+const sender = post => post?.from_agent ?? post?.agent;
+
+export function rosterSignals(overview, boardBySeq = new Map((overview.messages || []).map(post => [post.seq, post]))) {
+  const roster = overview.roster || overview.members || [];
+  const team = new Set(roster.filter(worker => !["monitor", "narrator"].includes(worker.role)).map(worker => worker.name));
+  const coordinator = roster.find(isCoordinator)?.name || "coordinator";
+  const lastByMember = new Map();
+  let latest;
+  for (const post of boardBySeq.values()) {
+    const from = sender(post);
+    if (post.control || !team.has(from)) continue;
+    if (post.seq > (lastByMember.get(from)?.seq || 0)) lastByMember.set(from, post);
+    if (post.seq > (latest?.seq || 0)) latest = post;
+  }
+  const alerts = new Map();
+  for (const alert of overview.system_attention || overview.systemAttention || overview.attention || []) {
+    if (!alert || alert.historical || !(issueKinds.has(alert.kind) || ["waiting_approval", "waiting_gemini"].includes(alert.kind))) continue;
+    alerts.set(alert.agent ?? alert.member, alert);
+  }
+  const closed = sender(latest) === coordinator && /^\s*(?:@[\w-]+[\s,:–—-]*)*[*`_]*\[done\]/i.test(latest.text)
+    && !alerts.size && !roster.some(worker => team.has(worker.name) && !isKilled(worker) && (worker.state || worker.status) === "working");
+  const attention = overview.view?.json?.attention;
+  if (!closed && Array.isArray(attention)) {
+    for (const item of attention) {
+      if (!Array.isArray(item?.refs) || !item.title || !(issueKinds.has(item.kind) || ["decision", "review"].includes(item.kind))) continue;
+      const member = item.refs.find(ref => team.has(ref?.member) && ref.member !== coordinator)?.member
+        || sender(boardBySeq.get(item.refs.find(ref => ref?.seq)?.seq));
+      if (!member || alerts.has(member) || member === coordinator) continue;
+      alerts.set(member, item);
+    }
+  }
+  const signals = new Map();
+  for (const worker of roster) {
+    const { name } = worker;
+    if (isKilled(worker)) continue;
+    const alert = alerts.get(name);
+    const state = worker.state || worker.status;
+    const visual = workerVisualState(worker);
+    const detail = alert?.text || alert?.detail || alert?.title || worker.failure?.text || "";
+    const stuck = alert?.kind === "stuck" || state === "stuck";
+    const error = issueKinds.has(alert?.kind) || worker.failure || worker.is_failed || worker.quota_paused_seq
+      || visual === "failed" || ["error", "failed"].includes(state);
+    const issue = stuck ? "stuck" : error ? "error" : "";
+    const ask = !closed && isCoordinator(worker) && state === "waiting" && worker.replied && worker.replyAsk;
+    const approval = alert?.kind === "waiting_approval" || [state, worker.run_state, worker.telemetry?.state].includes("waiting_approval");
+    if (ask || approval || state === "needs_you" || (issue && isCoordinator(worker))) {
+      signals.set(name, { state: "needs_you", issue, detail: detail || ask || "" });
+    } else if (issue) {
+      signals.set(name, { state: issue, detail });
+    } else if (!closed && !worker.is_done && !["finished", "cancelled"].includes(visual)) {
+      const last = lastByMember.get(name);
+      let waitingOn = worker.waiting_on || worker.waiting_for;
+      if (!waitingOn && (alert || worker.telemetry?.state === "waiting_gemini" || worker.run_state === "waiting_gemini")) waitingOn = coordinator;
+      if (!waitingOn && last && !last.all && ["waiting", "waiting_reply"].includes(state)
+        && (state === "waiting_reply" || /[?？]|could you|can you|please|ping me|waiting on|请|等待/i.test(last.text))) {
+        const target = last.mentions?.find(other => other !== name && team.has(other));
+        if (target && (lastByMember.get(target)?.seq || 0) <= last.seq) waitingOn = target;
+      }
+      if (typeof waitingOn === "string" && waitingOn) {
+        signals.set(name, { state: "waiting_on", waitingOn: waitingOn.replace(/^@/, ""), detail });
+      }
+    }
+  }
+  return signals;
+}
+
+function signalLabel(signal) {
+  switch (signal?.state) {
+    case "needs_you": return bi("需要你处理", "Needs you");
+    case "stuck": return bi("停滞", "Stuck");
+    case "error": return bi("错误", "Error");
+    case "waiting_on": return bi("等待 @{0}", "Waiting on @{0}", signal.waitingOn);
+    default: return "";
+  }
+}
+
+export function memberMatches(worker, query, signal) {
+  const term = query.trim().toLowerCase();
+  if (!term) return true;
+  return [`@${worker.name}`, worker.role, worker.display_title, worker.title, worker.model, worker.cli, worker.workspace_mode,
+    worker.workspace, worker.worktree_path, worker.task_summary, worker.task, worker.brief, worker.activity,
+    worker.telemetry?.last_message, worker.state, worker.status, worker.channels?.join(" "), worker.error,
+    worker.waiting_on, signal?.state, signal?.detail, signalLabel(signal)].join(" ").toLowerCase().includes(term);
+}
 
 export function normalizeModelCatalog(payload) {
   const raw = Array.isArray(payload)
@@ -32,6 +119,17 @@ export function normalizeModelCatalog(payload) {
 }
 
 export function swarmRoster(ctx) {
+  let search;
+  let groups;
+
+  function resetMemberSearch() {
+    if (search?.value) {
+      search.value = "";
+      search.oninput();
+    }
+    if (groups) delete groups.dataset.key;
+  }
+
   async function loadAvailableModels() {
     if (ctx.modelsLoaded || ctx.modelsLoading) return ctx.availableModels || [];
     ctx.modelsLoading = true;
@@ -217,7 +315,7 @@ export function swarmRoster(ctx) {
     return panel;
   }
 
-  function renderWorkerRow(worker) {
+  function renderWorkerRow(worker, signal) {
     const li = node("li", "", "swarm-worker-row");
     li.dataset.worker = worker.name;
     li.dataset.state = worker.state || "";
@@ -233,13 +331,18 @@ export function swarmRoster(ctx) {
     const dot = node("span", "", "swarm-dot");
     const nameEl = node("span", worker.name, "swarm-worker-name mono");
     nameEl.dataset.palette = agentPaletteIndex(worker.name);
-    const state = worker.telemetry?.state === "waiting_gemini" || worker.telemetry?.state === "waiting_approval"
-      ? "waiting_reply" : worker.state;
+    const awaitingReply = ["waiting_gemini", "waiting_approval"].includes(worker.telemetry?.state);
+    const state = isKilled(worker) ? "killed" : awaitingReply ? "waiting_reply" : worker.state;
     dot.dataset.state = state;
-    const stateLabel = node("span", tr(WORKER_STATUS_LABELS[state] || "未知"), "swarm-worker-state");
-    stateLabel.dataset.state = state || "";
+    const stateLabel = node("span", signalLabel(signal) || tr(WORKER_STATUS_LABELS[state] || "未知"), "swarm-worker-state");
+    stateLabel.dataset.state = signal?.state || state || "";
 
     top.append(createBeeAvatar(worker.name, worker.state), dot, nameEl, stateLabel);
+    if (signal?.issue) {
+      const issue = node("span", signalLabel({ state: signal.issue }), "swarm-worker-state");
+      issue.dataset.state = signal.issue;
+      top.append(issue);
+    }
     if (["monitor", "narrator"].includes(worker.role)) top.append(node("span", tr(worker.role === "monitor" ? "监控员" : "记录员"), "sw-meta-pill"));
     if (worker.name === (ctx.overview.self?.name ?? ctx.overview.self)) top.append(node("span", tr("你"), "sw-meta-pill"));
     if (worker.unread) {
@@ -297,6 +400,9 @@ export function swarmRoster(ctx) {
       errEl.title = worker.error;
       main.append(errEl);
     }
+    if (signal?.detail && signal.detail !== worker.error && signal.detail !== summary) {
+      main.append(node("p", signal.detail, "swarm-worker-wait"));
+    }
 
     if (details.childNodes.length) {
       const key = ctx.selectedSwarmId + "/" + worker.name;
@@ -307,7 +413,7 @@ export function swarmRoster(ctx) {
       main.append(more);
     }
     const activity = worker.activity || worker.telemetry?.last_message;
-    if (activity && ["working", "waiting_reply"].includes(state)) {
+    if (activity && !["stuck", "error"].includes(signal?.state) && !signal?.issue && ["working", "waiting_reply"].includes(state)) {
       const current = node("p", activity, "sw-member-activity");
       current.title = activity;
       main.append(current);
@@ -322,10 +428,10 @@ export function swarmRoster(ctx) {
       li.onclick = event => { if (!event.target.closest("button,summary,a,input,select,textarea")) jump(); };
     }
 
-    const canControl = !ctx.opaqueWriteBlocked && Boolean(ctx.actionTarget(worker));
+    const canControl = !isKilled(worker) && !ctx.opaqueWriteBlocked && Boolean(ctx.actionTarget(worker));
     const canInterrupt = canControl && Boolean(worker.run_id)
       && (worker.telemetry?.can_interrupt ?? (worker.state === "working" || worker.state === "waiting_reply"));
-    const canKill = canControl && worker.state !== "killed" && worker.role !== "coordinator";
+    const canKill = canControl && !isCoordinator(worker);
 
     if (canInterrupt) {
       const isConfirm = ctx.pendingConfirm?.action === "interrupt" && ctx.pendingConfirm?.name === worker.name;
@@ -365,7 +471,7 @@ export function swarmRoster(ctx) {
       actions.append(btn);
     }
 
-    if (canControl && worker.role !== "coordinator" && ["waiting", "stopped"].includes(worker.state)) {
+    if (canControl && !isCoordinator(worker) && ["waiting", "stopped"].includes(worker.state)) {
       const form = node("form", "", "sw-tool-row sw-model-form");
       const picker = buildModelPicker({ currentModel: worker.model || "", allowAuto: false, disabled: Boolean(ctx.busyWorkerAction) });
       const submit = node("button", tr("切换模型"), "btn-ghost");
@@ -388,37 +494,74 @@ export function swarmRoster(ctx) {
   function renderMembers() {
     if (!ctx.modelsLoaded && !ctx.modelsLoading) void loadAvailableModels();
     const root = ctx.$("swarm-members");
-    const visible = ctx.overview.roster.filter((worker) => ctx.showKilled || worker.state !== "killed");
-    const children = new Set(visible.filter((worker) => worker.parent_run_id).map((worker) => worker.run_id));
-    const roots = new Set(visible.filter((worker) => !worker.parent_run_id).map((worker) => worker.run_id));
-    const nested = visible.filter((worker) => children.has(worker.run_id) && roots.has(worker.parent_run_id));
-    const grouped = memberGroups(ctx.overview.roster.filter((worker) => !nested.includes(worker)));
-    const hasKilled = ctx.overview.roster.some((worker) => worker.killed || worker.state === "killed");
+    if (!search) {
+      search = node("input", "", "sw-member-search");
+      search.id = "swarm-member-search";
+      search.type = "search";
+      search.autocomplete = "off";
+      groups = node("div");
+      root.replaceChildren(search, groups);
+    }
+    search.placeholder = bi("搜索成员", "Search members");
+    search.setAttribute("aria-label", search.placeholder);
+    const roster = ctx.overview.roster;
+    const signals = rosterSignals(ctx.overview, ctx.boardBySeq);
     const toggle = ctx.$("swarm-show-killed");
-    toggle.parentElement.hidden = !hasKilled;
-    const key = JSON.stringify([locale(), grouped, nested, ctx.overview.self, ctx.showKilled, ctx.pendingConfirm,
+    toggle.parentElement.hidden = !roster.some(isKilled);
+    const key = JSON.stringify([locale(), ctx.selectedSwarmId, roster, [...signals], ctx.overview.self, ctx.showKilled, ctx.pendingConfirm,
       ctx.busyWorkerAction, ctx.opaqueWriteBlocked, ctx.availableModels || [], Boolean(ctx.addWorkerOpen), Boolean(ctx.addingWorker)]);
-    if (root.dataset.key === key) return;
-    if (!ctx.busyWorkerAction && !ctx.addingWorker && root.contains(document.activeElement)
+    if (groups.dataset.key === key) return;
+    if (!ctx.busyWorkerAction && !ctx.addingWorker && groups.contains(document.activeElement)
       && document.activeElement.matches?.("input, textarea, select")
       && document.activeElement.closest(".sw-model-form, .sw-add-worker-panel")) return;
-    root.dataset.key = key;
+    groups.dataset.key = key;
+    const visible = roster.filter(worker => ctx.showKilled || !isKilled(worker));
+    const roots = new Set(visible.filter(worker => !worker.parent_run_id && worker.run_id).map(worker => worker.run_id));
+    const grouped = { coordinator: [], active: [], waiting: [], killed: [] };
+    const nested = [];
+    for (const worker of visible) {
+      if (isCoordinator(worker)) grouped.coordinator.push(worker);
+      else if (roots.has(worker.parent_run_id)) nested.push(worker);
+      else if (isKilled(worker)) grouped.killed.push(worker);
+      else if (signals.has(worker.name) || ["working", "waiting_reply"].includes(worker.state)) grouped.active.push(worker);
+      else grouped.waiting.push(worker);
+    }
     const nodes = [];
+    const filters = [];
     const addCard = renderAddWorkerCard();
     if (addCard) nodes.push(addCard);
     for (const [state, rows] of Object.entries(grouped)) {
-      if (!rows.length || (state === "killed" && !ctx.showKilled)) continue;
+      if (!rows.length) continue;
+      rows.sort((left, right) => left.name.localeCompare(right.name));
       const section = node("section", "", "sw-member-group");
       section.dataset.state = state;
-      const names = { active: "运行中", waiting: "待命", killed: "已终止" };
-      section.append(node("h2", tr(names[state]) + " · " + rows.length));
+      const names = { coordinator: bi("协调者", "Coordinator"), active: bi("活跃", "Active"), waiting: tr("待命"), killed: tr("已终止") };
+      const heading = node("h2");
       const list = node("ul", "", "swarm-worker-list");
       const rowIds = new Set(rows.map((worker) => worker.run_id));
-      list.append(...orderRunFamily([...rows, ...nested.filter((worker) => rowIds.has(worker.parent_run_id))]).map(renderWorkerRow));
-      section.append(list);
+      const family = orderRunFamily([...rows, ...nested.filter(worker => rowIds.has(worker.parent_run_id))]);
+      const items = family.map(worker => renderWorkerRow(worker, signals.get(worker.name)));
+      list.append(...items);
+      section.append(heading, list);
       nodes.push(section);
+      filters.push(query => {
+        const matches = family.map(worker => memberMatches(worker, query, signals.get(worker.name)));
+        const parents = new Set(family.filter((worker, index) => matches[index] && worker.parent_run_id).map(worker => worker.parent_run_id));
+        items.forEach((item, index) => { item.hidden = !matches[index] && !parents.has(family[index].run_id); });
+        const count = matches.filter(Boolean).length;
+        heading.textContent = `${names[state]} · ${count}`;
+        section.hidden = !count;
+        return count;
+      });
     }
-    root.replaceChildren(...nodes);
+    const empty = node("p", bi("没有匹配的成员", "No matching members"), "sw-member-empty");
+    empty.setAttribute("role", "status");
+    groups.replaceChildren(...nodes, empty);
+    search.oninput = () => {
+      const count = filters.reduce((sum, filter) => sum + filter(search.value), 0);
+      empty.hidden = count > 0 || !search.value.trim();
+    };
+    search.oninput();
   }
 
   async function runWorkerAction(action, name, extras = {}) {
@@ -458,5 +601,5 @@ export function swarmRoster(ctx) {
     }
   }
 
-  return { loadAvailableModels, renderWorkerRow, renderMembers, runWorkerAction, submitTitle };
+  return { loadAvailableModels, renderWorkerRow, renderMembers, resetMemberSearch, runWorkerAction, submitTitle };
 }

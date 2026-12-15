@@ -3,6 +3,7 @@ import { hash as digest } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { WORKLOAD } from './assets.mjs';
+import { observeFresh } from './fresh-policy.mjs';
 import { DEFAULT_WORK_SPLIT, hookStatePath, normalizeWorkSplit, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { addReceipt, CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readRunReceiptJournal, runReceiptJournalCurrent, summarizeRunReceipt } from './run-journal.mjs';
 import { indexedRunEntriesCurrent, listIndexedRunEntries, resolveRunDbPath, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
@@ -119,7 +120,7 @@ async function cachedSummaryAsync(cache, key, signature, parse, limit = 64) {
   return value;
 }
 
-const HOST_CACHE_LOGIC_FINGERPRINT = digest('sha256', [CACHE_LOGIC_FINGERPRINT, parseTimestampMs.toString(),
+const HOST_CACHE_LOGIC_FINGERPRINT = digest('sha256', [CACHE_LOGIC_FINGERPRINT, 'host-scoped-readonly-windows-v2', parseTimestampMs.toString(),
   hostFreshSinceMs.toString(), parseTranscriptSummary.toString(), consultSummary.toString()].join('\n'))
   .slice(0, 20);
 
@@ -178,7 +179,6 @@ function validTranscriptPath(path, host) {
 }
 
 function parseTranscriptSummary(text) {
-  const total = { gpt: 0, gemini: 0 };
   const rows = [];
   for (const line of text.split('\n')) {
     if (!line.includes('PLANNER_RESPONSE')) continue;
@@ -189,44 +189,26 @@ function parseTranscriptSummary(text) {
     addReceipt(receipt, row.model, 'antigravity', {
       input_tokens: row.input_tokens, output_tokens: row.output_tokens, cache_read_tokens: row.cache_read_tokens,
     });
-    total.gpt += receipt.gpt;
-    total.gemini += receipt.gemini;
     rows.push([parseTimestampMs(row.created_at ?? row.timestamp ?? row.ts ?? row.t), receipt.gpt, receipt.gemini]);
   }
-  return { total, rows };
+  return rows;
 }
 
-function transcriptCursor(path, stat, text, total) {
-  const bytes = Buffer.from(text);
-  return { path, dev: stat.dev, ino: stat.ino, size: stat.size, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs,
-    offset: stat.size, head_hash: hash(bytes.subarray(0, boundaryBytes)), tail_hash: hash(bytes.subarray(-boundaryBytes)), ...total };
-}
-
-function readTranscriptSummary(path, stat) {
-  return cachedSummary(transcriptSummaries, path, fileSignature(stat), () => {
-    try {
-      const text = readFileSync(path, 'utf8');
-      const summary = parseTranscriptSummary(text);
-      return { summary, cursor: transcriptCursor(path, stat, text, summary.total) };
-    } catch {
-      return null;
-    }
-  });
+function addWindowRows(tokens, rows, sinceMs, nowMs, fallback = null) {
+  for (const [timestamp, gpt, gemini] of rows) {
+    if (!inWindow(timestamp ?? fallback, sinceMs, nowMs)) continue;
+    tokens.gpt += gpt;
+    tokens.gemini += gemini;
+  }
 }
 
 function addWindowedTranscript(tokens, path, host, sinceMs, nowMs) {
   if (!validTranscriptPath(path, host)) return;
-  let stat;
-  try { stat = statSync(path); } catch { return; }
-  const parsed = readTranscriptSummary(path, stat);
-  if (!parsed) return;
-  for (const [timestamp, gpt, gemini] of parsed.summary.rows) {
-    const rowTime = timestamp ?? Math.min(stat.mtimeMs, nowMs ?? stat.mtimeMs);
-    if (!inWindow(rowTime, sinceMs, nowMs)) continue;
-    tokens.gpt += gpt;
-    tokens.gemini += gemini;
-  }
-  return parsed.cursor;
+  try {
+    const stat = statSync(path);
+    const rows = cachedSummary(transcriptSummaries, path, fileSignature(stat), () => parseTranscriptSummary(readFileSync(path, 'utf8')));
+    addWindowRows(tokens, rows, sinceMs, nowMs, Math.min(stat.mtimeMs, nowMs ?? stat.mtimeMs));
+  } catch { return; }
 }
 
 function addTranscript(tokens, path, host, previous) {
@@ -290,40 +272,13 @@ async function cachedBoundaryAsync(handle, previous, path, stat) {
   return { head, tail };
 }
 
-async function readTranscriptSummaryAsync(path, stat) {
-  const signature = fileSignature(stat);
-  const saved = transcriptSummaries.get(path);
-  if (saved?.signature === signature) {
-    transcriptSummaries.delete(path);
-    transcriptSummaries.set(path, saved);
-    return saved.value;
-  }
-  try {
-    const text = await fs.readFile(path, 'utf8');
-    const summary = parseTranscriptSummary(text);
-    const value = { summary, cursor: transcriptCursor(path, stat, text, summary.total) };
-    transcriptSummaries.delete(path);
-    if (transcriptSummaries.size >= 64) transcriptSummaries.delete(transcriptSummaries.keys().next().value);
-    transcriptSummaries.set(path, { signature, value });
-    return value;
-  } catch {
-    return null;
-  }
-}
-
 async function addWindowedTranscriptAsync(tokens, path, host, sinceMs, nowMs) {
   if (!validTranscriptPath(path, host)) return;
-  let stat;
-  try { stat = await fs.stat(path); } catch { return; }
-  const parsed = await readTranscriptSummaryAsync(path, stat);
-  if (!parsed) return;
-  for (const [timestamp, gpt, gemini] of parsed.summary.rows) {
-    const rowTime = timestamp ?? Math.min(stat.mtimeMs, nowMs ?? stat.mtimeMs);
-    if (!inWindow(rowTime, sinceMs, nowMs)) continue;
-    tokens.gpt += gpt;
-    tokens.gemini += gemini;
-  }
-  return parsed.cursor;
+  try {
+    const stat = await fs.stat(path);
+    const rows = await cachedSummaryAsync(transcriptSummaries, path, fileSignature(stat), async () => parseTranscriptSummary(await fs.readFile(path, 'utf8')));
+    addWindowRows(tokens, rows, sinceMs, nowMs, Math.min(stat.mtimeMs, nowMs ?? stat.mtimeMs));
+  } catch { return; }
 }
 
 async function addTranscriptAsync(tokens, path, host, previous) {
@@ -691,14 +646,12 @@ export function hostFreshTokens(conversationId, { sessionsDir, brainDir = proces
     const windowed = cutoffMs !== null;
     const key = hash(conversationId);
     const cachePath = join(sessions, '.fresh-cursors', key);
-    const prior = lastHost?.cachePath === cachePath ? lastHost : {
+    const prior = windowed ? {} : lastHost?.cachePath === cachePath ? lastHost : {
       transcript: readCache(cachePath + '.transcript.json'), files: readCache(cachePath + '.receipts-v2.json'),
     };
     const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
-    const transcript = windowed
-      ? addWindowedTranscript(tokens, path, conversationId, cutoffMs, nowMs)
-      : addTranscript(tokens, path, conversationId, prior.transcript);
-    if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
+    if (windowed) addWindowedTranscript(tokens, path, conversationId, cutoffMs, nowMs);
+    const transcript = windowed ? undefined : addTranscript(tokens, path, conversationId, prior.transcript);
     const snapshot = runSnapshot ?? getRunSnapshot?.() ?? readRunReceiptSnapshot(sessions);
     for (const receipt of snapshot.receipts) {
       if (receipt.host_conversation_id !== conversationId) continue;
@@ -717,26 +670,13 @@ export function hostFreshTokens(conversationId, { sessionsDir, brainDir = proces
       try { stat = statSync(path); } catch { continue; }
       let item = prior.files?.[id];
       if (windowed) {
-        const summary = cachedSummary(sessionReceiptSummaries, path, fileSignature(stat), () => {
+        const summary = cachedSummary(sessionReceiptSummaries, `${conversationId}\0${path}`, fileSignature(stat), () => {
           const row = readJsonSafe(path);
           if (!row) return null;
           return (row.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult'
             ? consultSummary(row, conversationId, stat.mtimeMs) : { total: { gpt: 0, gemini: 0 }, rows: [] };
         });
-        if (!summary) continue;
-        if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini) ||
-            item.gpt !== summary.total.gpt || item.gemini !== summary.total.gemini) {
-          const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-          item = { dev, ino, size, mtimeMs, ctimeMs, ...summary.total };
-          changed = true;
-        }
-        files[id] = item;
-        fileCount++;
-        for (const [timestamp, gpt, gemini] of summary.rows) {
-          if (!inWindow(timestamp, cutoffMs, nowMs)) continue;
-          tokens.gpt += gpt;
-          tokens.gemini += gemini;
-        }
+        if (summary) addWindowRows(tokens, summary.rows, cutoffMs, nowMs);
         continue;
       }
       if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
@@ -752,6 +692,8 @@ export function hostFreshTokens(conversationId, { sessionsDir, brainDir = proces
       tokens.gpt += item.gpt;
       tokens.gemini += item.gemini;
     }
+    if (windowed) return tokens;
+    if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
     if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts-v2.json', files);
     lastHost = { cachePath, transcript, files, fileCount };
   }
@@ -768,15 +710,13 @@ export async function hostFreshTokensAsync(conversationId, { sessionsDir, brainD
   const windowed = cutoffMs !== null;
   const key = hash(conversationId);
   const cachePath = join(sessions, '.fresh-cursors', key);
-  const prior = lastHostAsync?.cachePath === cachePath ? lastHostAsync : {
+  const prior = windowed ? {} : lastHostAsync?.cachePath === cachePath ? lastHostAsync : {
     transcript: await readCacheAsync(cachePath + '.transcript.json'),
     files: await readCacheAsync(cachePath + '.receipts-v2.json'),
   };
   const path = transcriptPath || (brainDir && join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl'));
-  const transcript = windowed
-    ? await addWindowedTranscriptAsync(tokens, path, conversationId, cutoffMs, nowMs)
-    : await addTranscriptAsync(tokens, path, conversationId, prior.transcript);
-  if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
+  if (windowed) await addWindowedTranscriptAsync(tokens, path, conversationId, cutoffMs, nowMs);
+  const transcript = windowed ? undefined : await addTranscriptAsync(tokens, path, conversationId, prior.transcript);
   const snapshot = runSnapshot ?? await getRunSnapshot?.() ?? await readRunReceiptSnapshotAsync(sessions);
   for (const receipt of snapshot.receipts) {
     if (receipt.host_conversation_id !== conversationId) continue;
@@ -795,26 +735,13 @@ export async function hostFreshTokensAsync(conversationId, { sessionsDir, brainD
     try { stat = await fs.stat(path); } catch { continue; }
     let item = prior.files?.[id];
     if (windowed) {
-      const summary = await cachedSummaryAsync(sessionReceiptSummaries, path, fileSignature(stat), async () => {
+      const summary = await cachedSummaryAsync(sessionReceiptSummaries, `${conversationId}\0${path}`, fileSignature(stat), async () => {
         const row = await readJsonAsync(path);
         if (!row) return null;
         return (row.mode ?? (entry.name.startsWith('consult-') && 'consult')) === 'consult'
           ? consultSummary(row, conversationId, stat.mtimeMs) : { total: { gpt: 0, gemini: 0 }, rows: [] };
       });
-      if (!summary) continue;
-      if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini) ||
-          item.gpt !== summary.total.gpt || item.gemini !== summary.total.gemini) {
-        const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-        item = { dev, ino, size, mtimeMs, ctimeMs, ...summary.total };
-        changed = true;
-      }
-      files[id] = item;
-      fileCount++;
-      for (const [timestamp, gpt, gemini] of summary.rows) {
-        if (!inWindow(timestamp, cutoffMs, nowMs)) continue;
-        tokens.gpt += gpt;
-        tokens.gemini += gemini;
-      }
+      if (summary) addWindowRows(tokens, summary.rows, cutoffMs, nowMs);
       continue;
     }
     if (!sameFile(item, stat) || !Number.isFinite(item.gpt) || !Number.isFinite(item.gemini)) {
@@ -830,6 +757,8 @@ export async function hostFreshTokensAsync(conversationId, { sessionsDir, brainD
     tokens.gpt += item.gpt;
     tokens.gemini += item.gemini;
   }
+  if (windowed) return tokens;
+  if (transcript !== prior.transcript && (transcript || prior.transcript)) saveCache(cachePath + '.transcript.json', transcript ?? {});
   if (changed || fileCount !== (prior.fileCount ?? Object.keys(prior.files ?? {}).length)) saveCache(cachePath + '.receipts-v2.json', files);
   lastHostAsync = { cachePath, transcript, files, fileCount };
   return tokens;
@@ -856,68 +785,49 @@ export async function readHostFreshRatioAsync(conversationId, options = /** @typ
   return epochRatio(tokens, normalizeWorkSplit(options.profile), sinceMs === null ? state?.fresh_epoch : undefined);
 }
 
-function applyFreshControl(host, state, tokens, options, refreshWarmup) {
-  const { profile } = options;
-  const turn = state.turn_key || 'initial';
+function cachedControl(state, profile, refreshWarmup) {
   const cached = state.fresh_control;
-  if (cached?.turn === turn && cached.profile === profile
+  if (cached?.turn === (state.turn_key || 'initial') && cached.profile === profile && Array.isArray(cached.recent)
       && !(refreshWarmup && ['warming_up', 'no_data'].includes(cached.status))) return cached;
+}
+
+function applyFreshControl(state, tokens, profile) {
   const prior = state.fresh_epoch?.profile ?? normalizeWorkSplit(typeof state.routing_key === 'string' && state.routing_key.split(':')[0]);
   if (prior && prior !== profile) {
     state.fresh_epoch = { profile, ...tokens };
-    delete state.fresh_note_shown;
+    delete state.fresh_control;
   } else if (!state.fresh_epoch) {
     state.fresh_epoch = { profile, gpt: 0, gemini: 0 };
   } else {
     for (const family of ['gpt', 'gemini']) {
-      if (tokens[family] < state.fresh_epoch[family]) state.fresh_epoch[family] = 0;
+      if (tokens[family] < state.fresh_epoch[family]) {
+        state.fresh_epoch[family] = 0;
+        delete state.fresh_control;
+      }
     }
   }
   const ratio = epochRatio(tokens, profile, state.fresh_epoch);
-  const { status, actual_gpt_share: share, combined_fresh: total, gpt_fresh_tokens: gpt } = ratio;
-  const deep = profile === 'balanced' ? gpt * 100 < total * 35 : gpt * 100 > total * 25;
-  let quotaStatus = status;
-  if (profile === 'copilot' && cached?.profile === profile && status === 'on_target') {
-    if (cached.quota_status === 'under_target' && share < 28) quotaStatus = 'under_target';
-    if (cached.quota_status === 'over_target' && share > 37) quotaStatus = 'over_target';
-  }
-  return state.fresh_control = { turn, profile, status, share, deep, ...(profile === 'copilot' && { quota_status: quotaStatus }) };
+  return state.fresh_control = observeFresh(state.fresh_control, ratio, state.turn_key || 'initial');
+}
+
+function cumulativeOptions(state, options) {
+  return { ...options, range: undefined, sinceMs: undefined, transcriptPath: options.transcriptPath || state.transcript_path };
 }
 
 export function turnFreshControl(host, state, options, refreshWarmup = false) {
-  const { profile } = options;
-  const turn = state.turn_key || 'initial';
-  const cached = state.fresh_control;
-  if (cached?.turn === turn && cached.profile === profile
-      && !(refreshWarmup && ['warming_up', 'no_data'].includes(cached.status))) return cached;
-  const tokens = hostFreshTokens(host, { ...options, transcriptPath: options.transcriptPath || state.transcript_path });
-  return applyFreshControl(host, state, tokens, options, refreshWarmup);
+  const cached = cachedControl(state, options.profile, refreshWarmup);
+  if (cached) return cached;
+  const tokens = hostFreshTokens(host, cumulativeOptions(state, options));
+  return applyFreshControl(state, tokens, options.profile);
 }
 
 export async function turnFreshControlAsync(host, state, options, refreshWarmup = false) {
-  const { profile } = options;
-  const turn = state.turn_key || 'initial';
-  const cached = state.fresh_control;
-  if (cached?.turn === turn && cached.profile === profile
-      && !(refreshWarmup && ['warming_up', 'no_data'].includes(cached.status))) return cached;
-  const tokens = await hostFreshTokensAsync(host, { ...options, transcriptPath: options.transcriptPath || state.transcript_path });
-  return applyFreshControl(host, state, tokens, options, refreshWarmup);
+  const cached = cachedControl(state, options.profile, refreshWarmup);
+  if (cached) return cached;
+  const tokens = await hostFreshTokensAsync(host, cumulativeOptions(state, options));
+  return applyFreshControl(state, tokens, options.profile);
 }
 
-export function turnQuotas(control, bypass) {
-  const base = WORKLOAD.profiles[control.profile].workspace_budget;
-  if (bypass) return base;
-  if (control.profile === 'balanced') {
-    if (control.status === 'under_target') return { ...base, workspace_reads: control.deep ? 0 : 1, non_metadata_commands: 0 };
-    if (control.status === 'over_target') return { ...base, workspace_reads: 4, non_metadata_commands: 2 };
-  }
-  if (control.profile === 'copilot') {
-    const status = control.quota_status || control.status;
-    if (status === 'under_target') return { ...base, workspace_reads: 4, non_metadata_commands: 3 };
-    if (status === 'over_target') return { ...base, workspace_reads: 12, non_metadata_commands: 6 };
-  }
-  if (control.profile === 'assist' && control.status === 'over_target') {
-    return { ...base, inspect_runs: 0, non_chore_asks: control.deep ? 1 : null };
-  }
-  return base;
+export function turnQuotas(control, bypass = false) {
+  return WORKLOAD.profiles[control.profile].workspace_budget;
 }

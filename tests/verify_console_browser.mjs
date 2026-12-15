@@ -314,7 +314,7 @@ async function verify() {
   const { result: { tools } } = JSON.parse(execFileSync(process.execPath, [serverEntry], {
     input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n', encoding: 'utf8', env,
   }));
-  assert.deepEqual(tools.map(({ name }) => name).sort(), ['gpt_ask', 'gpt_board', 'gpt_ctl', 'gpt_run', 'gpt_swarm']);
+  assert.deepEqual(tools.map(({ name }) => name).sort(), ['gpt_ask', 'gpt_board', 'gpt_ctl', 'gpt_media', 'gpt_run', 'gpt_swarm']);
   assert.deepEqual(tools.filter(({ _meta }) => _meta?.ui).map(({ name }) => name).sort(), ['gpt_run', 'gpt_swarm']);
   backend.listen(0, '127.0.0.1');
   await once(backend, 'listening');

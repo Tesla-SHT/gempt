@@ -1,4 +1,4 @@
-import { errorText, tr } from '../magpie_plugin/ui/i18n.js';
+import { errorText, locale, tr } from '../magpie_plugin/ui/i18n.js';
 import { enhanceComposerInput } from './composer-input.js';
 
 function el(tag, text = '', className = '') {
@@ -121,7 +121,7 @@ export function normalizeWorktreeFiles(data = {}) {
   return [...fromStructured, ...extraFiles];
 }
 
-export function buildDiffPre(patchText = '') {
+export function buildDiffPre(patchText = '', compact = false) {
   const pre = el('pre', '', 'wt-diff-code');
   const text = String(patchText || '');
   if (!text) {
@@ -133,6 +133,7 @@ export function buildDiffPre(patchText = '') {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const kind = classifyDiffLine(line);
+    if (compact && (kind === 'context' || kind === 'meta')) continue;
     const cls = kind === 'add' ? 'wt-diff-line diff-add'
       : kind === 'remove' ? 'wt-diff-line diff-remove'
         : kind === 'hunk' ? 'wt-diff-line diff-hunk'
@@ -218,6 +219,7 @@ export function createWorktreeDrawer({
     files: [],
     selectedFiles: new Set(),
     expandedFiles: new Set(),
+    compact: false,
     threeWay: false,
     showBranchInput: false,
     exportBranch: '',
@@ -432,8 +434,10 @@ export function createWorktreeDrawer({
     const details = el('details', '', 'step-row wt-file-card');
     details.open = state.expandedFiles.has(file.path);
     details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
       if (details.open) state.expandedFiles.add(file.path);
       else state.expandedFiles.delete(file.path);
+      syncFoldLabel();
     });
 
     const summary = el('summary', '', 'wt-file-summary');
@@ -474,7 +478,7 @@ export function createWorktreeDrawer({
     if (file.binary) {
       body.append(el('p', tr('Binary file changed.'), 'wt-binary-note'));
     } else {
-      body.append(buildDiffPre(file.patch));
+      body.append(buildDiffPre(file.patch, state.compact));
     }
 
     if (state.reviewFile === file.path) {
@@ -519,6 +523,13 @@ export function createWorktreeDrawer({
 
     details.append(body);
     return details;
+  }
+
+  let foldButton;
+  function syncFoldLabel() {
+    if (!foldButton) return;
+    foldButton.textContent = state.expandedFiles.size
+      ? (locale() === 'en' ? 'Collapse all' : '全部折叠') : (locale() === 'en' ? 'Expand all' : '全部展开');
   }
 
   function render() {
@@ -681,7 +692,47 @@ export function createWorktreeDrawer({
     } else if (!state.files.length) {
       body.append(el('p', tr('No changed files in worktree.'), 'wt-empty'));
     } else {
-      for (const file of state.files) body.append(renderFileCard(file));
+      const fullLabel = locale() === 'en' ? 'Full context' : '完整上下文';
+      const compactLabel = locale() === 'en' ? 'Compact' : '精简';
+      const context = el('button', state.compact ? fullLabel : compactLabel, 'btn-ghost wt-context');
+      context.type = 'button';
+      context.addEventListener('click', () => {
+        state.compact = !state.compact;
+        render();
+      });
+      foldButton = el('button', '', 'btn-ghost wt-fold');
+      foldButton.type = 'button';
+      syncFoldLabel();
+      foldButton.addEventListener('click', () => {
+        const expand = !state.expandedFiles.size;
+        state.expandedFiles = new Set(expand ? state.files.map((file) => file.path) : []);
+        for (const card of body.children) card.open = expand;
+        syncFoldLabel();
+      });
+      const locate = el('select', '', 'wt-locate');
+      const locateLabel = locale() === 'en' ? 'Jump to file' : '定位文件';
+      locate.setAttribute('aria-label', locateLabel);
+      const prompt = el('option', locateLabel);
+      prompt.value = '';
+      locate.append(prompt);
+      for (const [index, file] of state.files.entries()) {
+        const option = el('option', file.path);
+        option.value = String(index);
+        locate.append(option);
+        body.append(renderFileCard(file));
+      }
+      locate.addEventListener('change', () => {
+        if (!locate.value) return;
+        const index = Number(locate.value);
+        const card = body.children[index];
+        state.expandedFiles.add(state.files[index].path);
+        card.open = true;
+        card.children[0].focus({ preventScroll: true });
+        card.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+        locate.value = '';
+        syncFoldLabel();
+      });
+      summaryBar.append(context, foldButton, locate);
     }
     sections.push(body);
     panel.append(...sections);

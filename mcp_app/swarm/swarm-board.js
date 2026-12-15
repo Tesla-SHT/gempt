@@ -10,6 +10,22 @@ import {
 let mdPromise = null;
 let cachedMarkdown = null;
 
+export function channelTabs(channels, messages, { hasMore, channelCounts, known } = {}) {
+  const counts = new Map();
+  for (const message of messages) {
+    const name = message.channel || "main";
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const tabs = [{ name: "*", label: tr("全部"), count: Math.max(messages.length, known || 0) }];
+  for (const channel of [{ name: "main" }, ...channels.filter(item => item.name !== "main")]) {
+    const { name, archived } = channel;
+    const label = archived ? tr("#{0}（已归档）", name) : "#" + name;
+    const count = hasMore && channelCounts ? (channelCounts[name] || 0) : (counts.get(name) || 0);
+    tabs.push({ ...channel, label, count, incomplete: Boolean(hasMore && !channelCounts) });
+  }
+  return tabs;
+}
+
 function resolveMarkdown(onLoaded) {
   if (cachedMarkdown) return cachedMarkdown;
   if (!mdPromise) {
@@ -26,6 +42,42 @@ function resolveMarkdown(onLoaded) {
 
 export function swarmBoard(ctx) {
   let acState = null; // { context, items, index }
+  const hiddenAgents = new Set();
+  let fillingVersion = null;
+  const recipientCache = new WeakMap();
+
+  function clearBoardFilters() {
+    hiddenAgents.clear();
+    ctx.focusSeq = null;
+    ctx.$("swarm-search").value = ctx.$("swarm-from").value = ctx.$("swarm-mentioned").value = "";
+  }
+
+  function selectChannel(channel) {
+    if (ctx.channel !== channel) ctx.replyTo = null;
+    if (channel === "*" && !canPostTo(ctx.channel) && ctx.channel !== "*" && ctx.$("swarm-composer-input").value.trim()) {
+      ctx.$("swarm-target").value = "";
+    }
+    ctx.channel = channel;
+    ctx.focusSeq = null;
+    renderBoard();
+  }
+
+  function showMemberPosts(name) {
+    clearBoardFilters();
+    ctx.channel = "*";
+    ctx.replyTo = null;
+    ctx.following = true;
+    renderBoardTools(ctx.messages());
+    ctx.$("swarm-from").value = name;
+    ctx.$("swarm-filters").hidden = false;
+    ctx.$("swarm-filter-toggle").setAttribute("aria-expanded", "true");
+    ctx.setSubtab("board");
+  }
+
+  function filtersActive() {
+    return Boolean(ctx.channel !== "*" || hiddenAgents.size || ctx.$("swarm-from").value
+      || ctx.$("swarm-mentioned").value || ctx.$("swarm-search").value.trim());
+  }
 
   function ensureAutocompleteMenu() {
     let menu = ctx.$("swarm-autocomplete");
@@ -169,7 +221,8 @@ export function swarmBoard(ctx) {
     ctx.graphKey = ctx.graphDrawKey = "";
     ctx.$("swarm-gif-modal")?.close();
     ctx.channel = "*"; ctx.step = null; ctx.snapshot = null; ctx.hive?.reset();
-    ctx.$("swarm-search").value = ""; ctx.$("swarm-from").value = ""; ctx.$("swarm-mentioned").value = "";
+    clearBoardFilters();
+    ctx.resetMemberSearch?.();
     ctx.$("swarm-target").value = "main"; ctx.$("swarm-channel-actions").open = false;
     ctx.boardRevision++;
     ctx.$("swarm-composer-input").value = "";
@@ -227,8 +280,7 @@ export function swarmBoard(ctx) {
     if (!token?.value) return;
     if (token.type === "channel_mention") {
       if (event?.shiftKey || ctx.boardReadOnly()) {
-        ctx.channel = token.channel || "*";
-        renderBoard();
+        selectChannel(token.channel || "*");
         return;
       }
       insertMention(`#${token.channel}`);
@@ -240,7 +292,11 @@ export function swarmBoard(ctx) {
       if (mentioned && [...mentioned.options].some((opt) => opt.value.toLowerCase() === targetValue)) {
         mentioned.value = mentioned.value.toLowerCase() === targetValue ? "" : targetValue;
         const filters = ctx.$("swarm-filters");
-        if (filters && mentioned.value) filters.hidden = false;
+        if (filters && mentioned.value) {
+          filters.hidden = false;
+          ctx.$("swarm-filter-toggle").setAttribute("aria-expanded", "true");
+        }
+        ctx.focusSeq = null;
         renderBoard();
       }
       return;
@@ -249,8 +305,10 @@ export function swarmBoard(ctx) {
   }
 
   function startReplyTo(msg) {
-    ctx.replyTo = { seq: msg.seq, from: msg.from_agent };
-    if ([...ctx.$("swarm-target").options].some(o => o.value === msg.channel)) ctx.$("swarm-target").value = msg.channel;
+    const channel = msg.channel || "main";
+    if (!canPostTo(channel)) return;
+    ctx.replyTo = { seq: msg.seq, from: msg.from_agent, channel };
+    ctx.$("swarm-target").value = channel;
     renderReplyBanner();
     const input = ctx.$("swarm-composer-input");
     if (input && !input.disabled) {
@@ -273,6 +331,14 @@ export function swarmBoard(ctx) {
     }
   }
 
+  function canPostTo(channel) {
+    return !ctx.boardReadOnly() && (channel === "main" || ctx.registry().some(item => item.name === channel && !item.archived));
+  }
+
+  function postTarget() {
+    return ctx.channel === "*" ? ctx.$("swarm-target").value : ctx.channel;
+  }
+
   function syncComposerControls() {
     const input = ctx.$("swarm-composer-input");
     const send = ctx.$("swarm-composer-send");
@@ -289,7 +355,7 @@ export function swarmBoard(ctx) {
       notice.hidden = !readOnly;
       notice.textContent = tr(ctx.overview?.source === "native" ? "原生消息板为只读。" : "融合消息板为只读。");
     }
-    input.disabled = ctx.boardReadOnly() || !ctx.selectedSwarmId || ctx.registry().some(c => c.name === ctx.channel && c.archived);
+    input.disabled = !ctx.selectedSwarmId || !canPostTo(postTarget());
     if (input.disabled) closeAutocomplete();
     const disabled = input.disabled || ctx.posting;
     send.disabled = disabled || !input.value.trim();
@@ -299,8 +365,10 @@ export function swarmBoard(ctx) {
     const query = ctx.$("swarm-search").value.trim().toLowerCase();
     const from = ctx.$("swarm-from").value;
     const target = ctx.$("swarm-mentioned").value;
-    return all.filter(m => (ctx.channel === "*" || m.channel === ctx.channel)
-      && (!from || m.from_agent === from) && (!target || recipients(m).includes(target))
+    return all.filter(m => (ctx.channel === "*" || (m.channel || "main") === ctx.channel)
+      && !hiddenAgents.has(m.from_agent)
+      && (!from || m.from_agent === from) && (!target || recipients(m).includes(target)
+        || (!target.startsWith("@#") && (m.all || m.via_channel?.includes(target.slice(1)))))
       && (!query || [m.text, m.from_agent, m.channel, "#" + m.seq].join(" ").toLowerCase().includes(query)));
   }
 
@@ -341,17 +409,25 @@ export function swarmBoard(ctx) {
     const empty = ctx.$("swarm-board-empty");
     const all = ctx.messages();
     renderBoardTools(all);
+    void fillBoardWindow();
     const visible = filterBoard(all);
     const self = typeof ctx.overview.self === "string"
       ? ctx.overview.roster.find(member => member.name === ctx.overview.self) ?? { name: ctx.overview.self }
       : ctx.overview.self;
     const mounted = selectBoardRows(visible, BOARD_WINDOW, ctx.focusSeq);
-    const divider = unreadBoundary(mounted, self, ctx.overview.unseen);
+    const divider = !filtersActive() && ctx.overview.firstUnreadSeq
+      ? ctx.overview.firstUnreadSeq : unreadBoundary(visible, self, ctx.overview.unseen);
     ctx.$("swarm-earlier").hidden = !ctx.historyCursor?.hasMore && mounted[0] === visible[0];
     ctx.$("swarm-earlier").disabled = Boolean(ctx.loadOlder);
     ctx.$("swarm-latest").hidden = ctx.following;
     ctx.$("swarm-follow").checked = ctx.following;
-    empty.hidden = visible.length > 0;
+    const partial = ctx.historyCursor?.hasMore && filtersActive();
+    const historyStatus = ctx.$("swarm-history-status");
+    historyStatus.hidden = !partial;
+    historyStatus.textContent = !partial ? "" : ctx.historyCursor.failed
+      ? (locale() === "en" ? "History incomplete. Load earlier posts to retry." : "历史加载未完成，可点击加载更早消息重试。")
+      : (locale() === "en" ? "Searching earlier posts…" : "正在检索更早的消息…");
+    empty.hidden = visible.length > 0 || Boolean(partial);
     empty.querySelector(".empty-title").textContent = tr(all.length ? "没有符合筛选条件的消息" : "消息板暂无消息");
     empty.querySelector("p:last-child").hidden = Boolean(all.length);
     renderMentionChips();
@@ -360,8 +436,10 @@ export function swarmBoard(ctx) {
 
     const mdRender = ctx.renderMarkdown || resolveMarkdown(() => {
       if (ctx.subtab === "board" && ctx.overview?.swarm) {
+        const focused = ctx.focusSeq && document.activeElement?.dataset.seq === String(ctx.focusSeq);
         delete ctx.$("swarm-board-feed").dataset.key;
         renderBoard();
+        if (focused) focusMessage(ctx.focusSeq);
       }
     });
 
@@ -375,7 +453,8 @@ export function swarmBoard(ctx) {
       const previous = mounted[index - 1];
       const grouped = msg.seq !== divider && predecessor.get(msg)?.seq === previous?.seq && boardGroup(previous, msg);
       if (msg.seq === divider) desired.push(node("li", tr("未读消息"), "sw-unread-divider"));
-      const itemKey = JSON.stringify([locale(), ctx.boardReadOnly(), Boolean(mdRender), grouped, msg, self?.name]);
+      const replyAllowed = canPostTo(msg.channel || "main");
+      const itemKey = JSON.stringify([locale(), replyAllowed, Boolean(mdRender), grouped, msg, self?.name]);
       const existing = old.get(String(msg.seq));
       if (existing?.dataset.key === itemKey) { desired.push(existing); return; }
       const li = node("li", "", "swarm-msg");
@@ -398,7 +477,10 @@ export function swarmBoard(ctx) {
       head.append(seqEl, sender);
       const origin = ctx.sourceBadge(msg);
       if (origin) head.append(origin);
-      head.append(node("span", "#" + (msg.channel || "main"), "sw-meta-pill mono"));
+      const channelChip = node("button", "#" + (msg.channel || "main"), "sw-meta-pill mono");
+      channelChip.type = "button";
+      channelChip.onclick = () => selectChannel(msg.channel || "main");
+      head.append(channelChip);
       const to = recipients(msg);
       if (to.length) head.append(node("span", "→ " + to.join(" "), "sw-recipients"));
       if (msg.control) li.classList.add("sw-control");
@@ -445,7 +527,7 @@ export function swarmBoard(ctx) {
         li.append(chips);
       }
 
-      if (!msg.control && !ctx.boardReadOnly() && msg.from_agent && msg.from_agent !== "human") {
+      if (!msg.control && replyAllowed && msg.from_agent && msg.from_agent !== "human") {
         const actions = node("div", "", "swarm-msg-actions");
         const replyBtn = node("button", tr("回复 @{0}", msg.from_agent), "btn-ghost swarm-reply-btn");
         replyBtn.type = "button";
@@ -478,7 +560,8 @@ export function swarmBoard(ctx) {
   async function submitPost() {
     const input = ctx.$("swarm-composer-input");
     const text = input?.value.trim();
-    if (!ctx.selectedSwarmId || !text || ctx.posting || input.disabled) return;
+    const channel = postTarget();
+    if (!ctx.selectedSwarmId || !text || ctx.posting || input.disabled || !canPostTo(channel)) return;
     const version = ctx.selectionVersion;
     ctx.posting = true;
     closeAutocomplete();
@@ -488,7 +571,7 @@ export function swarmBoard(ctx) {
       const payload = {
         swarm_id: ctx.selectedSwarmId,
         text,
-        channel: ctx.channel === "*" ? ctx.$("swarm-target").value : ctx.channel,
+        channel,
         ...(ctx.replyTo?.seq ? { reply_to_seq: ctx.replyTo.seq } : {}),
       };
       const res = await ctx.transport.swarm("post", payload);
@@ -515,9 +598,12 @@ export function swarmBoard(ctx) {
   }
 
   function recipients(msg) {
+    if (recipientCache.has(msg)) return recipientCache.get(msg);
     const tokens = tokenizeBoardText(msg.text).filter(t => (t.type === "mention" && !msg.source_key) || t.type === "channel_mention");
-    return [...new Set([...tokens.map(t => t.value.toLowerCase()), ...(msg.mentions || []).map(name =>
+    const names = [...new Set([...tokens.map(t => t.value.toLowerCase()), ...(msg.mentions || []).map(name =>
       "@" + name.replace(/^@/, "")), ...(msg.all ? ["@all"] : [])])];
+    recipientCache.set(msg, names);
+    return names;
   }
 
   function citation(seq) {
@@ -529,12 +615,28 @@ export function swarmBoard(ctx) {
   }
 
   async function loadHistory(fromSeq) {
-    if (!ctx.cursor || !ctx.historyCursor?.offset || !ctx.historyLowerBound || ctx.loadOlder) return null;
     const version = ctx.selectionVersion;
+    if (ctx.loadOlder) {
+      const result = await ctx.loadOlder;
+      if (version !== ctx.selectionVersion || !result || fromSeq == null || ctx.boardBySeq.has(fromSeq)) return result;
+      return loadHistory(fromSeq);
+    }
+    if (!ctx.cursor || !ctx.historyCursor?.offset || !ctx.historyLowerBound) return null;
     const target = ctx.historyCursor;
-    const marker = {};
-    ctx.loadOlder = marker;
+    const request = fetchHistoryPage(version, target, fromSeq);
+    ctx.loadOlder = request;
     ctx.$("swarm-earlier").disabled = true;
+    try {
+      return await request;
+    } finally {
+      if (ctx.loadOlder === request) {
+        ctx.loadOlder = null;
+        ctx.$("swarm-earlier").disabled = false;
+      }
+    }
+  }
+
+  async function fetchHistoryPage(version, target, fromSeq) {
     try {
       const response = await ctx.read("messages", historyQuery(ctx.selectedSwarmId, {
         rosterKey: ctx.cursor.rosterKey, timelineKey: ctx.cursor.timelineKey, offset: target?.offset ?? 0,
@@ -545,30 +647,41 @@ export function swarmBoard(ctx) {
         return null;
       }
       const rows = (response.messages || []).map(normalizeMessage);
+      const offset = response.offset ?? Math.max(0, target.offset - rows.length);
+      if (!rows.length || offset < 0 || offset + rows.length !== target.offset) return null;
       for (const message of rows) ctx.boardBySeq.set(message.seq, message);
-      if (fromSeq == null && rows.length && target === ctx.historyCursor) {
-        ctx.historyLowerBound = rows[0].seq;
-        ctx.historyCursor = { ...target, hasMore: response.hasMore,
-          offset: response.offset ?? Math.max(0, target.offset - rows.length) };
-      }
+      ctx.historyLowerBound = rows[0].seq;
+      ctx.historyCursor = { offset, hasMore: offset > 0 && response.hasMore !== false };
       ctx.boardRevision++;
       return response;
     } catch (error) {
       if (version === ctx.selectionVersion) ctx.showToast?.(errorText(error.message));
       return null;
-    } finally {
-      if (ctx.loadOlder === marker) {
-        ctx.loadOlder = null;
-        ctx.$("swarm-earlier").disabled = false;
-      }
     }
   }
 
   async function fillBoardWindow() {
-    if (ctx.loadOlder || !ctx.historyCursor?.hasMore || ctx.boardBySeq.size >= BOARD_WINDOW) return;
     const version = ctx.selectionVersion;
-    const result = await loadHistory();
-    if (result && version === ctx.selectionVersion && ctx.subtab === "board") renderBoard();
+    const needsPage = () => version === ctx.selectionVersion && ctx.active && ctx.subtab === "board"
+      && ctx.historyCursor?.hasMore && !ctx.historyCursor.failed && (ctx.boardBySeq.size < BOARD_WINDOW || filtersActive());
+    if (fillingVersion === version || !needsPage()) return;
+    fillingVersion = version;
+    let retried = false;
+    try {
+      while (needsPage()) {
+        const previous = ctx.historyCursor;
+        if (await loadHistory()) continue;
+        if (!needsPage()) break;
+        if (previous === ctx.historyCursor || retried) {
+          ctx.historyCursor.failed = true;
+          break;
+        }
+        retried = true;
+      }
+    } finally {
+      if (fillingVersion === version) fillingVersion = null;
+    }
+    if (version === ctx.selectionVersion && ctx.active && ctx.subtab === "board") ctx.renderBoard();
   }
 
   async function showEarlier() {
@@ -595,10 +708,14 @@ export function swarmBoard(ctx) {
     if (version !== ctx.selectionVersion) return;
     const msg = ctx.boardBySeq.get(seq);
     if (!msg) { ctx.showToast?.(tr("找不到消息 #{0}", seq)); return; }
-    if (ctx.channel !== "*" && ctx.channel !== (msg.channel || "main")) ctx.channel = "*";
-    ctx.$("swarm-from").value = ctx.$("swarm-mentioned").value = ctx.$("swarm-search").value = "";
+    if (ctx.channel !== "*" && ctx.channel !== (msg.channel || "main")) { ctx.channel = "*"; ctx.replyTo = null; }
+    clearBoardFilters();
     ctx.following = false; ctx.focusSeq = seq;
     ctx.setSubtab("board");
+    focusMessage(seq);
+  }
+
+  function focusMessage(seq) {
     const el = ctx.$("swarm-board-feed").querySelector(`[data-seq="${seq}"]`);
     if (!el) return;
     el.tabIndex = -1; el.focus({ preventScroll: true }); el.scrollIntoView({ block: "center" });
@@ -614,17 +731,116 @@ export function swarmBoard(ctx) {
     select.dataset.key = key;
   }
 
+  function mountBoardTools() {
+    const label = ctx.$("swarm-channel-filter").closest("label");
+    label.hidden = true;
+    const strip = node("div", "", "sw-channel-tabs");
+    strip.id = "swarm-channel-tabs";
+    strip.setAttribute("role", "tablist");
+    strip.onkeydown = event => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = [...strip.children];
+      const index = tabs.indexOf(event.target);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+        : (index + (event.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
+      tabs[next].click();
+      strip.children[next].focus();
+    };
+    label.after(strip);
+    const toggles = node("div", "", "sw-agent-toggles");
+    toggles.id = "swarm-agent-toggles";
+    toggles.setAttribute("role", "group");
+    ctx.$("swarm-filters").append(toggles);
+    const status = node("span", "", "swarm-card-meta");
+    status.id = "swarm-history-status";
+    status.setAttribute("role", "status");
+    ctx.$("swarm-search").after(status);
+  }
+
+  function renderChannels(tabs) {
+    const strip = ctx.$("swarm-channel-tabs");
+    strip.hidden = tabs.length <= 2;
+    strip.setAttribute("aria-label", tr("频道"));
+    const key = JSON.stringify([locale(), tabs]);
+    if (strip.dataset.key !== key) {
+      const focused = strip.contains(document.activeElement) && document.activeElement.dataset.channel;
+      strip.dataset.key = key;
+      strip.replaceChildren(...tabs.map(({ name: value, label, archived, topic, created_by, count, incomplete }) => {
+        const tab = node("button", value === "*" ? label : `#${value}`, "sw-channel-tab");
+        tab.type = "button";
+        tab.dataset.channel = value;
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-controls", "swarm-board-wrap");
+        tab.classList.toggle("archived", Boolean(archived));
+        tab.append(node("span", String(count) + (incomplete ? "+" : ""), "sw-chip-count"));
+        tab.title = [label, topic, created_by && (locale() === "en" ? "Created by " : "创建者 ") + created_by,
+          incomplete && (locale() === "en" ? "Loaded posts only" : "仅统计已加载的消息")].filter(Boolean).join("\n");
+        tab.onclick = () => selectChannel(value);
+        return tab;
+      }));
+      if (focused) [...strip.children].find(tab => tab.dataset.channel === focused)?.focus();
+    }
+    for (const tab of strip.children) {
+      const selected = tab.dataset.channel === ctx.channel;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+  }
+
+  function toggleAgent(name) {
+    if (!hiddenAgents.delete(name)) hiddenAgents.add(name);
+    ctx.focusSeq = null;
+    ctx.renderBoard();
+  }
+
+  function renderAgentToggles(names) {
+    const group = ctx.$("swarm-agent-toggles");
+    group.setAttribute("aria-label", locale() === "en" ? "Visible senders" : "显示发送者");
+    const key = JSON.stringify(names);
+    if (group.dataset.key !== key) {
+      group.dataset.key = key;
+      group.replaceChildren(...names.map(name => {
+        const chip = node("button", `@${name}`, "sw-agent-toggle");
+        chip.type = "button";
+        chip.dataset.agent = name;
+        chip.onclick = () => toggleAgent(name);
+        return chip;
+      }));
+    }
+    for (const chip of group.children) {
+      const hidden = hiddenAgents.has(chip.dataset.agent);
+      chip.setAttribute("aria-pressed", String(!hidden));
+      chip.title = locale() === "en" ? (hidden ? "Show posts" : "Hide posts") : (hidden ? "显示消息" : "隐藏消息");
+    }
+    ctx.$("swarm-filter-toggle").classList.toggle("active", Boolean(hiddenAgents.size || ctx.$("swarm-from").value || ctx.$("swarm-mentioned").value));
+  }
+
   function renderBoardTools(all) {
-    const channels = ctx.registry().filter(c => c.name !== "main");
-    const choices = [["*", tr("全部")], ["main", "#main"], ...channels.map(c => [c.name, c.archived ? tr("#{0}（已归档）", c.name) : "#" + c.name])];
-    const authors = new Set(all.map(m => m.from_agent));
-    const targets = new Set(all.flatMap(recipients));
-    selectOptions("swarm-from", [["", tr("全部")], ...[...authors].sort().map(n => [n, "@" + n])]);
+    const tabs = channelTabs(ctx.registry(), all, { hasMore: ctx.historyCursor?.hasMore,
+      known: ctx.cursor?.known, channelCounts: ctx.overview.channelCounts });
+    const channels = tabs.slice(2);
+    const choices = tabs.map(({ name, label }) => [name, label]);
+    const previousTarget = postTarget();
+    if (!choices.some(([value]) => value === ctx.channel)) { ctx.channel = "*"; ctx.replyTo = null; }
+    if (ctx.replyTo && !canPostTo(ctx.replyTo.channel)) ctx.replyTo = null;
+    const roster = ctx.overview.roster.map(member => member.name);
+    const authors = [...new Set([...roster, ...(ctx.overview.extraPosters || []), ...all.map(m => m.from_agent),
+      ...hiddenAgents, ctx.$("swarm-from").value].filter(Boolean))].sort();
+    const targets = new Set(["@all", ...roster.map(name => "@" + name), ...all.flatMap(recipients), ctx.$("swarm-mentioned").value].filter(Boolean));
+    selectOptions("swarm-from", [["", tr("全部")], ...authors.map(n => [n, "@" + n])]);
     selectOptions("swarm-mentioned", [["", tr("全部")], ...[...targets].sort().map(n => [n, n])]);
     selectOptions("swarm-channel-filter", choices);
     ctx.$("swarm-channel-filter").value = ctx.channel;
-    selectOptions("swarm-target", [["main", "#main"], ...channels.filter(c => !c.archived).map(c => [c.name, "#" + c.name])]);
-    ctx.$("swarm-target-label").hidden = ctx.channel !== "*" || !channels.some(c => !c.archived) || ctx.boardReadOnly();
+    renderChannels(tabs);
+    renderAgentToggles(authors);
+    const targetsForPost = [["main", "#main"], ...channels.filter(c => !c.archived).map(c => [c.name, "#" + c.name])];
+    const needsTarget = ctx.channel === "*" && !ctx.boardReadOnly() && ctx.$("swarm-composer-input").value.trim()
+      && !canPostTo(previousTarget);
+    if (needsTarget) targetsForPost.unshift(["", locale() === "en" ? "Select a channel" : "请选择频道"]);
+    selectOptions("swarm-target", targetsForPost);
+    if (needsTarget) ctx.$("swarm-target").value = "";
+    ctx.$("swarm-target-label").hidden = ctx.channel !== "*" || targetsForPost.length < 2 || ctx.boardReadOnly();
     ctx.$("swarm-channel-actions").hidden = ctx.boardReadOnly();
     ctx.$("swarm-archive").hidden = ctx.boardReadOnly() || !channels.some(c => c.name === ctx.channel && !c.archived);
     ctx.$("swarm-archive").disabled = ctx.channelBusy;
@@ -642,13 +858,17 @@ export function swarmBoard(ctx) {
       await ctx.transport.swarm("action", { swarm_id: ctx.selectedSwarmId, action: "channel", op, channel: name, ...(op === "create" ? { topic: ctx.$("swarm-channel-topic").value.trim() } : {}) });
       if (version !== ctx.selectionVersion) return;
       form.reset(); ctx.$("swarm-channel-actions").open = false;
-      ctx.channel = op === "create" ? name : "*";
+      ctx.replyTo = null;
+      ctx.focusSeq = null;
+      if (op === "create") ctx.channel = name;
+      else if (!ctx.$("swarm-composer-input").value.trim()) ctx.channel = "*";
       await ctx.refresh({ silent: true });
     } catch (e) { handleWriteError(e); }
     finally { ctx.channelBusy = false; form.querySelector("button").disabled = false; ctx.$("swarm-archive").disabled = false; }
   }
 
   return {
+    mountBoardTools, clearBoardFilters, selectChannel, showMemberPosts, toggleAgent,
     resetBoardCache, renderMentionChips, insertMention, startReplyTo, renderReplyBanner,
     syncComposerControls, filterBoard, renderBoard, handleWriteError, submitPost,
     recipients, citation, loadHistory, fillBoardWindow, showEarlier, jumpTo,

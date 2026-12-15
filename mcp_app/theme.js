@@ -4,6 +4,7 @@ export const THEME_STORAGE_KEY = "gempt-theme";
 export const THEME_MODES = Object.freeze(["system", "light", "dark"]);
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const mounted = new WeakMap();
 
 function safeStorage(storage) {
   if (storage !== undefined) return storage;
@@ -61,18 +62,27 @@ export function resolveEffectiveTheme(mode, matchMedia = globalThis.matchMedia) 
 export function applyTheme(mode, { doc = globalThis.document, storage, matchMedia, persist = true } = {}) {
   const clean = normalizeThemeMode(mode);
   const root = doc?.documentElement;
+  if (clean === "system") root?.removeAttribute("data-theme");
+  else root?.setAttribute("data-theme", clean);
+  let host = root?.dataset?.hostTheme;
+  if (clean === "system" && root?.hasAttribute?.("data-sidecar") && root.style?.getPropertyValue("--background")) {
+    const color = doc.defaultView?.getComputedStyle(doc.body).backgroundColor;
+    const rgb = color?.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (rgb) host = (rgb[1] * .2126 + rgb[2] * .7152 + rgb[3] * .0722) < 128 ? "dark" : "light";
+  }
+  const effective = clean === "system" && ["light", "dark"].includes(host) ? host : resolveEffectiveTheme(clean, matchMedia);
   if (root) {
-    if (clean === "system") {
-      root.removeAttribute("data-theme");
-    } else {
-      root.setAttribute("data-theme", clean);
+    if (root.dataset) {
+      root.dataset.themeMode = clean;
+      root.dataset.effectiveTheme = effective;
     }
-    if (root.dataset) root.dataset.themeMode = clean;
+    const panel = doc.getElementById?.("view-console");
+    if (panel) panel.dataset.theme = effective;
   }
   if (persist) writeStoredTheme(clean, storage);
   return {
     mode: clean,
-    effective: resolveEffectiveTheme(clean, matchMedia),
+    effective,
   };
 }
 
@@ -128,6 +138,7 @@ export function mountThemeControls({
   storage,
   matchMedia = globalThis.matchMedia,
 } = {}) {
+  if (mounted.has(doc)) return mounted.get(doc);
   let mode = readStoredTheme(storage);
   let state = applyTheme(mode, { doc, storage, matchMedia, persist: false });
   if (!doc) {
@@ -241,7 +252,9 @@ export function mountThemeControls({
     }
   } catch { /* ignore */ }
 
-  return {
+  const observer = doc.defaultView?.MutationObserver && new doc.defaultView.MutationObserver(onMediaChange);
+  observer?.observe(doc.documentElement, { attributes: true, attributeFilter: ["style", "data-host-theme"] });
+  const controller = {
     getMode: () => mode,
     getEffective: () => state.effective,
     setMode,
@@ -249,10 +262,16 @@ export function mountThemeControls({
     updateLabels: syncButton,
     openDiagnostics,
     destroy() {
+      mounted.delete(doc);
+      observer?.disconnect();
+      if (button?.dataset) delete button.dataset.themeBound;
+      if (statusDot?.dataset) delete statusDot.dataset.diagBound;
       button?.removeEventListener?.("click", onButtonClick);
       statusDot?.removeEventListener?.("click", openDiagnostics);
       statusDot?.removeEventListener?.("keydown", onStatusKeydown);
       mediaQuery?.removeEventListener?.("change", onMediaChange);
     },
   };
+  mounted.set(doc, controller);
+  return controller;
 }

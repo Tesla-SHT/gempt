@@ -11,7 +11,8 @@ const [
   { atomicJson, isValidSessionId, parseToolArguments, resolvePath, withLock, withinPath },
   { checkWorkSplitDispatch, GEMPT_VERSION, getAutoEffort, getMcpEffort, getPairing, hookStatePath, getConcurrency, resolveEffectiveConfig, getWorkSplit, isWorkSplitExecEnabled, readJsonSafe, resolveConfigPath, resolveSessionsDir, sessionPolicyHost },
   { normalizeWorkspaceCwd },
-  { readRunReceiptSnapshot, turnFreshControl, turnQuotas },
+  { readRunReceiptSnapshot, turnFreshControl },
+  { freshHint },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
   import(`${runtime}core/hook-diagnostics.mjs`),
@@ -20,6 +21,7 @@ const [
   import(`${runtime}core/config.mjs`),
   import(`${runtime}core/workspace-cwd.mjs`),
   import(`${runtime}core/host-fresh.mjs`),
+  import(`${runtime}core/fresh-policy.mjs`),
 ]);
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
@@ -29,7 +31,6 @@ const readTools = new Set('read_file view_file view_file_outline view_code_item 
 const directReadLimit = 32 * 1024;
 const delegateOutputReadLimit = 8 * 1024;
 const generatedToolOutput = /\/\.system_generated\/(?:steps\/[^/]+\/output\.txt|tasks\/[^/]+\.log)$/;
-const balancedReadBudgets = { under_target: 12 * 1024, over_target: 48 * 1024 };
 const estimatedBytesPerLine = 64;
 const assetExts = new Set('png jpg jpeg webp gif bmp ico svg avif heic tif tiff mp4 mov webm mkv avi wav mp3 ogg flac m4a pdf'.split(' '));
 const docExts = new Set('md mdx txt rst adoc'.split(' '));
@@ -41,6 +42,11 @@ const exemptParts = [
 ];
 const override = /自己(?:改|查|做|写|跑|执行|测|处理|修|看|弄|来)|(?:你|请)?直接(?:改|查|做|写|跑|执行|测|处理|修|看|介入)|(?:请你|你来|手动)?介入(?:一下|处理)?|(?:不用|别用|不要用|不要|别派|别转|别走|跳过)\s*(?:使用\s*)?(?:gempt|gpt)|gemini\s*(?:自己|直接)?(?:做|改|查|写|处理|修|跑)|\b(?:no\s+(?:gpt|gempt)|skip\s+gempt|bypass\s+gempt|don'?t\s+use\s+(?:gpt|gempt)|do\s+it\s+yourself|handle\s+(?:it|this)\s+yourself)\b/i;
 const parallelOverride = /并行|多工位|多路|并发|开几个\s*worker|多个\s*(?:worker|swarm|工位)|\b(?:parallel\s+workers?|multi[-\s]*workers?|fan[-\s]*out)\b/i;
+const delegatableTask = /重构|实现|编写测试|补齐测试|跨文件|多文件|委派|派单|\b(?:implement|refactor|delegate|multi-file|write tests|add tests)\b/i;
+const localOrExplanatory = /解释|讲解|如何|怎么|(?:不要|无需|不用|别)\s*(?:委派|派单|分派|并行)|\b(?:explain|how (?:do|to|can|would)|do not delegate|don't delegate|no delegation)\b/i;
+const pendingTask = /等待|待审批|\b(?:pending|waiting|queued|running|waiting_gemini|waiting_approval)\b/i;
+const verificationTask = /验证|验收|复核|跑测试|\b(?:verify|verifying|verification|validate|validation|run tests)\b/i;
+const repairTask = /修复|修正|返工|重试|\b(?:fix|repair|repairing|retry|retrying)\b/i;
 const readCommand = /^(?:(?:sudo|command|time)\s+)?(?:Get-Content|Select-String|Get-ChildItem|gc|sls|gci|cat|head|tail|rg|ripgrep|grep|findstr|find|ls|dir|tree|sed|awk|wc|git(?:\.exe)?\s+(?:diff|show|log|grep|status|branch|rev-parse|tag)|type)(?:\.exe)?(?=\s|$)/i;
 
 const projectMarkers = [
@@ -613,7 +619,7 @@ async function updateState(conversation, operation, { requirePersistence = false
       return result;
     });
   } catch {
-    return requirePersistence ? false : operation(readJsonSafe(file) || {});
+    return requirePersistence ? false : operation(readJsonSafe(file) || {}, false);
   }
 }
 
@@ -871,8 +877,7 @@ export async function handle(payload) {
   const ordinary = getWorkSplit(cfg);
   const profile = WORKLOAD.profiles[ordinary];
   const leadMode = profile.orchestrator === 'gpt_lead';
-  let quotas = profile.workspace_budget;
-  let readBudget = directReadLimit;
+  const quotas = profile.workspace_budget;
   const execEnabled = isWorkSplitExecEnabled(ordinary);
   const modeTag = modeTags[ordinary] || 'Balanced';
   const concurrency = getConcurrency(cfg);
@@ -911,11 +916,9 @@ export async function handle(payload) {
     const priorPrompt = state.prompt_hash;
     const key = updateTurn(state, payload, hookEventName, promptHash);
     if (conversationId && !isWorker) {
-      const control = turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
+      turnFreshControl(conversationId, state, freshOptions, hookEventName === 'PreInvocation');
       if (explicitBypass && !state.revoked_bypass_prompt && (key !== priorKey || !priorPrompt)) state.fresh_bypass_turn = key;
       bypass = state.fresh_bypass_turn === key && Boolean(key);
-      quotas = turnQuotas(control, state.fresh_bypass_turn === key);
-      if (state.fresh_bypass_turn !== key) readBudget = balancedReadBudgets[control.status] ?? directReadLimit;
     }
     if (promptHash && (active || state.parallel_bypass?.turn_key !== promptHash)) {
       state.parallel_bypass = { active, turn_key: promptHash, host_turn: key, at: now() };
@@ -964,20 +967,15 @@ export async function handle(payload) {
       if (!policy.allowed) return { decision: 'deny', reason: policy.reason };
     }
     const inspectRuns = dispatches.filter(([dispatch, params]) => dispatch === 'gpt_run' && params.access === 'inspect').length;
-    const asks = quotas.non_chore_asks == null ? 0 : dispatches.filter(([dispatch, params]) => dispatch === 'gpt_ask' && params.tier !== 'chore').length;
-    if ((inspectRuns && quotas.inspect_runs !== null) || asks) {
+    if (inspectRuns && quotas.inspect_runs !== null) {
       if (!conversationId) return { decision: 'deny', reason: '[GemPT Assist] Provide host_conversation_id for the per-turn inspect allowance.' };
-      const denied = await updateState(conversationId, (state) => {
+      const reserved = await updateState(conversationId, (state) => {
         const inspections = (state.inspect_run_count || 0) + inspectRuns;
-        const consults = (state.non_chore_ask_count || 0) + asks;
-        if (inspectRuns && inspections > quotas.inspect_runs) return 'inspect';
-        if (asks && consults > quotas.non_chore_asks) return 'ask';
+        if (inspections > quotas.inspect_runs) return false;
         state.inspect_run_count = inspections;
-        state.non_chore_ask_count = consults;
-        return 'allowed';
+        return true;
       }, { requirePersistence: true });
-      if (denied === 'ask') return { decision: 'deny', reason: '[GemPT Assist] GPT fresh share exceeds 25%. Use one focused consult this turn. Continue locally or use tier="chore" for cleanup.' };
-      if (denied !== 'allowed') return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Inspect allowance used. For 1–5 known files use synchronous gpt_ask(file_paths) for compact findings and line references.` };
+      if (!reserved) return { decision: 'deny', reason: `[GemPT ${modeTag}] Each host conversation can reserve ${quotas.inspect_runs} read-only gpt_run per user turn. Inspect allowance used. For 1–5 known files use synchronous gpt_ask(file_paths) for compact findings and line references.` };
     }
     if (gemptTools.has(toolName)) {
       const parentId = text(toolInput?.host_conversation_id);
@@ -1080,8 +1078,8 @@ export async function handle(payload) {
         }
       }
       const totalReadBytes = (state.read_bytes || 0) + readBytes;
-      if (readBytes >= 4 * 1024 && totalReadBytes > readBudget) {
-        return { counter: 'read_bytes', count: totalReadBytes, limit: readBudget };
+      if (readBytes >= 4 * 1024 && totalReadBytes > directReadLimit) {
+        return { counter: 'read_bytes', count: totalReadBytes, limit: directReadLimit };
       }
       if (recent) return null;
       if (readBytes) state.read_bytes = totalReadBytes;
@@ -1128,8 +1126,9 @@ export async function handle(payload) {
       + guidance + bindingHint)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
-  const steps = await updateState(conversationId, (state) => {
+  const steps = await updateState(conversationId, (state, persistent = true) => {
     syncState(state);
+    const priorTurn = state.turn_key;
     if (hookEventName === 'PreInvocation') prepareTurn(state);
     const result = [];
     const shown = new Set((Array.isArray(state.milestones_shown) ? state.milestones_shown : []).filter(Number.isFinite));
@@ -1146,15 +1145,22 @@ export async function handle(payload) {
       result.push(step(ordinary === 'gemini' ? offBanner : ordinary === 'assist' ? `[GemPT Assist] ${assistBanner}`
         : `[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
     }
-    if (hookEventName === 'PreInvocation' && conversationId && !isWorker && ordinary !== 'gemini' && !state.fresh_note_shown) {
-      const ratio = state.fresh_control;
-      if (ratio && ['under_target', 'on_target', 'over_target'].includes(ratio.status)) {
-        state.fresh_note_shown = true;
-        const advice = ['assist', 'copilot'].includes(ordinary) && ratio.status === 'over_target' ? ' Keep consults compact and handle routine checks locally.' : '';
-        result.push({ systemMessage: {
-          systemMessage: `[GemPT] This conversation's GPT fresh share status: ${ratio.status}.${advice} Never dispatch solely to pad metrics.`,
-          metadata: { user_markdown: `[GemPT] This conversation's GPT fresh share: ${ratio.share}% (${ratio.status}, target ${WORKLOAD.profiles[ordinary].target_gpt_share}%).` },
-        } });
+    const invocation = payload.invocationNum ?? payload.invocation_num ?? 0;
+    const entry = invocation === 0 || (invocation === 1 && priorTurn !== state.turn_key);
+    if (persistent && hookEventName === 'PreInvocation' && entry && !isWorker && !bypass && ordinary !== 'gemini'
+        && state.fresh_control?.low && !state.fresh_control.hinted && !localOrExplanatory.test(userInput)) {
+      const task = `${payload.taskPhase ?? payload.task_phase ?? payload.phase ?? ''} ${userInput}`;
+      const hint = freshHint(state.fresh_control, {
+        serial: state.turn_serial,
+        delegatable: payload.delegatable == null ? delegatableTask.test(userInput) : payload.delegatable === true,
+        pending: payload.pending || pendingTask.test(task) || getRunSnapshot().receipts.some(run =>
+          run.host_conversation_id === conversationId && (pendingTask.test(run.state) || verificationTask.test(run.state) || repairTask.test(run.state))),
+        verification: payload.verification || verificationTask.test(task),
+        repair: payload.repair || repairTask.test(task),
+      });
+      if (hint) {
+        state.fresh_control = hint.control;
+        result.push(step(hint.message));
       }
     }
     return result;

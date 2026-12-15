@@ -150,6 +150,19 @@ export const DEFAULT_UTILITY = {
   use_as_classifier: false,
 };
 
+export const DEFAULT_MEDIA = {
+  imageGen: '', videoGen: '', musicGen: '', vision: '', imageResolution: '', imageTimeout: 0, outputDir: '',
+};
+
+export function normalizeMedia(value) {
+  const media = { ...DEFAULT_MEDIA };
+  for (const field of Object.keys(media)) {
+    const entry = value?.[field];
+    if (settingRules.media[field](entry)) media[field] = typeof entry === 'string' ? entry.trim() : entry;
+  }
+  return media;
+}
+
 export const ECONOMIST_MODES = ['active', 'shadow', 'off'];
 
 export const DEFAULT_ECONOMIST = {
@@ -247,6 +260,7 @@ export function normalizeConfig(rawCfg) {
   return {
     ...base,
     approval_policy: getApprovalPolicy(base),
+    media: normalizeMedia(base.media),
     utility: {
       ...DEFAULT_UTILITY,
       ...(base.utility && typeof base.utility === 'object' && !Array.isArray(base.utility) ? base.utility : {}),
@@ -946,6 +960,7 @@ export function validateEffortSettings({ mcpEffort, tierEffort, tier, autoEffort
 }
 
 const cleanText = (value) => typeof value === 'string' && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+const mediaModel = (value) => cleanText(value) && /^\S{0,256}$/u.test(value.trim());
 const cleanArray = (value) => Array.isArray(value) && value.every((item) => cleanText(item) && item.trim());
 export const isPairingModelId = (value) => cleanText(value) && value.length > 0 && value.trim() === value;
 
@@ -965,6 +980,12 @@ export const GATEWAY_SETTINGS = {
 };
 
 const settingRules = {
+  media: {
+    imageGen: mediaModel, videoGen: mediaModel, musicGen: mediaModel, vision: mediaModel,
+    imageResolution: (value) => ['', '1K', '2K', '4K'].includes(value),
+    imageTimeout: (value) => Number.isSafeInteger(value) && value >= 0 && value <= 2147483,
+    outputDir: cleanText,
+  },
   magpie: {
     base_url: (value) => normalizeGatewayUrl(value) !== undefined,
     api_key: (value) => cleanText(value) && /^[\x20-\x7e]*$/.test(value),

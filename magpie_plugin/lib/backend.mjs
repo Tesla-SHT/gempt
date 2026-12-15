@@ -15,13 +15,13 @@ import {
   CLI_CHOICES, configuredConsultTimeoutSec, DEFAULT_TIERS, DEFAULT_UTILITY, FEATURES, TIER_ORDER, VALID_FAILOVER_MODES, VALID_SANDBOXES,
   buildTierView, editAdvancedSettings, editConcurrency, editDefaultSandbox, editEffortSettings, editPairing, editWorkSplit, expandUser,
   getEconomistConfig, resolveEffectiveConfig, editPolicySection, editConversationPolicy, policySnapshot, getAutoEffort, getConcurrency, getExecutionConfig, getMcpEffort, getPairing, getUiLanguage, getWorkSplit, hasApiSnapshot, hasRuntimeConfig,
-  isCodexModelId, normalizeDefaultTier, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
+  isCodexModelId, normalizeDefaultTier, normalizeMedia, readJsonSafe, readPluginExecOption, readPluginMcpToolsOption,
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
 import { detectAvailableRunners } from '../../core/runners/registry.mjs';
 import {
   dedupe, defaultGatewayFromEnv, findApiBackup, magpieCatalogFingerprint, pickDelegatePlan, pickSubscriptionPlan,
-  probeMagpie, resolveExcludedTokens, resolveMagpieApiKey,
+  probeMagpie, resolveExcludedTokens, resolveMagpieApiKey, resolveMediaSettings,
 } from '../../core/magpie.mjs';
 import { findCodexCli } from './app-server-manager.mjs';
 import { configuredExecTimeoutSec, validateExecTimeoutSec } from './routing.mjs';
@@ -236,6 +236,9 @@ export async function readMagpieStatus({ configPath, magpieConfigDir, force = fa
 function overviewGatewayFields(magpie, rawCfg) {
   const recommended = pickSubscriptionPlan(magpie);
   return {
+    media: resolveMediaSettings(rawCfg, magpie),
+    media_defaults: resolveMediaSettings(null, magpie),
+    media_overrides: normalizeMedia(rawCfg?.media),
     mcp_default_model: pickDelegatePlan(magpie)?.tiers.sonnet.consult_model || null,
     subscription: {
       connected: Boolean(magpie.codex_ready),
@@ -593,6 +596,7 @@ export async function initSubscriptionConfig({ configPath, magpieConfigDir, prob
       excluded_models: excludedList,
     },
     tiers: plan.tiers,
+    media: normalizeMedia(existing.media),
     utility: {
       ...DEFAULT_UTILITY,
       ...existing.utility,
@@ -641,7 +645,7 @@ export async function updateSettings(settings, { configPath, magpieConfigDir, sc
   if (scope != null && !['global', 'conversation'].includes(scope)) return { ok: false, status: 400, error: 'Invalid settings scope.' };
   const scoped = scope === 'conversation' || (!scope && Boolean(conversationId));
   const policySections = ['routing_policy', 'execution', 'tiers'];
-  const advancedEdits = Object.fromEntries(['magpie', 'routing_policy', 'utility', 'economist', 'codex', 'execution', 'limits', 'ui'].map((section) =>
+  const advancedEdits = Object.fromEntries(['magpie', 'media', 'routing_policy', 'utility', 'economist', 'codex', 'execution', 'limits', 'ui'].map((section) =>
     [section, (loaded, value) => editAdvancedSettings(loaded, section, value, defaultGatewayFromEnv())]));
   const edits = {
     ...advancedEdits,
@@ -895,6 +899,7 @@ export async function probeGatewaySettings(draft, { configPath, magpieConfigDir,
   const started = performance.now();
   const probe = await probeMagpie(baseUrl, key, probeTimeoutMs, excluded, { magpieConfigDir: resolveMagpieConfigDir(magpieConfigDir) });
   return { ok: true, status: 200, reachable: probe.reachable, latency_ms: Math.round(performance.now() - started),
+    text_models: probe.text_models, media_models: probe.media_models, media_defaults: resolveMediaSettings(null, probe),
     models: probe.models, unavailable_models: probe.unavailable_models || [], total_models: probe.models.length, error: probe.error };
 }
 

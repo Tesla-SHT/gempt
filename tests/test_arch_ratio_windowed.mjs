@@ -5,7 +5,7 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
-  CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readHostFreshRatio,
+  CACHE_LOGIC_FINGERPRINT, CACHE_SCHEMA_VERSION, readHostFreshRatio, readHostFreshRatioAsync,
 } from '../core/host-fresh.mjs';
 import { saveRun } from '../core/run-journal.mjs';
 import { readRatio } from '../magpie_plugin/lib/backend.mjs';
@@ -52,6 +52,7 @@ test('host conversation ratio filters transcript turns and run/consult receipts 
   const options = { sessionsDir, brainDir: '', transcriptPath, profile: 'balanced', nowMs: now };
   const recent = readHostFreshRatio('host', { ...options, range: '1h' });
   assert.deepEqual([recent.gpt_fresh_tokens, recent.gemini_fresh_tokens, recent.combined_fresh], [500, 100, 600]);
+  assert.equal(fs.readdirSync(join(sessionsDir, '.fresh-cursors')).some(name => /\.(transcript|receipts-v2)\.json$/.test(name)), false);
   const day = readHostFreshRatio('host', { ...options, range: '24h' });
   assert.deepEqual([day.gpt_fresh_tokens, day.gemini_fresh_tokens], [5_500, 1_100]);
   const all = readHostFreshRatio('host', options);
@@ -101,7 +102,7 @@ test('global scope keeps the global primary view while conversation scope uses t
   assert.equal(backendConversation.primary.gemini_fresh_tokens, 400);
 });
 
-test('fresh cursor caches embed their logic fingerprint and reject stale projections', t => {
+test('fresh cursor caches embed their logic fingerprint and reject stale projections', async t => {
   const root = fixture(t);
   const sessionsDir = join(root, 'sessions');
   const transcriptPath = join(root, 'transcript.jsonl');
@@ -127,6 +128,8 @@ test('fresh cursor caches embed their logic fingerprint and reject stale project
   stale.fingerprint = 'stale-logic';
   stale.data.gemini = 999_999;
   fs.writeFileSync(transcriptCache, JSON.stringify(stale));
+  assert.equal((await readHostFreshRatioAsync('host', { ...options, range: '1h' })).gemini_fresh_tokens, 30);
+  assert.deepEqual(JSON.parse(fs.readFileSync(transcriptCache, 'utf8')), stale);
   readHostFreshRatio('other', { sessionsDir, brainDir: '' });
   const reloaded = readHostFreshRatio('host', options);
   assert.deepEqual([reloaded.gpt_fresh_tokens, reloaded.gemini_fresh_tokens], [75, 30]);

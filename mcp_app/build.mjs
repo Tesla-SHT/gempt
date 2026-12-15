@@ -90,7 +90,7 @@ export function findLocalBuildModules(options = {}) {
   };
 }
 
-async function resolveBuildDeps(options = {}) {
+export async function resolveBuildDeps(options = {}) {
   const local = findLocalBuildModules(options);
   if (local.ok) {
     return {

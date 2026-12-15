@@ -98,7 +98,8 @@ test('tool steps and background invocations never refill balanced budgets or rep
   const command = initialNumSteps => hook(f, { initialNumSteps, toolCall: {
     name: 'run_command', args: { CommandLine: 'node test.mjs' },
   } }).decision;
-  assert.match(JSON.stringify(invoke(0, 4, 'first')), /fresh share status: on_target/);
+  assert.doesNotMatch(JSON.stringify(invoke(0, 4, 'first')), /fresh share|on_target|%/);
+  assert.equal(state().fresh_control.status, 'on_target');
   assert.equal(hook(f, { initialNumSteps: 4, toolCall: { name: 'read_file', args: { Path: source } } }).decision, 'allow');
   assert.deepEqual([4, 4, 5].map(command), ['allow', 'deny', 'deny']);
   const originalKey = state().turn_key;
@@ -109,10 +110,10 @@ test('tool steps and background invocations never refill balanced budgets or rep
     assert.deepEqual(invoke(num, steps, id), {});
     assert.equal(command(steps), 'deny');
     const saved = state();
-    assert.deepEqual([saved.turn_serial, saved.cmd_count, saved.explore_count, saved.read_bytes, saved.fresh_note_shown],
-      [1, 1, 1, 8192, true]);
+    assert.deepEqual([saved.turn_serial, saved.cmd_count, saved.explore_count, saved.read_bytes, saved.fresh_control.hinted],
+      [1, 1, 1, 8192, false]);
   }
-  assert.match(JSON.stringify(invoke(0, 9, 'first')), /fresh share status/);
+  assert.deepEqual(invoke(0, 9, 'first'), {});
   assert.equal(command(9), 'allow');
   assert.equal(state().turn_serial, 2);
 });

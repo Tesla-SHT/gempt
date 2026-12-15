@@ -115,6 +115,7 @@ export async function validatePluginBundle(staged, nodeBin, env = process.env, {
   for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_LICENSES.txt', 'assets/logo.svg',
     'hooks.json', 'mcp_config.json', 'rules/AGENTS.md',
     'skills/gempt/SKILL.md', 'runtime/bin/gempt.mjs', 'runtime/core/assets/workload.json',
+    'runtime/core/fresh-policy.mjs', 'runtime/core/media.mjs',
     'runtime/magpie_plugin/lib/tools/constants.mjs', 'runtime/magpie_plugin/lib/tools/context.mjs',
     'runtime/magpie_plugin/lib/tools/execution-tools.mjs', 'runtime/magpie_plugin/lib/tools/gateway.mjs',
     'runtime/magpie_plugin/lib/tools/registration.mjs', 'runtime/magpie_plugin/lib/tools/session.mjs',
@@ -174,7 +175,7 @@ export async function validatePluginBundle(staged, nodeBin, env = process.env, {
       throw new Error('Staged MCP server must declare launcher resource capabilities.');
     }
     const tools = results.get(2)?.tools;
-    const expected = ['gpt_ask', 'gpt_board', 'gpt_ctl', 'gpt_run', 'gpt_swarm'];
+    const expected = ['gpt_ask', 'gpt_board', 'gpt_ctl', 'gpt_media', 'gpt_run', 'gpt_swarm'];
     if (JSON.stringify(tools?.map(({ name }) => name).sort()) !== JSON.stringify(expected)) {
       throw new Error(`Staged MCP server did not advertise the expected set of ${expected.length} GemPT tools.`);
     }

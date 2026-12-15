@@ -158,7 +158,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
 
     if (hasSwarm) {
       if (subtab === "overview") renderOverview();
-      if (subtab === "board") { renderBoard(); void fillBoardWindow(); }
+      if (subtab === "board") renderBoard();
       if (subtab === "members") renderMembers();
       if (subtab === "graph") renderGraph();
       if (subtab === "raw") void renderRaw();
@@ -204,7 +204,8 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         boardBySeq.clear();
         for (const message of rows) boardBySeq.set(message.seq, message);
         historyLowerBound = result.beforeSeq || rows[0]?.seq || null;
-        historyCursor = { offset: result.offset ?? 0, hasMore: result.hasMore };
+        const offset = result.offset ?? result.messagesOffset ?? 0;
+        historyCursor = { offset, hasMore: result.hasMore ?? offset > 0 };
       } else {
         for (const message of rows) boardBySeq.set(message.seq, message);
       }
@@ -225,7 +226,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
         pinned: Array.isArray(result.pinnedMessages) ? result.pinnedMessages.map(normalizeMessage)
           : (delta ? overview?.pinned || [] : []),
         screenshots: result.frames || [],
-        system_attention: result.attention || [],
+        system_attention: result.attention ?? result.systemAttention ?? [],
         counts: {
           active: grouped.active.length, working: grouped.active.filter(m => m.state === "working").length,
           waiting: grouped.waiting.filter(m => m.state === "waiting").length,
@@ -349,7 +350,7 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   Object.assign(ctx, header, swarmNarrator(ctx), swarmWorktree(ctx),
     swarmOverview(ctx), swarmRoster(ctx), swarmBoard(ctx), swarmGraph(ctx));
   const {
-    closeAutocomplete, exportReplay, fillBoardWindow, graphData, handleComposerKeydown,
+    closeAutocomplete, exportReplay, graphData, handleComposerKeydown,
     loadFullGraph, narratorAction, narratorFallback, narratorTheme, onComposerInput,
     removeNarratorFrame, renderBoard, renderFrameThumbnails, renderGraph, renderHeader,
     renderMembers, renderNarrator, renderOverview, renderReplyBanner, requestFeedback,
@@ -408,10 +409,13 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   composerInput?.addEventListener("keydown", handleComposerKeydown);
   composerInput?.addEventListener("blur", closeAutocomplete);
   $("swarm-composer-send")?.addEventListener("click", () => void submitPost());
-  $("swarm-reply-clear")?.addEventListener("click", () => {
+  function clearReply() {
     replyTo = null;
     renderReplyBanner();
-  });
+    ctx.syncComposerControls();
+  }
+  $("swarm-reply-clear")?.addEventListener("click", clearReply);
+  $("swarm-target").onchange = clearReply;
   $("swarm-copy-link")?.addEventListener("click", () => {
     const href = $("swarm-copy-link").dataset.href || transport.installPage || "";
     if (href) void copy(href);
@@ -434,12 +438,8 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
     if (!following || wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 48) return;
     following = false; $("swarm-follow").checked = false; $("swarm-latest").hidden = false;
   };
-  $("swarm-clear-filters").onclick = () => {
-    channel = "*";
-    $("swarm-search").value = $("swarm-from").value = $("swarm-mentioned").value = "";
-    focusSeq = null;
-    renderBoard();
-  };
+  ctx.mountBoardTools();
+  $("swarm-clear-filters").onclick = () => { ctx.clearBoardFilters(); ctx.selectChannel("*"); };
   $("swarm-narrator-mode").onclick = () => {
     narratorRequested = narratorFailure || !narratorRequested;
     narratorFailure = false;
@@ -488,9 +488,8 @@ export function mountSwarm({ transport, sidecar, navigate, openLink, copy, showT
   const channelForm = $("swarm-channel-form");
   bindFormSubmit(channelForm, channelForm.querySelector('button[type="submit"]'), () => writeChannel("create"));
   $("swarm-archive").onclick = () => void writeChannel("archive");
-  $("swarm-search").oninput = () => { focusSeq = null; renderBoard(); };
-  $("swarm-from").onchange = $("swarm-mentioned").onchange = renderBoard;
-  $("swarm-channel-filter").onchange = e => { channel = e.target.value; replyTo = null; renderReplyBanner(); renderBoard(); };
+  $("swarm-search").oninput = $("swarm-from").onchange = $("swarm-mentioned").onchange = () => { focusSeq = null; renderBoard(); };
+  $("swarm-channel-filter").onchange = e => ctx.selectChannel(e.target.value);
   for (const btn of document.querySelectorAll("[data-graph-mode]")) btn.onclick = () => { graphMode = btn.dataset.graphMode; renderGraph(); };
   $("swarm-hide-inactive").onchange = $("swarm-expand").onchange = renderGraph;
   $("swarm-scrubber").oninput = e => seek(Number(e.target.value));

@@ -1,8 +1,40 @@
-import { channelsAt, channelRegistry, effectiveChannels } from "../../core/swarm-channels.mjs";
-import { createHiveView, graphSnapshot, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
+import { createHiveView, graphSnapshot, isHiveWorker, renderMentions, replayDelay, exportGraphGif } from "../swarm-visuals.js";
 import { errorText, locale } from "../../magpie_plugin/ui/i18n.js";
 import { tr } from "./i18n.js";
 import { groupWorkersByThreads, node } from "./board.js";
+
+const list = value => Array.isArray(value) ? value : [];
+const complete = item => item?.done === true || ["done", "completed", "finished"].includes(item?.state ?? item?.status);
+
+export function hiveThreads(overview) {
+  const view = overview.view?.json ?? overview.view;
+  const streams = new Map(list(view?.workstreams).filter(stream => stream?.id).map(stream => [String(stream.id), stream]));
+  const workers = overview.roster.filter(isHiveWorker);
+  const roster = new Set(workers.map(worker => worker.name));
+  const narrated = list(view?.threads).filter(thread => thread?.title).map(thread => ({
+    ...thread, streams: list(thread.workstreams).map(id => streams.get(String(id))).filter(Boolean),
+  })).filter(thread => thread.streams.some(task => list(task.owners).some(name => roster.has(name))));
+  const threads = narrated.length ? narrated : list(overview.swarm?.threads);
+  const groups = groupWorkersByThreads(threads, workers);
+  return groups.filter(group => !group.isDefault && !group.isOther).map((group, index) => {
+    const thread = threads[index];
+    const tasks = narrated.length ? thread.streams : [];
+    for (const task of list(thread?.tasks)) {
+      if (task && typeof task === "object") {
+        const owner = String(task.worker || task.name || "").trim();
+        if (roster.has(owner)) tasks.push({ ...task, owners: [owner] });
+      }
+    }
+    const assigned = new Set(tasks.flatMap(task => list(task.owners)));
+    for (const worker of group.workers) {
+      if (!assigned.has(worker.name)) tasks.push({ owners: [worker.name] });
+    }
+    return {
+      id: "thread:" + group.id, title: group.title, goal: group.goal,
+      tasks: tasks.map(task => ({ owners: list(task.owners), done: complete(thread) || complete(task) })),
+    };
+  });
+}
 
 export function swarmGraph(ctx) {
   async function loadFullGraph() {
@@ -23,7 +55,9 @@ export function swarmGraph(ctx) {
   }
 
   function graphData() {
-    const key = JSON.stringify([ctx.selectedSwarmId, ctx.boardRevision, ctx.overview.roster, ctx.overview.channels, ctx.overview.system_attention, ctx.overview.swarm]);
+    const view = ctx.overview.view?.json ?? ctx.overview.view;
+    const key = JSON.stringify([ctx.selectedSwarmId, ctx.boardRevision, ctx.overview.roster, ctx.overview.channels,
+      ctx.overview.system_attention, ctx.overview.swarm, view?.threads, view?.workstreams]);
     if (key !== ctx.graphKey) {
       const rows = ctx.messages();
       // Recipient resolution took place on each source board before the merge.
@@ -34,32 +68,6 @@ export function swarmGraph(ctx) {
       ctx.graphDrawKey = "";
     }
     return ctx.snapshot;
-  }
-
-  function hiveGroups(seq) {
-    const groups = groupWorkersByThreads(ctx.overview.swarm.threads, ctx.overview.roster);
-    const threads = groups.filter(g => !g.isDefault && !g.isOther).map(g => ({ id: "thread:" + g.id, title: g.title, goal: g.goal, names: g.workers.map(w => w.name) }));
-    let channelsAtStep = ctx.registry();
-    if (seq != null) {
-      const history = ctx.messages();
-      const past = history.filter(m => m.seq <= seq);
-      const index = past.length - 1;
-      const members = ctx.overview.roster.map(w => ({
-        name: w.name,
-        channels: effectiveChannels(w.role, channelsAt(w.name, w.channels, history)[index], w.name),
-      }));
-      channelsAtStep = channelRegistry(past).map(c => ({
-        ...c, members: members.filter(w => w.channels.includes("*") || w.channels.includes(c.name)).map(w => w.name),
-      }));
-    }
-    const channels = channelsAtStep.filter(c => !c.archived && c.name !== "main").map(c => ({
-      id: "channel:" + c.name, title: "#" + c.name, goal: c.topic, names: (c.members || []).filter(n => n !== "coordinator"),
-    }));
-    const result = [...threads, ...channels];
-    const assigned = new Set(result.flatMap(g => g.names));
-    const rest = ctx.overview.roster.filter(w => !assigned.has(w.name) && w.name !== "coordinator");
-    if (result.length && rest.length) result.push({ id: "other", title: tr("其他工位"), names: rest.map(w => w.name) });
-    return result;
   }
 
   function graphOptions() {
@@ -92,7 +100,7 @@ export function swarmGraph(ctx) {
     if (isHive) {
       ctx.hive ??= createHiveView(ctx.$("swarm-hive-view"));
       const seq = ctx.step === null ? null : current?.seq || 0;
-      ctx.hive.update(data, hiveGroups(seq), seq);
+      ctx.hive.update(data, hiveThreads(ctx.overview), seq);
     } else renderMentions(svg, data, options);
     const legend = isHive ? [["progress", "任务完成度"], ["beam", "最近消息"], ["waiting", "等待回复"]] :
       [["direct", "直接提及"], ["waiting", "群发或频道提及"], ["ring", "未指定接收者"]];
@@ -155,5 +163,5 @@ export function swarmGraph(ctx) {
     finally { ctx.exporting = false; btn.disabled = false; btn.textContent = tr("导出提及 GIF"); }
   }
 
-  return { loadFullGraph, graphData, hiveGroups, graphOptions, renderGraph, stopReplay, seek, scheduleStep, exportReplay };
+  return { loadFullGraph, graphData, graphOptions, renderGraph, stopReplay, seek, scheduleStep, exportReplay };
 }

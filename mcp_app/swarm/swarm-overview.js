@@ -1,16 +1,110 @@
 import { formatRootRunTotals } from "../../magpie_plugin/ui/app.js";
 import { locale } from "../../magpie_plugin/ui/i18n.js";
+import { createBeeAvatar } from "../swarm-visuals.js";
 import { tr, WORKER_STATUS_LABELS } from "./i18n.js";
 import {
   attentionActionSpec, clampAttentionText, formatWorkerElapsed, overviewStatusSummary,
-  overviewWorkerContent, systemAttentionKey,
+  overviewWorkerContent, systemAttentionKey, workerVisualState,
 } from "./overview.js";
 import { agentPaletteIndex, groupWorkersByThreads, node, senderDisplayName } from "./board.js";
 import { detectFileCollisions, renderCollisionBanner } from "./swarm-collisions.js";
 
 const bi = (zh, en, ...args) => (locale() === "en" ? en : zh).replace(/\{(\d+)\}/g, (_, i) => args[i] ?? "");
 
+export function overviewProgress(roster, done = new Set(), view) {
+  const workers = roster.filter(worker => !worker.killed && worker.state !== "killed"
+    && worker.name !== "coordinator" && !["coordinator", "narrator", "monitor"].includes(worker.role));
+  const active = [];
+  for (const worker of workers) {
+    const state = workerVisualState(worker);
+    const complete = worker.is_done ?? (state === "finished" || worker.state === "finished" || worker.status === "finished"
+      || (done.has(worker.name) && !["failed", "cancelled"].includes(state)));
+    if (complete) done.add(worker.name);
+    else {
+      done.delete(worker.name);
+      if (worker.is_active ?? ["working", "waiting_reply"].includes(state)) active.push(worker);
+    }
+  }
+  const tasks = Array.isArray(view?.workstreams) ? view.workstreams.filter(task => task?.id || task?.title) : [];
+  const total = tasks.length || workers.length;
+  const completed = tasks.length ? tasks.filter(task => task.done === true || ["done", "finished", "completed"].includes(task.state ?? task.status)).length
+    : workers.filter(worker => done.has(worker.name)).length;
+  return { workers, active, total, completed };
+}
+
+function progressRing(completed, total) {
+  const ring = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  ring.setAttribute("viewBox", "0 0 48 48");
+  ring.setAttribute("class", "sw-task-ring");
+  ring.setAttribute("role", "img");
+  ring.setAttribute("aria-label", tr("已完成 {0}/{1}", completed, total));
+  const percent = total ? Math.round(completed / total * 100) : 0;
+  for (const kind of ["track", "progress"]) {
+    const circle = document.createElementNS(ring.namespaceURI, "circle");
+    circle.setAttribute("cx", "24");
+    circle.setAttribute("cy", "24");
+    circle.setAttribute("r", "20");
+    circle.setAttribute("class", kind);
+    if (kind === "progress") {
+      circle.setAttribute("pathLength", "100");
+      circle.setAttribute("stroke-dasharray", `${total ? completed / total * 100 : 0} 100`);
+      circle.setAttribute("transform", "rotate(-90 24 24)");
+    }
+    ring.append(circle);
+  }
+  const text = document.createElementNS(ring.namespaceURI, "text");
+  text.setAttribute("x", "24");
+  text.setAttribute("y", "28");
+  text.setAttribute("text-anchor", "middle");
+  text.textContent = `${percent}%`;
+  ring.append(text);
+  return ring;
+}
+
 export function swarmOverview(ctx) {
+  let progressPanel;
+
+  function renderProgress({ active, completed, total }) {
+    const summary = node("section", "", "sw-progress-summary");
+    summary.dataset.swarm = ctx.selectedSwarmId;
+    if (total) {
+      const caption = node("div", "", "sw-progress-caption");
+      caption.append(node("strong", tr("已完成 {0}/{1}", completed, total)), node("span", tr("运行中 {0}", active.length)));
+      summary.append(progressRing(completed, total), caption);
+    }
+    const members = node("div", "", "sw-member-shortcuts");
+    for (const member of ctx.overview.roster) {
+      if (member.killed || member.state === "killed") continue;
+      const button = node("button", "", "sw-bee-filter");
+      button.type = "button";
+      button.dataset.agent = member.name;
+      button.title = bi("查看 @{0} 的消息", "Show posts by @{0}", member.name);
+      button.setAttribute("aria-label", button.title);
+      button.append(createBeeAvatar(member.name, member.state), node("span", member.name));
+      button.onclick = () => ctx.showMemberPosts(member.name);
+      members.append(button);
+    }
+    summary.append(members);
+    if (active.length) {
+      const runs = node("div", "", "sw-active-runs");
+      for (const worker of active) {
+        const { state, title, body } = overviewWorkerContent(worker);
+        const card = node("button", "", "sw-active-run");
+        card.type = "button";
+        card.dataset.agent = worker.name;
+        card.dataset.state = state;
+        card.onclick = ctx.memberJump(worker) || (() => ctx.showMemberPosts(worker.name));
+        const meta = [tr(WORKER_STATUS_LABELS[state] || "运行中"), worker.model, formatWorkerElapsed(worker.elapsed_sec)].filter(Boolean);
+        card.append(node("strong", title || worker.name), node("span", meta.join(" · ")));
+        if (body) card.append(node("span", body, "sw-run-detail"));
+        card.title = ["@" + worker.name, body].filter(Boolean).join("\n");
+        runs.append(card);
+      }
+      summary.append(runs);
+    }
+    return summary;
+  }
+
   function worktreeKey(worker) {
     return worker?.run_id || worker?.worktree_path || "";
   }
@@ -136,6 +230,8 @@ export function swarmOverview(ctx) {
     const shotsList = ctx.$("swarm-screenshots-list");
     if (!ctx.overview?.swarm) {
       container.replaceChildren();
+      progressPanel?.remove();
+      delete container.dataset.key;
       shotsCard.hidden = true;
       return;
     }
@@ -145,10 +241,11 @@ export function swarmOverview(ctx) {
       .filter(message => /(?:^|\s)\[done\](?:\s|$)/i.test(message.text || ""))
       .map(message => message.from_agent));
     for (const worker of ctx.overview.roster) ctx.markImplicitFinished(worker, done);
+    const progress = overviewProgress(ctx.overview.roster, done, ctx.narratorLastGood ?? ctx.overview.view?.json ?? ctx.overview.view);
     const collisions = detectFileCollisions(ctx.overview.roster, ctx.worktreeStates);
     const overviewKey = JSON.stringify([locale(), ctx.selectedSwarmId, ctx.overview.roster, ctx.overview.swarm.threads,
       ctx.overview.screenshots, ctx.overview.system_attention, [...done], [...ctx.expandedOverviewHistory], [...ctx.dismissedAttention],
-      [...ctx.expandedAttention], ctx.historyAttentionExpanded, collisions,
+      [...ctx.expandedAttention], ctx.historyAttentionExpanded, collisions, progress.completed, progress.total,
       [...ctx.worktreeStates.entries()].map(([k, v]) => [k, v.diffLoading, v.diffError, v.diffExpanded, v.applying, v.checking,
         v.discarding, v.confirm, v.confirmDiscard, v.applyResult, v.applyError, v.checkResult, v.threeWay, v.exportBranch,
         v.commentFile, v.commentPosting, v.conflictInfo, v.diff?.files, v.selectedFiles ? [...v.selectedFiles] : null,
@@ -157,8 +254,7 @@ export function swarmOverview(ctx) {
     container.dataset.key = overviewKey;
     renderAttention();
 
-    const groups = groupWorkersByThreads(ctx.overview.swarm.threads,
-      ctx.overview.roster.filter(member => member.state !== "killed" && !["coordinator", "narrator", "monitor"].includes(member.role)));
+    const groups = groupWorkersByThreads(ctx.overview.swarm.threads, progress.workers);
 
     const cards = [];
     const collisionBanner = renderCollisionBanner(collisions, {
@@ -172,6 +268,20 @@ export function swarmOverview(ctx) {
       },
     });
     if (collisionBanner) cards.push(collisionBanner);
+    const previous = progressPanel?.dataset.swarm === ctx.selectedSwarmId ? progressPanel : null;
+    const focused = previous?.contains(document.activeElement) && document.activeElement;
+    const shortcutsScroll = previous?.querySelector(".sw-member-shortcuts")?.scrollLeft || 0;
+    const runsScroll = previous?.querySelector(".sw-active-runs")?.scrollLeft || 0;
+    progressPanel?.remove();
+    if (progress.total || ctx.overview.roster.some(member => !member.killed && member.state !== "killed")) {
+      progressPanel = renderProgress(progress);
+      ctx.$("swarm-narrator").before(progressPanel);
+      progressPanel.querySelector(".sw-member-shortcuts").scrollLeft = shortcutsScroll;
+      const runs = progressPanel.querySelector(".sw-active-runs");
+      if (runs) runs.scrollLeft = runsScroll;
+      if (focused) [...progressPanel.querySelectorAll("button")].find(button => button.className === focused.className
+        && button.dataset.agent === focused.dataset.agent)?.focus({ preventScroll: true });
+    }
 
     for (const group of groups) {
       const card = node("section", "", "swarm-card");

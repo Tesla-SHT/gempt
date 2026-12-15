@@ -915,7 +915,7 @@ test('package.json Magpie manifest fields and single plugin factory export exist
     timeout: 10000,
     windowsHide: true,
   });
-  assert.deepEqual(JSON.parse(stdout.trim()), ['ask', 'board', 'ctl', 'run', 'swarm']);
+  assert.deepEqual(JSON.parse(stdout.trim()), ['ask', 'board', 'ctl', 'media', 'run', 'swarm']);
 });
 
 test('token-ratio scopes Antigravity usage to conversations with recent GemPT activity', async (t) => {
@@ -2411,7 +2411,7 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
     const unified = createGemptTools(host);
     assert.deepEqual([unified.run.args.properties.wait_sec.minimum, unified.run.args.properties.wait_sec.maximum], [0, 10]);
     await assert.rejects(unified.run.execute({ goal: 'Inspect', access: 'inspect', wait_sec: 11 }), /wait_sec/);
-    assert.deepEqual(Object.keys(unified).sort(), ['ask', 'board', 'ctl', 'run', 'swarm']);
+    assert.deepEqual(Object.keys(unified).sort(), ['ask', 'board', 'ctl', 'media', 'run', 'swarm']);
     for (const { name, inputSchema } of TOOLS) {
       assert.deepEqual(unified[name.slice(4)].args, inputSchema);
     }

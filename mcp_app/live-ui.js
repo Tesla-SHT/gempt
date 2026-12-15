@@ -2,7 +2,9 @@ import { bindLanguage, locale, localizedFormat, tr, errorText } from '../magpie_
 import { formatRootRunTotals, mountConsole, orderRunFamily } from "../magpie_plugin/ui/app.js";
 import { icon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
-import { linkTarget, listArguments, streamRenderKey, timelineMessages } from "./live-state.js";
+import { linkTarget, listArguments, timelineMessages } from "./live-state.js";
+import { buildSidecarDeepLink } from "../core/mcp-app.mjs";
+import { mountThemeControls } from "./theme.js";
 import { mountSwarm } from "./swarm-ui.js";
 import { enhanceComposerInput } from "./composer-input.js";
 import {
@@ -18,6 +20,69 @@ import {
 import { createCheckpointPanel, createWorktreeDrawer, renderLiveDiffStrip } from "./worktree-drawer.js";
 import { mountShortcuts } from "./shortcuts.js";
 
+const revisions = new WeakMap();
+const liveLabel = (zh, en) => locale() === "en" ? en : zh;
+
+export function sessionTurns(run, runs, olderTurns = []) {
+  const turns = new Map();
+  if (run.session_id) {
+    for (const item of [...olderTurns, ...runs]) {
+      if (item.session_id === run.session_id) turns.set(item.run_id, item);
+    }
+  }
+  turns.set(run.run_id, run);
+  return [...turns.values()].sort((left, right) => (left.started_at || 0) - (right.started_at || 0));
+}
+
+export function patchStream(parent, entries, range = window.getSelection()) {
+  if (range?.rangeCount && !range.isCollapsed && range.toString() && range.getRangeAt(0).intersectsNode(parent)) return false;
+  const previous = new Map([...parent.children].map((child) => [child.dataset.key, child]));
+  let changed = false;
+  for (const [index, { key, revision, build, update }] of entries.entries()) {
+    let child = previous.get(key);
+    previous.delete(key);
+    if (!child || revisions.get(child) !== revision) {
+      const replacement = build(child);
+      replacement.dataset.key = key;
+      revisions.set(replacement, revision);
+      if (child) child.replaceWith(replacement);
+      child = replacement;
+      changed = true;
+    }
+    if (parent.children[index] !== child) {
+      parent.insertBefore(child, parent.children[index] || null);
+      changed = true;
+    }
+    if (update?.(child)) changed = true;
+  }
+  for (const child of previous.values()) child.remove();
+  return changed || previous.size > 0;
+}
+
+export function showIsolationWarning(run) {
+  return Boolean(run.isolation_warning && run.effective_isolation !== "unrestricted_inspect");
+}
+
+export function quoteActions(text, runId, bridge, { copy, followUp, toast }) {
+  const quote = text.replace(/^/gm, "> ");
+  const actions = [];
+  if (typeof bridge?.ui?.addArtifactComment === "function") actions.push([liveLabel("引用到主对话", "Quote in main chat"), async () => {
+    if (text.length > 100000) throw new Error(liveLabel("选区过长，请缩短后重试。", "Select a shorter passage and try again."));
+    await bridge.ui.addArtifactComment({
+      uri: `file:///GemPT/Live/${encodeURIComponent(runId)}.md`, pageTitle: "GemPT Live",
+      comment: liveLabel("来自 GemPT Live 的引用", "Quoted from GemPT Live"), selection: { content: text },
+      sidecarViewLink: buildSidecarDeepLink({ kind: "live", run_id: runId }),
+    });
+    toast(liveLabel("已添加到主对话输入框。", "Added to the main chat draft."));
+  }]);
+  if (typeof bridge?.agent?.sendMessage === "function") actions.push([liveLabel("直发主对话", "Send to main chat"), async () => {
+    await bridge.agent.sendMessage(quote);
+    toast(liveLabel("已发送到主对话。", "Sent to main chat."));
+  }]);
+  actions.push([liveLabel("追问 GPT", "Ask GPT"), () => followUp(`${quote}\n\n`)], [liveLabel("复制引用", "Copy quote"), () => copy(quote)]);
+  return actions;
+}
+
 export function mountLive({ transport, sidecar, initialRoute = null }) {
   const applyLanguage = bindLanguage(document.body);
   const controlsReadOnly = Boolean(transport.controlsReadOnly);
@@ -29,7 +94,6 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     finished: "已完成", failed: "失败", interrupted: "已中止", cancelled: "已取消", canceled: "已取消",
     stopped: "已停止", timed_out: "已超时", outcome_unknown: "状态未确认",
   };
-  const systemTheme = matchMedia("(prefers-color-scheme: dark)");
   const number = localizedFormat(Intl.NumberFormat);
   const percent = localizedFormat(Intl.NumberFormat, { style: "percent", maximumFractionDigits: 1 });
   const $ = (id) => document.getElementById(id);
@@ -103,7 +167,16 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   let retryModels = [];
   let swarmPaletteCache = [];
   const hostStyleKeys = new Set();
-  const openSteps = new Set();
+  const turnCache = new Map();
+  const inputs = new Map();
+  let olderTurns = [];
+  let historyRequest = null;
+  let anchorId = null;
+  let follow = true;
+  let unread = 0;
+  let deferred = false;
+  let quoteDraft = false;
+  let stepTimer, quoteTimer;
   let steerComposer = null;
   let replyComposer = null;
   let liveFilters = null;
@@ -111,9 +184,8 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   let checkpointPanel = null;
 
   function applyHost(context) {
-    const theme = context?.theme ?? (systemTheme.matches ? "dark" : "light");
-    document.documentElement.dataset.theme = theme;
-    $("view-console").dataset.theme = theme;
+    const root = document.documentElement;
+    if (context?.theme) root.dataset.hostTheme = context.theme;
     const variables = context?.styles?.variables ?? {};
     for (const key of hostStyleKeys) {
       if (!(key in variables)) document.documentElement.style.removeProperty(key);
@@ -140,7 +212,6 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
 
 
   const currentRun = () => snapshot?.run ?? runs.find((run) => run.run_id === selected);
-  const isActive = () => active.has(currentRun()?.state);
   const canFetch = () => appTab === "live" && ready && !document.hidden;
 
   function updateHash(tab, id) {
@@ -165,6 +236,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   }
 
   function navigate(tab, { id, sessionId, focus = false, fromHash = false } = {}) {
+    dismissQuote();
     appTab = tab;
     if (!fromHash) updateHash(tab, id);
     for (const name of tabs) {
@@ -259,7 +331,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     applyLanguage(preference);
     if (locale() === previous) return;
     if (latestMagpieStatus) renderMagpieStatus(latestMagpieStatus);
-    delete $("stream").dataset.key;
+    themeControls.updateLabels();
     liveFilters?.renderLanguage();
     if (worktreeDrawer?.isOpen()) worktreeDrawer.render();
     render();
@@ -367,7 +439,18 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     fullGoal = null;
     goalLoading = null;
     confirming = false;
-    openSteps.clear();
+    turnCache.clear();
+    olderTurns = [];
+    historyRequest = null;
+    anchorId = runId;
+    quoteDraft = deferred = false;
+    follow = true;
+    unread = 0;
+    clearTimeout(stepTimer);
+    dismissQuote();
+    jump.hidden = true;
+    if (streamSelection()) window.getSelection().removeAllRanges();
+    for (const turn of [...$("stream").children]) turn.remove();
     approvalKey = "";
     approvalBusy = false;
     retryBusy = false;
@@ -461,12 +544,16 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     }
 
     const list = $("session-cards");
-    const key = JSON.stringify([scope, selected, keyboardRunId, filterState, sessions.map(({ key, latest, runs }) => [key, latest, runs.length])]);
-    if (list.dataset.key === key) return;
-    list.dataset.key = key;
     const focused = list.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
+    patchStream(list, sessions.map((session) => ({
+      key: session.key,
+      revision: JSON.stringify([scope, locale(), session.latest, session.runs.length,
+        session.runs.some((item) => item.run_id === selected), keyboardRunId === session.latest.run_id]),
+      build: () => sessionCard(session),
+    })), null);
+    if (focused) [...list.querySelectorAll("button")].find((button) => button.dataset.runId === focused)?.focus({ preventScroll: true });
 
-    list.replaceChildren(...sessions.map((session) => {
+    function sessionCard(session) {
       const run = session.latest;
       const li = node("li");
       if (run.depth) li.dataset.helper = "true";
@@ -482,7 +569,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       meta.append(node("span", statusLabel(run)));
       if (run.root_totals) meta.append(node("span", formatRootRunTotals(run.root_totals)));
       if (run.worktree_path) meta.append(node("span", "Worktree", "run-kind"));
-      if (run.isolation_warning) {
+      if (showIsolationWarning(run)) {
         const warning = node("span", run.effective_isolation, "unconfirmed-badge");
         warning.title = run.isolation_warning;
         meta.append(warning);
@@ -503,172 +590,431 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       card.addEventListener("click", () => openSessionDetail(run.run_id));
       li.append(card);
       return li;
-    }));
-    if (focused) [...list.querySelectorAll("button")].find((button) => button.dataset.runId === focused)?.focus({ preventScroll: true });
-  }
-
-  function buildStepDetails(key, symbol, title, meta, body, { prose = false, failed = false } = {}) {
-    const details = node("details", "", "step-row");
-    const generation = selection;
-    details.open = openSteps.has(key);
-    details.addEventListener("toggle", () => {
-      if (generation !== selection) return;
-      if (details.open) openSteps.add(key);
-      else openSteps.delete(key);
-    });
-    const summary = node("summary");
-    summary.append(icon(symbol), node("span", title, "step-title"));
-    if (meta) {
-      const label = node("span", meta, "step-meta");
-      if (failed) label.dataset.failed = "true";
-      summary.append(label);
     }
-    summary.append(icon("chevron", "step-chevron"));
-    details.append(summary);
-    if (typeof body === "string" && body) details.append(node("pre", body, prose ? "step-body is-prose" : "step-body"));
-    else if (body && typeof body !== "string") details.append(body);
-    return details;
   }
 
+  async function loadHistory(run) {
+    if (historyRequest === selection || !run.session_id || !canFetch()) return;
+    const generation = selection;
+    const session = run.session_id;
+    historyRequest = generation;
+    try {
+      if (nextOffset != null && !olderTurns.length) {
+        const args = { ...listArguments(scope, lockedConversation), session_id: session };
+        let offset = 0;
+        do {
+          const page = await transport.live("runs", { ...args, offset });
+          if (generation !== selection) return;
+          olderTurns.push(...page.runs);
+          offset = page.next_offset > offset ? page.next_offset : null;
+        } while (offset != null);
+        render();
+      }
+      const pending = sessionTurns(run, runs, olderTurns).reverse().filter((turn) => {
+        const cached = turnCache.get(turn.run_id);
+        return turn.run_id !== selected && (!cached || cached.state !== turn.state ||
+          (active.has(turn.state) && cached.updated !== (turn.progress?.updated_at ?? turn.elapsed_sec)));
+      });
+      async function worker() {
+        while (generation === selection && pending.length && canFetch()) {
+          const turn = pending.shift();
+          const id = turn.run_id;
+          try {
+            const data = await transport.live("stream", { run_id: id, max_events: 200 });
+            if (generation !== selection || data.run.session_id !== session) continue;
+            for (const field of ["goal", "text"]) {
+              const next = `next_${field}_offset`;
+              let offset = data[next];
+              while (offset != null && generation === selection) {
+                const page = await transport.live("stream", { run_id: id, [`${field}_offset`]: offset,
+                  ...(field === "text" ? { text_revision: data.text_revision } : {}) });
+                if (page.stale_text_revision) throw new Error(liveLabel("内容已更新，请重新加载。", "The transcript changed. Reload to continue."));
+                if (field === "goal") data.run.goal += page.goal;
+                else data.full_text += page.full_text;
+                offset = page[next] > offset ? page[next] : null;
+              }
+            }
+            if (generation !== selection) return;
+            turnCache.set(id, { data, state: turn.state, updated: turn.progress?.updated_at ?? turn.elapsed_sec });
+          } catch (error) {
+            if (generation !== selection) return;
+            turnCache.set(id, { state: turn.state, error: errorText(error.message) });
+          }
+          renderStream();
+        }
+      }
+      await Promise.all([worker(), worker()]);
+    } catch (error) {
+      if (generation === selection) notice("stream-error", errorText(error.message));
+    } finally {
+      if (generation === selection) historyRequest = null;
+    }
+  }
 
   function renderTurnStrip(run) {
     const strip = $("turn-strip");
-    const group = groupSessions(runs).find((item) => item.key === (run.session_id || run.run_id));
-    const turns = group?.runs || [];
-    const bar = $("turn-bar");
-    bar.hidden = turns.length < 2;
-    const panel = $("turn-panel");
-    if (bar.hidden) {
-      panel.removeAttribute("role");
-      panel.removeAttribute("aria-labelledby");
-      panel.removeAttribute("tabindex");
-      return;
-    }
-    panel.setAttribute("role", "tabpanel");
-    panel.setAttribute("aria-labelledby", `turn-${selected}`);
-    panel.tabIndex = 0;
-    const key = JSON.stringify([selected, turns.map((turn) => [turn.run_id, turn.state, turn.verify_status || null, turn.verify_attempts || 0])]);
+    const turns = sessionTurns(run, runs, olderTurns);
+    $("turn-bar").hidden = turns.length < 2;
+    strip.setAttribute("role", "navigation");
+    const key = JSON.stringify([locale(), selected, turns.map((turn) => [turn.run_id, turn.state, turn.verify_status, turn.verify_attempts])]);
     if (strip.dataset.key === key) return;
     strip.dataset.key = key;
     const focused = strip.contains(document.activeElement) ? document.activeElement.id : null;
     strip.replaceChildren(...turns.map((turn, index) => {
       const button = node("button", "", "turn-pill");
-      const chosen = turn.run_id === selected;
       button.id = `turn-${turn.run_id}`;
       button.type = "button";
-      button.setAttribute("role", "tab");
-      button.setAttribute("aria-controls", "turn-panel");
-      button.setAttribute("aria-selected", String(chosen));
-      button.tabIndex = chosen ? 0 : -1;
+      button.setAttribute("aria-controls", `round-${turn.run_id}`);
+      if (turn.run_id === anchorId) button.setAttribute("aria-current", "location");
       button.title = statusLabel(turn);
       button.append(buildStatusGlyph(turn.state), node("span", tr("第 {0} 轮", index + 1)));
       button.addEventListener("click", () => {
-        openSessionDetail(turn.run_id, { focus: false });
-        $(button.id)?.focus({ preventScroll: true });
+        follow = feed.scrollHeight <= feed.clientHeight || (index === turns.length - 1 && atBottom());
+        autoTop = null;
+        setAnchor(turn.run_id);
+        button.focus({ preventScroll: true });
+        $(`round-${turn.run_id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        updateJump();
       });
       return button;
     }));
     if (focused) $(focused)?.focus({ preventScroll: true });
   }
 
-  function renderStream() {
-    const wrap = $("feed-wrap");
-    const list = $("stream");
-    const run = currentRun();
-    const follow = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 48;
-    const events = snapshot?.timeline || [];
-    const fileUris = snapshot?.file_uris || {};
-    const restrictedFiles = snapshot?.restricted_files || {};
-    const pendingAsk = run?.state === "waiting_gemini" ? run.pending_tool_call : null;
-    const key = streamRenderKey(selected, run?.state, events, fileUris, transcript, pendingAsk,
-      Boolean(snapshot), restrictedFiles, Boolean(run?.remote_turn_unconfirmed),
-      run?.verify_status || null, run?.verify_attempts || 0, run?.error || "");
-    if (list.dataset.key === key) return;
-    list.dataset.key = key;
-    const fullText = transcript.text;
-    const messages = timelineMessages(events, fullText);
-    const lastMessage = [...messages.keys()].at(-1);
-    const options = { cwd: sidecar ? null : run?.cwd, fileUris, openLink, copy };
-
-    function message(text, showCopy) {
-      const box = node("div", "", "msg-block");
-      if (showCopy) {
-        const head = node("div", "", "msg-head");
-        const button = node("button", "", "copy-btn");
-        button.type = "button";
-        button.append(icon("copy"), tr("复制全文"));
-        button.disabled = !transcript.complete;
-        button.addEventListener("click", () => void copy(fullText || text));
-        head.append(node("span", tr("GPT 输出")), button);
-        box.append(head);
-      }
-      box.append(renderMarkdown(text, options));
-      return box;
+  const feed = $("feed-wrap");
+  const stream = $("stream");
+  const jump = node("button", "", "jump-bottom");
+  jump.type = "button";
+  jump.hidden = true;
+  jump.append(node("span", "↓"), node("span", "", "unread-count"));
+  const jumpHost = node("div", "", "jump-host");
+  jumpHost.append(jump);
+  feed.after(jumpHost);
+  let autoTop = null;
+  const atBottom = () => feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 3;
+  function setAnchor(id) {
+    if (!id || anchorId === id) return;
+    $(`turn-${anchorId}`)?.removeAttribute("aria-current");
+    anchorId = id;
+    const button = $(`turn-${id}`);
+    button?.setAttribute("aria-current", "location");
+    if (button) {
+      const strip = $("turn-strip");
+      const left = button.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+      if (left < 0) strip.scrollLeft += left;
+      else if (left + button.offsetWidth > strip.clientWidth) strip.scrollLeft += left + button.offsetWidth - strip.clientWidth;
     }
+  }
+  function updateJump() {
+    jump.hidden = follow;
+    jump.title = liveLabel("回到底部", "Back to bottom");
+    jump.setAttribute("aria-label", jump.title + (unread ? ` (${unread})` : ""));
+    jump.lastChild.hidden = !unread;
+    jump.lastChild.textContent = unread > 99 ? "99+" : String(unread);
+  }
+  function stickBottom() {
+    if (!follow || streamSelection()) return;
+    feed.scrollTop = feed.scrollHeight;
+    autoTop = feed.scrollTop;
+    unread = 0;
+    setAnchor(stream.lastElementChild?.dataset.key);
+    updateJump();
+  }
+  jump.addEventListener("click", () => {
+    window.getSelection()?.removeAllRanges();
+    follow = true;
+    stickBottom();
+  });
+  function onFeedScroll() {
+    dismissQuote();
+    if (autoTop !== feed.scrollTop) {
+      follow = atBottom();
+      if (follow) unread = 0;
+      updateJump();
+    }
+    autoTop = null;
+  }
+  function syncAnchor() {
+    const top = feed.getBoundingClientRect().top + 24;
+    const turn = follow ? stream.lastElementChild : [...stream.children].find((item) => item.getBoundingClientRect().bottom > top);
+    setAnchor(turn?.dataset.key);
+  }
+  feed.addEventListener("scroll", onFeedScroll, { passive: true });
+  feed.addEventListener("scrollend", syncAnchor);
+  const resize = new ResizeObserver(stickBottom);
+  resize.observe(feed.firstElementChild);
+  resize.observe(feed);
 
-    const nodes = events.flatMap((event, index) => {
-      const li = node("li");
-      const stepKey = `${event.type}-${event.id || index}`;
-      if (event.type === "reasoning") {
-        const preview = (event.text || "").replace(/\s+/g, " ").trim();
-        li.append(buildStepDetails(stepKey, "think", preview ? tr("思考：{0}", preview) : tr("思考"), "", event.text, { prose: true }));
-      } else if (event.type === "command") {
-        const running = event.exit_code == null;
-        li.append(buildStepDetails(stepKey, "terminal", event.command || tr("执行命令"),
-          running ? tr("执行中") : tr("退出码 {0}", event.exit_code),
-          [event.command, event.output].filter(Boolean).join("\n\n"), { failed: !running && event.exit_code !== 0 }));
-      } else if (event.type === "files") {
-        const paths = event.paths || [];
-        const body = node("div", "", "step-files step-body");
-        body.append(...paths.map((path) => makeFileChip(path, fileUris[path], restrictedFiles[path])));
-        li.append(buildStepDetails(stepKey, "files", tr("变更 {0} 个文件", event.count || paths.length), "", body));
-      } else if (event.type === "ask_gemini") {
-        if (pendingAsk && (pendingAsk.call_id === event.id ||
-            pendingAsk.arguments?.question === event.arguments?.question)) return [];
-        li.append(buildStepDetails(stepKey, "chat", event.arguments?.question || tr("请求主对话回复"), "",
-          event.arguments?.context, { prose: true }));
-      } else if (messages.has(event)) {
-        li.append(message(messages.get(event), event === lastMessage));
-      } else return [];
-      return [li];
+  const popup = node("div", "", "selection-quote-popup");
+  const pill = node("div", "", "agy-selection-pill");
+  popup.append(pill);
+  popup.hidden = true;
+  document.body.append(popup);
+  for (const name of ["mousedown", "pointerdown"]) {
+    popup.addEventListener(name, (event) => { event.preventDefault(); event.stopPropagation(); });
+  }
+  function streamSelection() {
+    const range = window.getSelection();
+    return range?.rangeCount && !range.isCollapsed && range.toString() && range.getRangeAt(0).intersectsNode(stream) ? range : null;
+  }
+  function dismissQuote() {
+    clearTimeout(quoteTimer);
+    popup.hidden = true;
+  }
+  function followUp(value) {
+    window.getSelection()?.removeAllRanges();
+    quoteDraft = true;
+    steerComposer.setValue(value + $("steer").value);
+    $("steer").focus();
+    $("steer").setSelectionRange(value.length, value.length);
+  }
+  function showQuote() {
+    const selectedText = streamSelection();
+    if (!selectedText?.toString().trim()) return;
+    const range = selectedText.getRangeAt(0);
+    const owner = (element) => (element.closest ? element : element.parentElement)?.closest("[data-quotable]");
+    const start = owner(range.startContainer);
+    const end = owner(range.endContainer);
+    if (!start || !stream.contains(start) || !end || !stream.contains(end)) return;
+    const rect = range.getBoundingClientRect();
+    const runId = start.closest(".stream-turn").dataset.key;
+    const actions = quoteActions(selectedText.toString(), runId, window.sidecar, { copy, followUp, toast });
+    pill.replaceChildren(...actions.map(([label, action]) => {
+      const button = node("button", label);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        dismissQuote();
+        try { await action(); } catch (error) { toast(errorText(error.message), "", "error"); }
+      });
+      return button;
+    }));
+    popup.hidden = false;
+    popup.style.left = `${Math.max(8, Math.min(rect.right + 8, innerWidth - popup.offsetWidth - 8))}px`;
+    const top = rect.bottom + 8;
+    popup.style.top = `${top + popup.offsetHeight + 8 <= innerHeight ? top : Math.max(8, rect.top - popup.offsetHeight - 8)}px`;
+  }
+  function scheduleQuote() {
+    dismissQuote();
+    quoteTimer = setTimeout(showQuote, 20);
+  }
+  function selectionChanged() {
+    if (streamSelection()) return;
+    dismissQuote();
+    if (deferred && currentRun()) renderStream();
+  }
+  for (const event of ["mouseup", "touchend"]) stream.addEventListener(event, scheduleQuote);
+  document.addEventListener("selectionchange", selectionChanged);
+  document.addEventListener("pointerdown", dismissQuote);
+  window.addEventListener("resize", dismissQuote);
+
+  function bubble(text, label, previous) {
+    const box = node("div", "", "agy-bubble");
+    box.dataset.quotable = "";
+    box.setAttribute("aria-label", label);
+    box.title = label;
+    const content = node("div", text, "agy-content");
+    const toggle = node("button", "", "agy-expand");
+    toggle.type = "button";
+    toggle.hidden = true;
+    const expand = (expanded) => {
+      box.dataset.expanded = String(expanded);
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.textContent = expanded ? liveLabel("收起", "Collapse") : liveLabel("展开", "Expand");
+    };
+    expand(previous?.dataset.expanded === "true");
+    box.append(content, toggle);
+    box.addEventListener("click", (event) => {
+      if (!toggle.hidden && !streamSelection() && (event.target === toggle || box.dataset.expanded !== "true")) expand(box.dataset.expanded !== "true");
     });
-
-    if (messages.has(undefined)) {
-      const li = node("li");
-      li.append(message(messages.get(undefined), true));
-      nodes.push(li);
-    }
-    if (!snapshot && !nodes.length) {
-      const li = node("li", "", "skeleton-stream");
-      li.setAttribute("role", "status");
-      li.setAttribute("aria-label", tr("正在加载执行流"));
-      nodes.push(li);
-    } else if (isActive() && !pendingAsk) {
-      const li = node("li", "", "streaming-indicator");
-      li.append(buildStatusGlyph(run.state), statusLabel(run));
-      nodes.push(li);
-    } else if (!nodes.length && !pendingAsk) {
-      const li = node("li", "", "empty");
-      const symbol = node("span", "", "empty-icon");
-      symbol.append(icon("chat"));
-      li.append(symbol, node("p", tr("暂无输出"), "empty-title"), node("p", tr("产生输出后会显示在这里。")));
-      nodes.push(li);
-    }
-
-    list.replaceChildren(...nodes);
-    if (follow && list.dataset.runId === selected) wrap.scrollTop = wrap.scrollHeight;
-    list.dataset.runId = selected;
+    requestAnimationFrame(() => {
+      if (box.isConnected) toggle.hidden = box.dataset.expanded !== "true" && content.scrollHeight <= content.clientHeight + 1;
+    });
+    return box;
   }
 
+  function step(event, options, running, previous) {
+    const { type, command, output, exit_code: exit, paths = [], arguments: args } = event;
+    const details = node("details", "", "step-row");
+    details.open = Boolean(previous?.open);
+    const failed = exit != null && exit !== 0;
+    details.dataset.state = running ? "running" : failed ? "failed" : "done";
+    const summary = node("summary");
+    const title = type === "reasoning" ? tr("思考：{0}", (event.text || "").replace(/\*\*|`|^#+\s*/g, "").replace(/\s+/g, " ").slice(0, 140))
+      : type === "files" ? tr("变更 {0} 个文件", event.count || paths.length)
+      : type === "ask_gemini" ? args?.question || tr("请求主对话回复") : command || tr("执行命令");
+    const symbol = { reasoning: "think", command: "terminal", files: "files", ask_gemini: "chat" }[type];
+    summary.append(node("span", "", "step-dot"), icon(symbol), node("span", title, "step-title"));
+    if (exit != null) summary.append(node("span", tr("退出码 {0}", exit), "step-meta"));
+    const start = event.started_at ? event.started_at * 1000 : Number(previous?.dataset.start) || Date.now() - (event.elapsed_sec || 0) * 1000;
+    if (running || previous?.dataset.start || event.elapsed_sec != null || event.started_at) {
+      details.dataset.start = String(start);
+      const end = event.finished_at ? event.finished_at * 1000 : Number(previous?.dataset.end) || Date.now();
+      if (!running) details.dataset.end = String(end);
+      const clock = node("time", formatElapsed(event.elapsed_sec ?? ((end - start) / 1000)), "step-meta");
+      if (running) clock.dataset.since = String(start);
+      summary.append(clock);
+    }
+    summary.append(icon("chevron", "step-chevron"));
+    details.append(summary);
+    if (type === "files") {
+      const body = node("div", "", "step-files step-body");
+      body.append(...paths.map((path) => makeFileChip(path, options.fileUris[path], options.restricted[path])));
+      details.append(body);
+    } else if (type === "command") {
+      details.append(node("pre", [command, output].filter(Boolean).join("\n\n"), "step-body"));
+    } else {
+      const body = renderMarkdown(type === "reasoning" ? event.text : args?.context || args?.question, options);
+      body.classList.add("step-body", "is-prose");
+      body.dataset.quotable = "";
+      details.append(body);
+    }
+    if (previous?.open) {
+      const content = previous.lastChild;
+      const scrollTop = content.scrollTop;
+      const stick = content.scrollHeight > content.clientHeight && content.scrollHeight - content.clientHeight - scrollTop < 3;
+      requestAnimationFrame(() => { details.lastChild.scrollTop = stick ? details.lastChild.scrollHeight : scrollTop; });
+    }
+    return details;
+  }
+
+  function rememberInput(runId, message, callId) {
+    const items = inputs.get(runId) || [];
+    const events = snapshot?.timeline || [];
+    const anchor = callId ? events.find((event) => event.call_id === callId) : events.at(-1);
+    items.push({ message, callId, anchor: anchor?.id || anchor?.call_id, after: events.length });
+    inputs.set(runId, items);
+    if (runId === selected) renderStream();
+  }
+
+  function turnBlocks(turn) {
+    const current = turn.run_id === selected;
+    const cached = turnCache.get(turn.run_id);
+    const data = current ? snapshot : cached?.data;
+    const run = data?.run || turn;
+    const goal = current ? fullGoal ?? run.goal : run.goal;
+    const fullText = current ? transcript.text : data?.full_text;
+    const complete = !current || transcript.complete;
+    const events = data?.timeline || [];
+    const messages = timelineMessages(events, fullText);
+    const lastMessage = [...messages.keys()].at(-1);
+    const options = { cwd: sidecar ? null : run.cwd, fileUris: data?.file_uris || {}, restricted: data?.restricted_files || {}, openLink, copy };
+    const pending = run.state === "waiting_gemini" && run.pending_tool_call;
+    const entries = [];
+    const add = (key, content, build) => entries.push({ key, revision: JSON.stringify([locale(), content]), build });
+    const agy = (key, text, label) => {
+      if (text) add(key, text, (previous) => bubble(text, label, previous));
+    };
+    agy("goal", goal, "AGY");
+    function message(key, value, last) {
+      add(key, [value, last, last && complete, options.fileUris], () => {
+        const box = node("div", "", "msg-block");
+        const body = renderMarkdown(value, options);
+        body.dataset.quotable = "";
+        box.append(body);
+        if (last) {
+          const button = node("button", "", "copy-btn");
+          button.type = "button";
+          button.append(icon("copy"), tr("复制全文"));
+          button.disabled = !complete;
+          button.addEventListener("click", () => void copy(fullText || value));
+          box.append(button);
+        }
+        return box;
+      });
+    }
+    const additions = new Map();
+    for (const [position, item] of (inputs.get(turn.run_id) || []).entries()) {
+      if (events.some((event) => (event.reply || event.response || event.message || event.text) === item.message && !messages.has(event))) continue;
+      const anchor = item.anchor ? events.findIndex((event) => (event.id || event.call_id) === item.anchor) : -1;
+      const index = anchor < 0 ? Math.min(item.after, events.length) : anchor + 1;
+      if (!additions.has(index)) additions.set(index, []);
+      additions.get(index).push(() => agy(`input-${position}`, item.message, item.callId ? tr("回复提问") : tr("补充执行指令")));
+    }
+    const insertLocal = (index) => additions.get(index)?.forEach((insert) => insert());
+    insertLocal(0);
+    for (const [index, event] of events.entries()) {
+      const key = `${event.type}-${event.id ?? event.call_id ?? index}`;
+      if (["steer", "user_message", "ask_gemini_reply", "reply"].includes(event.type)) {
+        agy(key, event.message || event.text || event.reply, "AGY");
+      } else if (["command", "reasoning", "files", "ask_gemini"].includes(event.type)) {
+        const waiting = event.type === "ask_gemini" && pending && (pending.call_id === (event.call_id || event.id) || pending.arguments?.question === event.arguments?.question);
+        const running = active.has(run.state) && ((event.type === "command" && event.exit_code == null) ||
+          (event.type === "reasoning" && index === events.length - 1 && run.state === "running") || Boolean(waiting));
+        if (!waiting || !current) add(key, [event, running, event.type === "files" && [options.fileUris, options.restricted]],
+          (previous) => step(event, options, running, previous));
+        if (event.type === "ask_gemini") agy(`${key}-reply`, event.reply || event.response, tr("回复提问"));
+      } else if (messages.has(event)) message(key, messages.get(event), event === lastMessage);
+      insertLocal(index + 1);
+    }
+    if (messages.has(undefined)) message("transcript", messages.get(undefined), true);
+    if (cached?.error && !current) add("retry", cached.error, () => {
+      const button = node("button", `${cached.error} · ${tr("重试")}`, "btn-ghost");
+      button.type = "button";
+      button.onclick = () => { turnCache.delete(turn.run_id); void loadHistory(currentRun()); };
+      return button;
+    });
+    else if (!data) add("loading", "", () => node("div", "", "skeleton-stream"));
+    else if (active.has(run.state) && !pending) add("state", statusLabel(run), () => {
+      const indicator = node("div", "", "streaming-indicator");
+      indicator.append(buildStatusGlyph(run.state), statusLabel(run));
+      return indicator;
+    });
+    else if (!entries.length && !pending) add("empty", "", () => node("p", tr("暂无输出"), "empty"));
+    return entries;
+  }
+
+  function tickSteps() {
+    clearTimeout(stepTimer);
+    const clocks = stream.querySelectorAll("time[data-since]");
+    if (!clocks.length) return;
+    if (!streamSelection()) {
+      for (const clock of clocks) {
+        const value = formatElapsed((Date.now() - Number(clock.dataset.since)) / 1000);
+        if (clock.textContent !== value) clock.textContent = value;
+      }
+    }
+    stepTimer = setTimeout(tickSteps, 1000);
+  }
+
+  function renderStream() {
+    const run = currentRun();
+    if (!run) return;
+    if (streamSelection()) { deferred = true; return; }
+    deferred = false;
+    let currentChanged = false;
+    const changed = patchStream(stream, sessionTurns(run, runs, olderTurns).map((turn) => ({
+      key: turn.run_id,
+      build() {
+        const section = node("li", "", "stream-turn");
+        section.id = `round-${turn.run_id}`;
+        return section;
+      },
+      update(section) {
+        const cached = turn.run_id === selected ? null : turnCache.get(turn.run_id);
+        if (cached && cached.rendered === section && cached.locale === locale()) return false;
+        const updated = patchStream(section, turnBlocks(turn), null);
+        if (cached) { cached.rendered = section; cached.locale = locale(); }
+        if (turn.run_id === selected) currentChanged = updated;
+        return updated;
+      },
+    })), null);
+    if (!changed) return;
+    tickSteps();
+    if (follow) stickBottom();
+    else if (currentChanged) { unread++; updateJump(); }
+  }
 
   function renderControls(run = currentRun()) {
     const usable = !controlsReadOnly && run?.can_steer && !control;
-    $("controls").hidden = !active.has(run?.state);
-    const instruction = tr("补充执行指令");
+    const draftOnly = quoteDraft && (!run?.can_steer || controlsReadOnly);
+    $("controls").hidden = !active.has(run?.state) && !quoteDraft;
+    const instruction = draftOnly ? liveLabel("输入追问后复制到主对话", "Write a follow-up to copy to main chat") : tr("补充执行指令");
     $("steer").placeholder = instruction + "…";
     $("steer").setAttribute("aria-label", instruction);
-    $("steer").disabled = !usable;
-    $("send-steer").disabled = !usable || !$("steer").value.trim();
+    $("steer").disabled = !usable && !draftOnly;
+    $("send-steer").disabled = (!usable && !draftOnly) || !$("steer").value.trim();
+    put("send-steer", draftOnly ? liveLabel("复制追问", "Copy follow-up") : tr("发送指令"));
+    $("interrupt").hidden = draftOnly;
     $("interrupt").disabled = controlsReadOnly || !run?.can_interrupt || Boolean(control);
     $("cancel-interrupt").hidden = !confirming;
     put("interrupt", confirming ? tr("确认中止") : tr("中止"));
@@ -726,6 +1072,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     renderAsk(run);
     try {
       await transport.live("reply", { run_id: run.run_id, call_id: callId, message });
+      rememberInput(run.run_id, message, callId);
       submittedReply = key;
       if (replyKey === key) notice("reply-status", tr("已发送回复。"));
       void refreshStream();
@@ -953,6 +1300,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     renderRetryBar(run);
     renderAsk(run);
     renderStream();
+    void loadHistory(run);
   }
 
   function render() {
@@ -972,7 +1320,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       transcript = { text: data.full_text, complete: data.next_text_offset == null };
     }
     render();
-    if ($("goal-details").open) void loadGoal();
+    void loadGoal();
   }
 
   async function loadGoal() {
@@ -1132,7 +1480,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     const generation = selection;
     const runId = selected;
     try {
-      const data = await transport.live("stream", { run_id: runId });
+      const data = await transport.live("stream", { run_id: runId, max_events: 200 });
       if (generation !== selection) return;
       const openingLinkedRun = scope === "all" && !currentRun();
       acceptSnapshot(data);
@@ -1178,6 +1526,8 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       await transport.live(name, args);
       if (generation !== selection) return;
       if (name === "steer") {
+        rememberInput(args.run_id, args.message);
+        quoteDraft = false;
         if (steerComposer) steerComposer.clear();
         else $("steer").value = "";
       }
@@ -1193,7 +1543,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   }
 
   async function copy(value, message = "") {
-    if (!value) return;
+    if (!value) return false;
     try {
       if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
       await navigator.clipboard.writeText(value);
@@ -1203,9 +1553,10 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       field.value = value;
       if (!dialog.open) dialog.showModal();
       field.select();
-      return;
+      return false;
     }
     toast(message || tr("已复制。"));
+    return true;
   }
 
   for (const element of document.querySelectorAll("[data-icon]")) element.append(icon(element.dataset.icon));
@@ -1269,7 +1620,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   $("toast-copy").addEventListener("click", () => void copy(toastPath, tr("已复制路径。")));
   $("toast-dismiss").addEventListener("click", () => toast(""));
   $("turn-strip").addEventListener("keydown", (event) => {
-    const tabs = [...$("turn-strip").querySelectorAll('[role="tab"]')];
+    const tabs = [...$("turn-strip").querySelectorAll("button")];
     const index = tabs.indexOf(document.activeElement);
     const offsets = { ArrowLeft: -1, ArrowRight: 1 };
     if (index < 0 || (!Object.hasOwn(offsets, event.key) && !["Home", "End"].includes(event.key))) return;
@@ -1297,18 +1648,21 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     const run = currentRun();
     if (run?.worktree_path) worktreeDrawer?.open(run);
   });
+  function submitSteer(message) {
+    if (!message) return;
+    if (quoteDraft && (controlsReadOnly || !currentRun()?.can_steer)) {
+      void copy(message);
+      return;
+    }
+    if (currentRun()?.can_steer) void sendControl("steer", { run_id: selected, message }, tr("已发送纠偏指令"));
+  }
   steerComposer = enhanceComposerInput($("steer"), {
     enterSubmits: true,
     isDisabled: () => $("send-steer").disabled,
     onInput: () => renderControls(),
-    onSubmit: (message) => {
-      if (message) void sendControl("steer", { run_id: selected, message }, tr("已发送纠偏指令"));
-    },
+    onSubmit: submitSteer,
   });
-  $("send-steer").addEventListener("click", () => {
-    const message = $("steer").value.trim();
-    if (message) void sendControl("steer", { run_id: selected, message }, tr("已发送纠偏指令"));
-  });
+  $("send-steer").addEventListener("click", () => submitSteer($("steer").value.trim()));
   $("interrupt").addEventListener("click", () => {
     if (!confirming) { confirming = true; renderControls(); return; }
     void sendControl("interrupt", { run_id: selected }, tr("已请求中止当前回合"));
@@ -1334,6 +1688,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     showToast: (message, kind) => toast(message, "", kind),
     onSendSteer: async (runId, message) => {
       await transport.live("steer", { run_id: runId, message });
+      rememberInput(runId, message);
       void refreshStream();
       void refreshRuns();
     },
@@ -1523,7 +1878,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     applyHost({ theme: ["light", "dark"].includes(theme) ? theme : undefined, styles: { variables: hostVariables } });
   };
   context();
-  systemTheme.addEventListener("change", context);
+  const themeControls = mountThemeControls({ navigate });
   if (sidecar) {
     document.documentElement.dataset.sidecar = "";
     let hasWorkspace = false;
@@ -1570,6 +1925,18 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       clearTimeout(streamTimer);
       clearTimeout(magpieTimer);
       clearTimeout(sseDebounceTimer);
+      clearTimeout(stepTimer);
+      dismissQuote();
+      popup.remove();
+      jumpHost.remove();
+      resize.disconnect();
+      feed.removeEventListener("scroll", onFeedScroll);
+      feed.removeEventListener("scrollend", syncAnchor);
+      document.removeEventListener("selectionchange", selectionChanged);
+      document.removeEventListener("pointerdown", dismissQuote);
+      window.removeEventListener("resize", dismissQuote);
+      themeControls.destroy();
+      for (const event of ["mouseup", "touchend"]) stream.removeEventListener(event, scheduleQuote);
       sseSub?.close();
       shortcuts?.destroy();
       steerComposer?.destroy();

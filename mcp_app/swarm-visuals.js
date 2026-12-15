@@ -1,6 +1,7 @@
 import { tr } from "../magpie_plugin/ui/i18n.js";
 import { activeAt, channelMentions, channelsAt, effectiveChannels, mentionsOf, ROLE_WORKER_RE } from "../core/swarm-channels.mjs";
 import { createGifEncoder } from "./swarm-gif.js";
+import { workerVisualState } from "./swarm/overview.js";
 
 // Native Swarm Board pixel art, graph layout and Canvas renderer.
 const HUE = new Map([["coordinator", 46]]);
@@ -937,18 +938,17 @@ const HV_BUSY_MS = 45 * 60 * 1000, HV_ASK_MS = 6 * 3600 * 1000;
 
 // Each member's state: {st: working | wait | needs | issue | done | idle | retired | unborn, who}.
 function hiveStates(sc, seq, P) {
-  const out = Object.create(null), names = Object.keys(sc.members).filter(n => !sc.members[n].system);
+  const out = Object.create(null), names = Object.keys(sc.members);
   if (seq == null) {
-    const owned = n => sc.workstreams.filter(w => w.owners.includes(n));
     names.forEach(n => { const x = sc.members[n]; let st = 'idle', who = null;
       if (x.killed) st = 'retired';
       else if (sc.finished) st = n === 'coordinator' ? 'idle' : 'done';
       else if (x.issue) st = 'issue';
+      else if (n !== 'coordinator' && x.done) st = 'done';
       else if (x.status === 'working') st = 'working';
       else if (x.status === 'waiting_on') { st = 'wait'; who = x.waiting_on; }
-      else if (n !== 'coordinator' && owned(n).length && owned(n).every(w => w.state === 'done')) st = 'done';
       out[n] = {st, who}; });
-    if (!sc.finished && out.coordinator && out.coordinator.st !== 'retired' && (sc.attention.length || names.some(n => sc.members[n].status === 'waiting_on'))) out.coordinator = {st: 'needs', who: null};
+    if (!sc.finished && out.coordinator && out.coordinator.st !== 'retired' && (sc.attention.length || names.some(n => out[n].st === 'wait'))) out.coordinator = {st: 'needs', who: null};
     const lp = P[P.length - 1];
     return {st: out, beam: lp && Date.now() - Date.parse(lp.t) < 90 * 1000 ? lp : null};
   }
@@ -970,154 +970,366 @@ function hiveStates(sc, seq, P) {
 }
 
 
+export function isHiveWorker(member) {
+  return member.name !== "coordinator" && !member.system && !member.roleWorker && !member.narrator && !isRoleWorker(member);
+}
+
 function hiveModel(snapshot) {
-  const posts = snapshot.messages.map(m => {
-    const { direct, viaAll } = targetsOf(m, true, snapshot.members);
-    return { a:m.agent, s:m.seq, t:m.created_at, x:m.text, to:[...direct, ...viaAll] };
+  const team = snapshot.members.filter(member => member.name === "coordinator" || isHiveWorker(member));
+  const names = new Set(team.map(member => member.name));
+  const excluded = new Set(snapshot.members.filter(member => !names.has(member.name)).map(member => member.name));
+  const posts = snapshot.messages.filter(message => !excluded.has(message.agent)).map(message => {
+    const { direct, viaAll } = targetsOf(message, true, team);
+    return { a: message.agent, s: message.seq, t: message.created_at ?? message.time, x: message.text,
+      to: [...direct, ...viaAll].filter(name => names.has(name)) };
   });
-  const lastPosts = new Map(posts.map(p => [p.a,p]));
-  const members = Object.fromEntries(snapshot.members.map(w => [w.name, {
-    ...w, killed:w.status==="killed", issue:Boolean(w.error || w.quota_paused_seq),
-    waiting_on:lastPosts.get(w.name)?.to[0], status:w.status==="waiting_reply" || w.telemetry?.state==="waiting_gemini" ? "waiting_on" : w.status,
-  }]));
-  const workstreams = snapshot.members.filter(w => w.name!=="coordinator").map(w => ({
-    owners:[w.name], state:/\[done\]/i.test(lastPosts.get(w.name)?.x || "") ? "done" : "open"
+  const lastPosts = new Map(posts.map(post => [post.a, post]));
+  const members = Object.fromEntries(team.map(worker => {
+    const visual = workerVisualState(worker), last = lastPosts.get(worker.name);
+    const waiting = visual === "waiting_reply" || worker.status === "waiting_reply";
+    return [worker.name, {
+      killed: worker.killed || worker.status === "killed",
+      issue: Boolean(worker.is_failed || visual === "failed" || worker.error || worker.quota_paused_seq),
+      done: worker.is_done ?? (visual === "finished" || ["done", "finished"].includes(worker.status)
+        || (!waiting && worker.status !== "working" && /\[done\]/i.test(last?.x || ""))),
+      waiting_on: worker.waiting_on || last?.to[0],
+      status: waiting ? "waiting_on" : worker.status,
+    }];
   }));
-  return { members, posts, workstreams, attention:snapshot.attention, finished:posts.at(-1)?.a==="coordinator" && /\[done\]/i.test(posts.at(-1).x) };
+  const latest = posts.at(-1);
+  return { members, posts, attention: snapshot.attention || [], finished: latest?.a === "coordinator" && /\[done\]/i.test(latest.x) };
+}
+
+export function hiveCells(threads, states, replaying = false) {
+  const workers = Object.keys(states).filter(name => name !== "coordinator");
+  const available = new Set(workers.filter(name => states[name].st !== "unborn"));
+  const cells = threads.map(thread => {
+    const bees = [];
+    let done = 0;
+    for (const task of thread.tasks) {
+      const owners = task.owners.filter(name => name !== "coordinator" && Object.hasOwn(states, name));
+      if ((!replaying && task.done) || (owners.length && owners.every(name => states[name].st === "done"))) {
+        done++;
+        continue;
+      }
+      for (const name of owners) {
+        if (states[name].st !== "done" && available.delete(name)) bees.push(name);
+      }
+    }
+    return { ...thread, bees, done, total: thread.tasks.length };
+  });
+  for (const [id, title, kinds] of [
+    ["working", tr("运行中"), ["working"]],
+    ["waiting", tr("等待回复"), ["wait", "issue"]],
+    ["resting", tr("待命"), ["idle"]],
+    ["done", tr("已完成"), ["done"]],
+    ["retired", tr("已终止"), ["retired"]],
+  ]) {
+    const bees = [...available].filter(name => kinds.includes(states[name].st));
+    if (bees.length) cells.push({ id, title, bees, done: id === "done" ? bees.length : 0, total: bees.length });
+  }
+  return cells;
+}
+
+const HIVE_RADIUS = 102;
+const HIVE_PITCH = 107;
+
+function hiveLayout(cells) {
+  const slots = [[0, 0], ...hiveSlots(cells.length - 1)];
+  const units = slots.map(([col, row]) => [1.5 * col, Math.sqrt(3) * (row + col / 2)]);
+  const left = Math.min(...units.map(unit => unit[0]));
+  const top = Math.min(...units.map(unit => unit[1]));
+  const halfHeight = Math.sqrt(3) * HIVE_RADIUS / 2;
+  const centers = units.map(([col, row]) => ({
+    x: (col - left) * HIVE_PITCH + HIVE_RADIUS + 8,
+    y: (row - top) * HIVE_PITCH + halfHeight + 8,
+  }));
+  return {
+    centers,
+    width: Math.max(...centers.map(point => point.x)) + HIVE_RADIUS + 8,
+    height: Math.max(...centers.map(point => point.y)) + halfHeight + 8,
+  };
+}
+
+function hexPoints(center, radius) {
+  return Array.from({ length: 6 }, (_, index) => {
+    const angle = (index - 2) * Math.PI / 3;
+    return [center.x + radius * Math.cos(angle), center.y + radius * Math.sin(angle)].join(",");
+  }).join(" ");
 }
 
 export function createHiveView(host) {
   const tools = document.createElement("div"), view = document.createElement("div");
-  tools.className = "sw-hive-tools"; view.className = "sw-hive-viewport";
-  const svg = svgNode("svg", { class:"sw-hive-map" });
+  tools.className = "sw-hive-tools";
+  view.className = "sw-hive-viewport";
+  const stage = document.createElement("div");
+  stage.className = "sw-hive-stage";
+  const svg = svgNode("svg", { class: "sw-hive-map" });
+  const tiles = svgNode("g"), lines = svgNode("g"), bees = svgNode("g");
   const card = document.createElement("section");
-  card.className = "sw-hive-detail"; card.hidden = true;
-  view.append(svg); host.replaceChildren(tools,view,card);
-  let snapshot, groups, model, sequence = null, selected = null, zoom = 1, dragged = false;
-  const buttons = ["−","+","适应视图"].map((label,i) => {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "btn-ghost";
-    b.onclick = () => {
-      const ax = (view.scrollLeft + view.clientWidth/2) / Math.max(1,svg.clientWidth);
-      const ay = (view.scrollTop + view.clientHeight/2) / Math.max(1,svg.clientHeight);
-      zoom = i === 2 ? 1 : Math.max(1, Math.min(6, zoom * (i ? 1.5 : 1/1.5)));
-      draw(); view.scrollLeft = ax*svg.clientWidth - view.clientWidth/2; view.scrollTop = ay*svg.clientHeight - view.clientHeight/2;
-    };
-    tools.append(b); return b;
+  card.className = "sw-hive-detail";
+  card.hidden = true;
+  svg.append(tiles, lines, bees);
+  stage.append(svg);
+  view.append(stage);
+  host.replaceChildren(tools, view, card);
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  const avatars = new Map();
+  let snapshot, model, states, beam, cells, layout, selected, size, lastBeam;
+  let zoom = 1, maxZoom = 1, fitScale = 1, pan, dragged = false;
+  const buttons = ["−", "+", "适应视图"].map((label, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn-ghost";
+    button.textContent = label;
+    button.onclick = () => zoomAt(index === 2 ? 1 : zoom * (index ? 1.5 : 1 / 1.5));
+    tools.append(button);
+    return button;
   });
 
-  function draw() {
-    if (!snapshot || !view.clientWidth) return;
-    const { st, beam } = hiveStates(model, sequence, model.posts);
-    const visible = n => st[n] && st[n].st !== "unborn";
-    const settled = n => st[n]?.st === "done";
-    const byState = [
-      ["working", tr("运行中"), ["working"]],
-      ["waiting", tr("等待回复"), ["wait", "issue"]],
-      ["resting", tr("待命"), ["idle"]],
-      ["done", tr("已完成"), ["done"]],
-      ["retired", tr("已终止"), ["retired"]],
-    ];
-    const cellsAtStep = groups.length ? groups : byState.map(([id, title, states]) => ({
-      id, title, names: Object.keys(st).filter(n => n !== "coordinator" && states.includes(st[n].st)),
-    })).filter(c => c.names.length);
-    const cells = cellsAtStep.map(group => ({ ...group, bees:group.names.filter(visible), done:group.names.filter(settled).length }));
-    const names = snapshot.members.filter(w=>w.name!=="coordinator").map(w=>w.name);
-    const coordinator = { id:"hub", title:tr("协调者"), names, bees:["coordinator"], done:names.filter(settled).length };
-    const slots = [[0,0], ...hiveSlots(cells.length)];
-    const units = slots.map(([q,r]) => [1.5*q, Math.sqrt(3)*(r+q/2)]);
-    const xs = units.map(u=>u[0]), ys=units.map(u=>u[1]);
-    const minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys);
-    const radius=102, pitch=107, halfH=Math.sqrt(3)*radius/2;
-    const w=(maxX-minX)*pitch+2*radius+16, h=(maxY-minY)*pitch+2*halfH+16;
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    const width = Math.min(view.clientWidth,w) * zoom;
-    svg.style.width = width+"px"; svg.style.height = width*h/w+"px";
-    // Keep names legible at fit-to-width; very dense maps still offer explicit zoom.
-    const px = w / width;
-    svg.style.setProperty("--hex-small-text", Math.min(17, Math.max(11, 10 * px)) + "px");
-    svg.style.setProperty("--hex-heading", Math.min(20, Math.max(14, 12 * px)) + "px");
-    buttons[0].textContent="−"; buttons[1].textContent="+"; buttons[2].textContent=tr("适应视图");
-    buttons[0].setAttribute("aria-label",tr("缩小"));buttons[1].setAttribute("aria-label",tr("放大"));
-    buttons[0].disabled=buttons[2].disabled=zoom<=1; buttons[1].disabled=zoom>=6;
-    const hex = (cx,cy,r) => Array.from({length:6},(_,k)=>{
-      const a=(k-2)*Math.PI/3; return [cx+r*Math.cos(a),cy+r*Math.sin(a)].join(",");
-    }).join(" ");
-    const tiles=svgNode("g"), lines=svgNode("g"), bees=svgNode("g"), positions=new Map();
-    [coordinator,...cells].forEach((cell,i)=>{
-      const [u,v]=units[i], x=(u-minX)*pitch+radius+8, y=(v-minY)*pitch+halfH+8;
-      const group=svgNode("g",{class:"sw-hex"+(selected===cell.id ? " selected" : ""), role:"button",tabindex:0,
-        "aria-label":cell.title, "aria-pressed":selected===cell.id, "data-cell":cell.id});
-      group.append(svgNode("title",{},cell.title),svgNode("polygon",{points:hex(x,y,radius)}));
-      if (cell.done) group.append(svgNode("polygon",{points:hex(x,y,radius-4),class:"sw-hex-progress",pathLength:1,
-        "stroke-dasharray":`${cell.done / cell.names.length} 1`}));
-      const clip = (s,n)=>s.length>n ? s.slice(0,n-1)+"…" : s;
-      group.append(svgNode("text",{x,y:i ? y-53 : y+41,class:"sw-hex-title"},clip(cell.title,18)),
-        svgNode("text",{x,y:i ? y-36 : y+60,class:"sw-hex-meta"},!i && st.coordinator?.st === "needs" ? tr("需要你处理") : tr("完成 {0}/{1}",cell.done,cell.names.length)));
+  function resize(refresh = false) {
+    if (!layout || !view.clientWidth) return;
+    const oldWidth = svg.clientWidth, oldHeight = svg.clientHeight;
+    const centerX = view.scrollLeft / (oldWidth || 1), centerY = view.scrollTop / (oldHeight || 1);
+    fitScale = Math.min(1, view.clientWidth / layout.width);
+    maxZoom = 108 / (HIVE_RADIUS * fitScale);
+    zoom = Math.min(zoom, maxZoom);
+    const scale = fitScale * zoom, radius = HIVE_RADIUS * scale;
+    const zoomed = zoom > 1;
+    view.classList.toggle("zoomed", zoomed);
+    view.style.height = layout.height * fitScale + "px";
+    svg.style.width = layout.width * scale + "px";
+    svg.style.height = layout.height * scale + "px";
+    stage.style.padding = zoomed ? `${view.clientHeight / 2}px ${view.clientWidth / 2}px` : "";
+    if (zoomed && (oldWidth !== svg.clientWidth || oldHeight !== svg.clientHeight)) {
+      view.scrollLeft = centerX * svg.clientWidth;
+      view.scrollTop = centerY * svg.clientHeight;
+    }
+    buttons[0].disabled = buttons[2].disabled = !zoomed;
+    buttons[1].disabled = zoom >= maxZoom;
+    const mode = radius < 40 ? "tiny" : radius < 76 ? "mid" : "full";
+    if (refresh || mode !== size) {
+      const fly = size === mode;
+      size = mode;
+      svg.dataset.size = mode;
+      draw(fly);
+    }
+  }
+
+  function zoomAt(value, anchorX, anchorY, center) {
+    if (!layout) return;
+    const next = Math.max(1, Math.min(maxZoom, value));
+    if (next === zoom) return;
+    const bounds = view.getBoundingClientRect(), before = svg.getBoundingClientRect();
+    const screenX = bounds.left + (anchorX ?? view.clientWidth / 2);
+    const screenY = bounds.top + (anchorY ?? view.clientHeight / 2);
+    const fractionX = center ? center.x / layout.width : (screenX - before.left) / before.width;
+    const fractionY = center ? center.y / layout.height : (screenY - before.top) / before.height;
+    zoom = next;
+    for (const avatar of avatars.values()) avatar.classList.remove("flying");
+    resize();
+    const after = svg.getBoundingClientRect();
+    view.scrollLeft += after.left + fractionX * after.width - screenX;
+    view.scrollTop += after.top + fractionY * after.height - screenY;
+  }
+
+  function placeBee(name, home, position, width, fly) {
+    let avatar = avatars.get(name);
+    if (!avatar) {
+      avatar = svgNode("g", { class: "sw-hex-avatar", "data-bee": name });
+      avatars.set(name, avatar);
+      bees.append(avatar);
+    }
+    const state = states[name].st;
+    const moved = avatar.dataset.home && avatar.dataset.home !== home;
+    avatar.classList.toggle("flying", Boolean(fly && moved && !motion.matches));
+    avatar.dataset.home = home;
+    avatar.style.transform = `translate(${position.x}px, ${position.y}px)`;
+    if (avatar.dataset.state === state && avatar.dataset.size === size) return;
+    avatar.dataset.state = state;
+    avatar.dataset.size = size;
+    const sprite = ({ working: "working", needs: "working", wait: "waiting_reply", retired: "killed", idle: "waiting" })[state] || "landed";
+    const frames = svgNode("g", { class: "sw-hex-wings" });
+    const frameCount = ["working", "waiting_reply"].includes(sprite) ? 2 : 1;
+    for (let frame = 0; frame < frameCount; frame++) {
+      frames.append(svgNode("image", { href: beeDataUrl(name, sprite, frame),
+        x: -width / 2, y: -width * 9 / 22, width, height: width * 18 / 22 }));
+    }
+    avatar.replaceChildren(frames);
+    if (home !== "hub" && size === "full") {
+      avatar.append(svgNode("text", { y: 24, class: "sw-hex-name" }, clip(name, 8)));
+    }
+  }
+
+  function clip(text, limit) {
+    return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+  }
+
+  function draw(fly) {
+    const positions = new Map();
+    const focused = tiles.contains(document.activeElement) && document.activeElement.dataset.cell;
+    tiles.replaceChildren();
+    const tiny = size === "tiny", mid = size === "mid";
+    cells.forEach((cell, index) => {
+      const center = layout.centers[index], { x, y } = center;
+      const summary = !index && states.coordinator.st === "needs" ? tr("需要你处理") : tr("完成 {0}/{1}", cell.done, cell.total);
+      const group = svgNode("g", { class: "sw-hex", role: "button", tabindex: 0,
+        "aria-label": `${cell.title} · ${summary}`, "data-cell": cell.id });
+      const kinds = new Set(cell.bees.map(name => states[name].st));
+      group.dataset.state = ["issue", "needs", "wait", "working", "done"].find(kind => kinds.has(kind)) || "idle";
+      group.append(svgNode("title", {}, `${cell.title} · ${summary}`), svgNode("polygon", { points: hexPoints(center, HIVE_RADIUS) }));
+      if (cell.done) group.append(svgNode("polygon", { points: hexPoints(center, HIVE_RADIUS - 4), class: "sw-hex-progress",
+        pathLength: 1, "stroke-dasharray": `${cell.done / cell.total} 1` }));
+      if (!tiny) {
+        group.append(svgNode("text", { x, y: index ? y - 48 : y + 41, class: "sw-hex-title" }, clip(cell.title, mid ? 9 : 17)),
+          svgNode("text", { x, y: index ? y - 27 : y + 62, class: "sw-hex-meta" }, mid && index ? `${cell.done}/${cell.total}` : summary));
+      }
       tiles.append(group);
-      const many=cell.bees.length>6, shown=cell.bees.slice(0,many ? 5 : 6);
-      const total=shown.length+(many ? 1 : 0);
-      for (let j=0;j<total;j++) {
-        const row=Math.floor(j/3), col=j%3, ncol=Math.min(3,total-row*3);
-        const bx=x+(col-(ncol-1)/2)*48, by=i ? y+(total>3 ? -12 : 7)+row*44 : y-11;
-        if (many && j===5) { bees.append(svgNode("text",{x:bx,y:by,class:"sw-hex-meta"},"+"+(cell.bees.length-5)));continue; }
-        const name=shown[j], worker=model.members[name], state=sequence==null ? (worker.status==="waiting_on" ? "waiting_reply" : worker.status)
-          : ({working:"working", wait:"waiting_reply",retired:"killed",idle:"waiting"}[st[name].st] || "landed");
-        if (!positions.has(name)) positions.set(name,{x:bx,y:by,w:32,h:28});
-        const size=i ? 39 : 66;
-        const avatar=svgNode("g", {class:"sw-hex-avatar"});
-        for (let frame=0;frame<(["working","waiting_reply"].includes(state) ? 2 : 1);frame++) {
-          avatar.append(svgNode("image",{href:beeDataUrl(name,state,frame),x:bx-size/2,y:by-size*9/22,width:size,height:size*18/22}));
+      const capacity = tiny ? 1 : mid ? 3 : 6;
+      const count = Math.min(capacity, cell.bees.length);
+      for (let slot = 0; slot < count; slot++) {
+        const row = Math.floor(slot / 3), columns = Math.min(3, count - row * 3);
+        const beeX = x + (slot % 3 - (columns - 1) / 2) * 50;
+        const beeY = tiny ? y : !index ? y - 11 : y + (count > 3 ? -5 : 11) + row * 44;
+        if (!tiny && slot === capacity - 1 && cell.bees.length > capacity) {
+          group.append(svgNode("text", { x: beeX, y: beeY + 4, class: "sw-hex-meta" }, "+" + (cell.bees.length - slot)));
+          break;
         }
-        bees.append(avatar);
-        if(i) bees.append(svgNode("text",{x:bx,y:by+22,class:"sw-hex-name"},clip(name,8)));
+        const name = cell.bees[slot], width = tiny ? 76 : index ? 39 : 66;
+        const position = { x: beeX, y: beeY, w: width * .82, h: width * .72 };
+        positions.set(name, position);
+        placeBee(name, cell.id, position, width, fly);
       }
     });
-    function link(from,to,current) {
-      const a=positions.get(from), b=positions.get(to);
-      if (!a || !b || a===b) return;
-      const geom=edgeGeom(a,b);
-      lines.append(svgNode("path",{d:geom.d,class:"sw-hive-beam"+(current ? " current" : "")}));
-      if (current) {
-        const dot=svgNode("circle",{r:3,class:"sw-moving-dot"});
-        if (!matchMedia("(prefers-reduced-motion: reduce)").matches) dot.append(svgNode("animateMotion",{path:geom.d,dur:".7s",begin:"indefinite",fill:"freeze"}));
-        else {dot.setAttribute("cx",geom.end.x);dot.setAttribute("cy",geom.end.y);}
-        lines.append(dot);
-      }
+    for (const [name, avatar] of avatars) {
+      if (positions.has(name)) continue;
+      avatar.remove();
+      avatars.delete(name);
     }
-    for (const [n,s] of Object.entries(st)) if (s.st==="wait") link(n,s.who,false);
-    for (const to of beam?.to || []) link(beam.a,to,true);
-    svg.replaceChildren(tiles,lines,bees);
-    for (const motion of svg.querySelectorAll("animateMotion")) motion.beginElement?.();
-    const cell=[coordinator,...cells].find(c=>c.id===selected);
-    card.hidden=!cell;
+    drawLinks(positions);
+    showSelection();
+    if (focused) [...tiles.children].find(tile => tile.dataset.cell === focused)?.focus({ preventScroll: true });
+  }
+
+  function drawLinks(positions) {
+    lines.replaceChildren();
+    function link(from, to, current) {
+      const start = positions.get(from), end = positions.get(to);
+      if (!start || !end || start === end) return;
+      const geom = edgeGeom(start, end);
+      lines.append(svgNode("path", { d: geom.d, class: "sw-hive-beam" + (current ? " current" : "") }));
+      if (!current) return;
+      const dot = svgNode("circle", { r: 3, class: "sw-moving-dot" });
+      if (beam.s !== lastBeam && !motion.matches) {
+        dot.append(svgNode("animateMotion", { path: geom.d, dur: ".7s", begin: "indefinite", fill: "freeze" }));
+      } else {
+        dot.setAttribute("cx", geom.end.x);
+        dot.setAttribute("cy", geom.end.y);
+      }
+      lines.append(dot);
+    }
+    for (const [name, state] of Object.entries(states)) if (state.st === "wait") link(name, state.who, false);
+    for (const target of beam?.to || []) link(beam.a, target, true);
+    lastBeam = beam?.s;
+    for (const animation of lines.querySelectorAll("animateMotion")) animation.beginElement?.();
+  }
+
+  function showSelection() {
+    const cell = cells.find(item => item.id === selected);
+    if (!cell) selected = null;
+    for (const tile of tiles.children) {
+      const active = tile.dataset.cell === selected;
+      tile.classList.toggle("selected", active);
+      tile.setAttribute("aria-pressed", String(active));
+    }
+    card.hidden = !cell;
     if (cell) {
-      const heading=document.createElement("strong");heading.textContent=cell.title;
-      const info=document.createElement("p");info.textContent=[cell.goal,cell.bees.map(n=>"@"+n).join(" · ")].filter(Boolean).join("\n") || tr("暂无工位");
-      card.replaceChildren(heading,info);
+      const heading = document.createElement("strong"), info = document.createElement("p");
+      heading.textContent = cell.title;
+      info.textContent = [cell.goal, cell.bees.map(name => "@" + name).join(" · ")].filter(Boolean).join("\n") || tr("暂无工位");
+      card.replaceChildren(heading, info);
     }
   }
+
   function select(target) {
     if (!target) return;
-    selected = selected===target.dataset.cell ? null : target.dataset.cell;
-    draw(); [...svg.querySelectorAll("[data-cell]")].find(el=>el.dataset.cell===target.dataset.cell)?.focus({preventScroll:true});
+    const id = target.dataset.cell;
+    if (size === "tiny") {
+      const center = layout.centers[cells.findIndex(cell => cell.id === id)];
+      zoomAt(96 / (HIVE_RADIUS * fitScale), null, null, center);
+    } else {
+      selected = selected === id ? null : id;
+      showSelection();
+    }
+    [...tiles.children].find(tile => tile.dataset.cell === id)?.focus({ preventScroll: true });
   }
-  svg.addEventListener("click",e=>{if (!dragged) select(e.target.closest("[data-cell]"));});
-  svg.addEventListener("keydown",e=>{
-    if(e.key==="Escape") {selected=null;draw();}
-    if(e.key==="Enter" || e.key===" ") {e.preventDefault();select(e.target.closest("[data-cell]"));}
+  svg.addEventListener("click", event => { if (!dragged) select(event.target.closest("[data-cell]")); });
+  svg.addEventListener("keydown", event => {
+    if (event.key === "Escape") { selected = null; showSelection(); }
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(event.target.closest("[data-cell]")); }
   });
-  let pan;
-  view.addEventListener("pointerdown",e=>{if(e.button===0 && zoom>1) pan={id:e.pointerId,x:e.clientX,y:e.clientY,left:view.scrollLeft,top:view.scrollTop};});
-  view.addEventListener("pointermove",e=>{
-    if(pan?.id!==e.pointerId) return;
-    const dx=e.clientX-pan.x,dy=e.clientY-pan.y;
-    if(!dragged && Math.hypot(dx,dy)<5) return;
-    dragged=true;view.setPointerCapture(e.pointerId);view.scrollLeft=pan.left-dx;view.scrollTop=pan.top-dy;
+  view.addEventListener("wheel", event => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    const bounds = view.getBoundingClientRect();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? view.clientHeight : 1;
+    zoomAt(zoom * Math.exp(-event.deltaY * unit * .01), event.clientX - bounds.left, event.clientY - bounds.top);
+  }, { passive: false });
+  view.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || zoom <= 1 || pan) return;
+    pan = { id: event.pointerId, x: event.clientX, y: event.clientY, left: view.scrollLeft, top: view.scrollTop };
   });
-  function endPan() {pan=null;setTimeout(()=>{dragged=false;},0);}
-  for(const type of ["pointerup","pointercancel","pointerleave"]) view.addEventListener(type,endPan);
-  const observer=new ResizeObserver(draw);observer.observe(view);
-  return { update(s,g,seq) {if(snapshot!==s) model=hiveModel(s);snapshot=s;groups=g;sequence=seq;draw();},
-    reset(){selected=null;zoom=1;snapshot=null;}, destroy(){observer.disconnect();} };
+  view.addEventListener("pointermove", event => {
+    if (pan?.id !== event.pointerId) return;
+    const dx = event.clientX - pan.x, dy = event.clientY - pan.y;
+    if (!dragged && Math.hypot(dx, dy) < 5) return;
+    if (!dragged) {
+      dragged = true;
+      view.setPointerCapture(event.pointerId);
+      view.classList.add("panning");
+    }
+    view.scrollLeft = pan.left - dx;
+    view.scrollTop = pan.top - dy;
+  });
+  function endPan(event) {
+    if (!pan || (event && pan.id !== event.pointerId)) return;
+    pan = null;
+    view.classList.remove("panning");
+    setTimeout(() => { dragged = false; }, 0);
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture", "pointerleave"]) view.addEventListener(type, endPan);
+  const observer = new ResizeObserver(() => resize());
+  observer.observe(view);
+  const motionChanged = () => { if (layout) draw(false); };
+  motion.addEventListener("change", motionChanged);
+  function reset() {
+    endPan();
+    selected = snapshot = layout = size = lastBeam = null;
+    zoom = 1;
+    avatars.clear();
+    tiles.replaceChildren();
+    lines.replaceChildren();
+    bees.replaceChildren();
+    card.hidden = true;
+    view.scrollLeft = view.scrollTop = 0;
+  }
+  return {
+    update(data, threads, sequence) {
+      if (snapshot !== data) model = hiveModel(data);
+      snapshot = data;
+      ({ st: states, beam } = hiveStates(model, sequence, model.posts));
+      cells = hiveCells(threads, states, sequence != null);
+      const workers = Object.keys(states).filter(name => name !== "coordinator");
+      cells.unshift({ id: "hub", title: tr("协调者"), bees: ["coordinator"], total: workers.length,
+        done: workers.filter(name => states[name].st === "done").length });
+      layout = hiveLayout(cells);
+      svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+      buttons[0].setAttribute("aria-label", tr("缩小"));
+      buttons[1].setAttribute("aria-label", tr("放大"));
+      buttons[2].textContent = tr("适应视图");
+      resize(true);
+    },
+    reset,
+    destroy() { reset(); observer.disconnect(); motion.removeEventListener("change", motionChanged); },
+  };
 }

@@ -47,6 +47,31 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
       list.replaceChildren(...ids.map((id) => new Option(id, id)));
     }
   };
+  const mediaFields = ['imageGen', 'imageResolution', 'musicGen', 'videoGen', 'vision', 'imageTimeout', 'outputDir'];
+  const renderMedia = (catalog) => {
+    const defaults = catalog.media_defaults || baseline.media_defaults || {};
+    const overrides = baseline.media_overrides || {};
+    const choices = {
+      imageGen: catalog.media_models?.image, musicGen: catalog.media_models?.music,
+      videoGen: catalog.media_models?.video, vision: catalog.text_models || catalog.gemini_models,
+      imageResolution: ['1K', '2K', '4K'],
+    };
+    for (const field of mediaFields) {
+      const input = $('media-' + field);
+      if (!input || dirty.has(input.id)) continue;
+      const selected = overrides[field] || '';
+      if (Object.hasOwn(choices, field)) {
+        const values = [...new Set([...(choices[field] || []), defaults[field], selected].filter(Boolean))];
+        const label = defaults[field] ? tr('自动 · {0}', defaults[field]) : tr('自动');
+        const signature = JSON.stringify([label, values]);
+        if (input.dataset.choices !== signature) {
+          input.replaceChildren(new Option(label, ''), ...values.map(value => new Option(value, value)));
+          input.dataset.choices = signature;
+        }
+      } else input.placeholder = defaults[field] || (field === 'outputDir' ? './media' : tr('自动'));
+      input.value = selected;
+    }
+  };
   const render = (state) => {
     baseline = state;
     const fields = {
@@ -101,7 +126,9 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
         return li;
       }));
     }
-    renderModels(probe?.reachable ? probe.models : state.magpie.models || []);
+    const catalog = probe?.reachable ? probe : state.magpie;
+    renderModels(catalog.text_models || catalog.models || []);
+    renderMedia(catalog);
     renderProbe();
     updateButtons();
   };
@@ -122,6 +149,10 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     };
     const gateway = gatewayDraft();
     if (Object.keys(gateway).length) settings.magpie = gateway;
+    for (const field of mediaFields) {
+      const id = 'media-' + field;
+      if (dirty.has(id)) stage(id, 'media', field, field === 'imageTimeout' ? Number($(id).value) : $(id).value.trim());
+    }
     stage('utility-model', 'utility', 'model', $('utility-model').value.trim());
     stage('utility-effort', 'utility', 'reasoning_effort', $('utility-effort').value);
     if (dirty.has('utility-use-classifier') && $('utility-use-classifier')) {
@@ -200,7 +231,8 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
         const result = await transport.runAction('probe_gateway', draft);
         if (probe === 'checking') {
           probe = result;
-          renderModels(result.models || []);
+          renderModels(result.text_models || result.models || []);
+          if (result.reachable) renderMedia(result);
         }
       } catch (error) {
         if (probe === 'checking') probe = { reachable: false, error: error.message };
@@ -214,7 +246,7 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     void perform(async () => {
       await transport.saveSettings({ ...settings, scope: 'global' });
       resetDraft();
-      if (settings.magpie || settings.routing_policy) refreshGateway?.();
+      if (settings.magpie || settings.routing_policy || settings.media) refreshGateway?.();
       await refresh();
       showToast(tr('设置已保存'));
     }, { lockFields: true });

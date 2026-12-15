@@ -343,7 +343,7 @@ test('dispatchWorkflow + workflow-worker subprocess + gpt_swarm(action="workflow
 
   try {
     // Verify schema exposure without adding extra top-level MCP tool
-    assert.equal(TOOLS.length, 5);
+    assert.equal(TOOLS.length, 6);
     const swarmTool = TOOLS.find((t) => t.name === 'gpt_swarm');
     assert.ok(swarmTool.inputSchema.properties.action.enum.includes('workflow'));
 

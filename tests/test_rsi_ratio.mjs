@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -41,7 +41,7 @@ test('first bind retains receipts, and only effective mode transitions start new
   const fix = await fixture(t, 'assist');
   fix.tokens(2000, 18000);
   const invoke = () => fix.event(1, { hookEventName: 'PreInvocation' });
-  assert.match(JSON.stringify(await invoke()), /10% \(on_target/);
+  assert.doesNotMatch(JSON.stringify(await invoke()), /fresh share|on_target|%/);
   assert.equal(fix.ratio('assist').combined_fresh, 20000);
   fix.mode('gemini_first');
   await invoke();
@@ -50,7 +50,7 @@ test('first bind retains receipts, and only effective mode transitions start new
   await invoke();
   assert.equal(fix.ratio('balanced').combined_fresh, 0);
   fix.tokens(12000, 28000);
-  assert.match(JSON.stringify(await invoke()), /50% \(on_target/);
+  assert.deepEqual(await invoke(), {});
   assert.equal(fix.ratio('balanced').actual_gpt_share, 50);
   fix.mode('gemini');
   await invoke();
@@ -73,10 +73,11 @@ test('a stored legacy work split starts an epoch on transition at session start'
   assert.equal(fix.ratio('gemini_first').actual_gpt_share, 15);
 });
 
-test('balanced reads and commands follow exact thresholds, with warmup and bypass', async t => {
+test('balanced reads and commands keep the profile budget at all ratios, with warmup and bypass', async t => {
   const fix = await fixture(t, 'balanced');
-  for (const [gpt, total, reads, commands] of [[0, 19999, 2, 1], [6999, 20000, 0, 0], [7000, 20000, 1, 0],
-    [8999, 20000, 1, 0], [9000, 20000, 2, 1], [11000, 20000, 2, 1], [11001, 20000, 4, 2]]) {
+  const reads = 2, commands = 1;
+  for (const gpt of [0, 6999, 7000, 8999, 9000, 11000, 11001]) {
+    const total = gpt ? 20000 : 19999;
     fix.tokens(gpt, total - gpt);
     for (let index = 0; index <= reads; index++) {
       assert.equal(await fix.tool(gpt, 'read_file', { path: 'source.js' }), index < reads ? 'allow' : 'deny');
@@ -94,9 +95,10 @@ test('under-target balanced reads can retry a byte denial with a targeted range'
   fix.tokens(8000, 12000);
   const path = 'source.js';
   writeFileSync(join(fix.cwd, path), Buffer.alloc(26000));
+  assert.equal(await fix.tool(1, 'read_file', { path }), 'allow');
   const result = await fix.event(1, { toolCall: { name: 'read_file', args: { path } } });
   assert.equal(result.decision, 'deny');
-  assert.match(result.reason, /12288.*gpt_ask\(file_paths\).*gpt_run/);
+  assert.match(result.reason, /32768.*gpt_ask\(file_paths\).*gpt_run/);
   assert.equal(await fix.tool(1, 'read_file', { path, offset: 0, limit: 15 }), 'allow');
   assert.equal(await fix.tool(1, 'read_file', { path, offset: 15, limit: 1 }), 'deny');
   assert.equal(await fix.tool(1, 'gpt_ask', { file_paths: [path] }), 'allow');
@@ -116,32 +118,37 @@ test('balanced byte budget resets each turn and preserves reads strictly below 4
   }
 });
 
-test('over-target balanced reads reserve the relaxed byte budget atomically', async t => {
+test('over-target balanced reads reserve the standard byte budget atomically', async t => {
   const fix = await fixture(t, 'balanced');
   const path = 'source.js';
   writeFileSync(join(fix.cwd, path), Buffer.alloc(25 * 1024));
   fix.tokens(12000, 8000);
   const results = await Promise.all([fix.tool(1, 'Read', { file_path: path }), fix.tool(1, 'Read', { file_path: path })]);
   assert.deepEqual(results.sort(), ['allow', 'deny']);
-  assert.equal(await fix.tool(1, 'read_file', { path, byte_offset: 2048, byte_limit: 25 * 1024 }), 'allow');
+  assert.equal(await fix.tool(1, 'read_file', { path, byte_offset: 2048, byte_limit: 25 * 1024 }), 'deny');
+  assert.equal(await fix.tool(1, 'read_file', { path, byte_offset: 2048, byte_limit: 7 * 1024 }), 'allow');
   assert.equal(await fix.tool(1, 'read_file', { path, offset: 0, limit: 64 }), 'deny');
 });
 
-test('assist preserves first and chore consults while throttling repeated non-chore calls', async t => {
+test('assist keeps its inspect allowance and permits repeated consults at every ratio', async t => {
   const fix = await fixture(t, 'assist');
   const inspect = { access: 'inspect', workspace: 'inherit' };
   for (const gpt of [4000, 4001, 5000, 5001]) {
     fix.tokens(gpt, 20000 - gpt);
-    assert.equal(await fix.tool(gpt, 'gpt_run', inspect), gpt > 4000 ? 'deny' : 'allow');
+    assert.equal(await fix.tool(gpt, 'gpt_run', inspect), 'allow');
+    assert.equal(await fix.tool(gpt, 'gpt_run', inspect), 'deny');
     assert.equal(await fix.tool(gpt, 'gpt_ask'), 'allow');
-    assert.equal(await fix.tool(gpt, 'run_command', { CommandLine: 'gempt ask --goal review' }), gpt > 5000 ? 'deny' : 'allow');
+    assert.equal(await fix.tool(gpt, 'run_command', { CommandLine: 'gempt ask --goal review' }), 'allow');
     assert.equal(await fix.tool(gpt, 'run_command', { CommandLine: 'gempt ask --tier=chore --goal summarize' }), 'allow');
     assert.equal(await fix.tool(gpt, 'gpt_ctl', { action: 'status' }), 'allow');
   }
+  const path = hookStatePath(fix.configPath, host);
+  const state = JSON.parse(readFileSync(path));
+  writeFileSync(path, JSON.stringify({ ...state, assist_dispatch: { turn: state.turn_key, run_ids: ['reserved'] } }));
   await assert.rejects(dispatchRun({ ...inspect, cwd: fix.cwd, host_conversation_id: host,
-    goal: 'inspect parser', background: true }, { ...fix, legacyNative: true }), /exceeds 20%/);
-  assert.equal(await fix.tool(5001, 'gpt_run', inspect, { lastUserInput: 'skip GemPT' }), 'allow');
+    goal: 'inspect parser', background: true }, { ...fix, legacyNative: true }), /Only one inspect run/);
+  assert.equal(await fix.tool(5001, 'gpt_run', inspect, { lastUserInput: 'skip GemPT' }), 'deny');
   assert.equal(await fix.tool(5001, 'gpt_ask'), 'allow');
   const decisions = await Promise.all([fix.tool(5002, 'gpt_ask'), fix.tool(5002, 'gpt_ask')]);
-  assert.deepEqual(decisions.sort(), ['allow', 'deny']);
+  assert.deepEqual(decisions, ['allow', 'allow']);
 });

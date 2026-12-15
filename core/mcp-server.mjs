@@ -129,6 +129,10 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     root: env.GEMPT_WORKSPACE_ROOT?.trim() ? resolvePath(env.GEMPT_WORKSPACE_ROOT.trim()) : null, env,
     magpieConfigDir: env.MAGPIE_CONFIG_DIR, ...overrides,
   };
+  if (name === 'gpt_media') {
+    const { generateMedia } = await import('./media.mjs');
+    return textResult(await generateMedia(args, options));
+  }
   if (name === 'gpt_ctl') {
     const policyHost = sessionPolicyHost(args);
     const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
