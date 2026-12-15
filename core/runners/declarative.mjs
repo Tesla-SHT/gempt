@@ -580,6 +580,7 @@ export function createDeclarativeRunner(spec) {
       if (fork && !parseState.started && !parseState.resultText && exitResult.code !== null
         && (!parseState.sessionId || exitResult.code !== 0 || parseState.resultError)) {
         await markForkFallback();
+        journal.dispose();
         return this.runTurn({ ...ctx, nativeFork: null, runnerSessionId: null, threadId: null });
       }
       if (fork && !parseState.sessionId) {

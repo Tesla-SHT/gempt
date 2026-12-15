@@ -106,7 +106,7 @@ export function stateBadge(state, style = createStyle(false)) {
   const s = String(state || 'unknown').toLowerCase();
   if (['finished', 'ready', 'pass', 'ok', 'online', 'completed', 'merged', 'dry_run_ok'].includes(s)) return style.green(s);
   if (['running', 'working', 'queued', 'active', 'in_progress', 'claimed', 'open'].includes(s)) return style.cyan(s);
-  if (['waiting_gemini', 'waiting', 'warn', 'unauthenticated', 'degraded', 'paused', 'review', 'skipped'].includes(s)) return style.yellow(s);
+  if (['waiting_gemini', 'waiting_approval', 'waiting', 'warn', 'unauthenticated', 'degraded', 'paused', 'review', 'skipped'].includes(s)) return style.yellow(s);
   if (['failed', 'fail', 'error', 'interrupted', 'killed', 'unsupported', 'offline', 'blocked', 'conflict'].includes(s)) return style.red(s);
   return style.dim(s);
 }
@@ -491,6 +491,10 @@ export function formatRunReceipt(receipt, { color = supportsColor() } = {}) {
   if (receipt.model) lines.push(`  ${st.dim('Model:')}   ${receipt.model} ${receipt.reasoning_effort ? `(${receipt.reasoning_effort})` : ''}`);
   if (receipt.wait_command) lines.push(`  ${st.dim('Wait:')}    ${st.cyan(receipt.wait_command)}`);
   if (receipt.reply_command) lines.push(`  ${st.yellow('Reply:')}   ${st.cyan(receipt.reply_command)}`);
+  if (receipt.verify_status && receipt.verify_status !== 'passed') {
+    lines.push(`  ${st.dim('Verify:')}  ${receipt.verify_status}${receipt.verify_attempts ? ` (${receipt.verify_attempts} attempt${receipt.verify_attempts === 1 ? '' : 's'})` : ''}`);
+  }
+  if (receipt.error) lines.push(`  ${st.red('Error:')}   ${receipt.error}`);
   if (receipt.text) lines.push('', receipt.text.trim());
   return lines.join('\n');
 }

@@ -1,8 +1,12 @@
 import { isInterruptedError } from '../../core/run-pipeline.mjs';
-import { createWorkspaceCheckpoint } from '../../core/checkpoints.mjs';
+import { createWorkspaceCheckpoint, diffWorkspaceCheckpoint } from '../../core/checkpoints.mjs';
 import { captureProcessIdentity } from '../../core/process-identity.mjs';
 import { createExecutionTools } from './tools.mjs';
 import { ACTIVE_STATES, cascadeChildRuns, interruptRun, readRun, runDirectory, runCancelRequested, runnerCanReconcile, saveCompletedRun, saveRun } from '../../core/runs.mjs';
+import { normalizeTerminalRecord } from '../../core/runs-io.mjs';
+import { buildRepairFeedback, finalizeQualityGatesAsync, hasQualityGates } from '../../core/runs-gates.mjs';
+import { listActiveRunRecords } from '../../core/run-store.mjs';
+import { canonicalizeTouchedPath, dedupeTouchedPaths, samePath } from '../../core/worktrees.mjs';
 import { TurnInterrupted } from './app-server-run.mjs';
 import { closeSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -28,6 +32,94 @@ export function captureTurnCheckpoint(cwd, env = process.env) {
   }
 }
 
+function hasConcurrentChangeSibling(record, targetCwd, sessionsDir) {
+  if (!targetCwd || record.worktree_path || record.workspace === 'share') return false;
+  try {
+    const active = listActiveRunRecords({ sessionsDir, includeUnconfirmed: false }) || [];
+    return active.some((other) => other && other.run_id !== record.run_id
+      && ACTIVE_STATES.has(other.state)
+      && other.access !== 'inspect'
+      && other.sandbox !== 'read-only'
+      && !other.worktree_path
+      && samePath(other.cwd, targetCwd));
+  } catch {
+    return false;
+  }
+}
+
+function reconcileChangedFiles(latest, record, args, host, result = null) {
+  const targetCwd = args?.cwd || latest.worktree_path || record.worktree_path || latest.cwd || record.cwd;
+  const effectiveAccess = args?.access || latest.access || record.access;
+  const effectiveSandbox = args?.sandbox || latest.sandbox || record.sandbox;
+  const toolFiles = dedupeTouchedPaths([
+    ...(Array.isArray(latest.touched_files) ? latest.touched_files : []),
+    ...(Array.isArray(latest.progress?.touched_files) ? latest.progress.touched_files : []),
+    ...(Array.isArray(result?.touched_files) ? result.touched_files : []),
+    ...(Array.isArray(latest.result?.touched_files) ? latest.result.touched_files : []),
+  ], { cwd: targetCwd });
+
+  let reconciledPaths = toolFiles;
+  let liveDiffFiles = Array.isArray(latest.progress?.live_diff?.files)
+    ? latest.progress.live_diff.files
+      .filter((entry) => entry && typeof entry.path === 'string' && entry.path)
+      .map((entry) => ({ ...entry, path: canonicalizeTouchedPath(entry.path, { cwd: targetCwd }) || entry.path }))
+    : [];
+
+  const checkpointOid = latest.turn_checkpoint_oid || record.turn_checkpoint_oid;
+  if (checkpointOid && targetCwd && effectiveAccess === 'change' && effectiveSandbox !== 'read-only') {
+    try {
+      const cpDiff = diffWorkspaceCheckpoint(targetCwd, checkpointOid, { env: process.env, includePatch: false });
+      if (cpDiff?.ok && Array.isArray(cpDiff.files) && cpDiff.files.length) {
+        const siblingActive = hasConcurrentChangeSibling(record, targetCwd, host.sessionsDir);
+        const byPath = new Map(liveDiffFiles.map((entry) => [entry.path, entry]));
+        const cpPaths = [];
+        for (const entry of cpDiff.files) {
+          const path = canonicalizeTouchedPath(join(cpDiff.repo_root, entry.path), { cwd: targetCwd });
+          if (path) {
+            cpPaths.push(path);
+            if (!byPath.has(path)) {
+              byPath.set(path, {
+                path,
+                status: entry.status || 'modified',
+                added: Number.isFinite(entry.added) ? entry.added : 0,
+                removed: Number.isFinite(entry.removed) ? entry.removed : 0,
+              });
+            }
+          }
+          if (entry.old_path) {
+            const oldPath = canonicalizeTouchedPath(join(cpDiff.repo_root, entry.old_path), { cwd: targetCwd });
+            if (oldPath) cpPaths.push(oldPath);
+          }
+        }
+        if (!siblingActive) {
+          liveDiffFiles = [...byPath.values()];
+          reconciledPaths = dedupeTouchedPaths([...toolFiles, ...cpPaths], { cwd: targetCwd });
+        }
+      }
+    } catch { /* Fail-open when Git checkpoint diff is unavailable. */ }
+  }
+
+  if (reconciledPaths.length) {
+    latest.touched_files = reconciledPaths;
+    latest.progress = { ...(latest.progress || {}), touched_files: reconciledPaths.slice(-200) };
+    if (result && typeof result === 'object') result.touched_files = reconciledPaths;
+  }
+  if (liveDiffFiles.length) {
+    const existingDiff = latest.progress?.live_diff || {};
+    latest.progress = {
+      ...(latest.progress || {}),
+      live_diff: {
+        ...existingDiff,
+        updated_at: new Date().toISOString(),
+        files: liveDiffFiles,
+        total_added: liveDiffFiles.reduce((sum, entry) => sum + (Number(entry.added) || 0), 0),
+        total_removed: liveDiffFiles.reduce((sum, entry) => sum + (Number(entry.removed) || 0), 0),
+      },
+    };
+  }
+  return latest;
+}
+
 let diagnosticFd;
 let packet;
 let outcome;
@@ -47,7 +139,7 @@ function terminalRecord(latest, outcome) {
     delete finished.unconfirmed_at;
   }
   if (finished.progress) finished.progress = { ...finished.progress, phase: outcome.state, updated_at: finished.finished_at };
-  return finished;
+  return normalizeTerminalRecord(finished, { finishedAt: finished.finished_at });
 }
 
 function diagnose(message) {
@@ -123,6 +215,8 @@ async function runWorkerPacket(activePacket) {
     watchParent.unref();
   }
   const isSwarm = Boolean(record.swarm_id || host.swarmId);
+  const isInternalRepair = record.internal_repair_attempt === true;
+  let tools = null;
   try {
     const started = await withLock(join(host.sessionsDir, `${record.session_id}.dispatch.lock`), () => {
       if (readRun(record.run_id, host.sessionsDir).state !== 'queued') return false;
@@ -133,7 +227,7 @@ async function runWorkerPacket(activePacket) {
       if (runCancelRequested(file)) throw new TurnInterrupted();
       const effectiveAccess = args?.access || record.access;
       const effectiveSandbox = args?.sandbox || record.sandbox;
-      if (effectiveAccess === 'change' && effectiveSandbox !== 'read-only') {
+      if (effectiveAccess === 'change' && effectiveSandbox !== 'read-only' && !record.turn_checkpoint_oid) {
         const checkpointCwd = args?.cwd || record.worktree_path || record.cwd;
         const cp = captureTurnCheckpoint(checkpointCwd, process.env);
         if (cp.ok && cp.oid) {
@@ -142,7 +236,7 @@ async function runWorkerPacket(activePacket) {
           saveRun(file, { ...readRun(record.run_id, host.sessionsDir), turn_checkpoint_oid: cp.oid, turn_checkpoint_at: cp.created_at });
         }
       }
-      const tools = createExecutionTools({
+      tools = createExecutionTools({
         ...host,
         env: process.env,
         projection: isSwarm && record.implicit_swarm_worker ? record : null,
@@ -165,33 +259,83 @@ async function runWorkerPacket(activePacket) {
 
   if (outcome) {
     const latest = readRun(record.run_id, host.sessionsDir);
-    const finished = terminalRecord(latest, outcome);
-    saveCompletedRun(file, finished, host.sessionsDir);
+    reconcileChangedFiles(latest, record, args, host, outcome.result);
+    if (isInternalRepair && outcome.state === 'finished') {
+      saveRun(file, {
+        ...latest, state: 'running', pid: process.ppid, pid_identity: captureProcessIdentity(process.ppid),
+        result: outcome.result, finished_at: null, deadline: Date.now() / 1000 + 120, verify_status: 'running',
+        progress: { ...latest.progress, phase: 'verifying', updated_at: new Date().toISOString() },
+      });
+      saved = true;
+      return;
+    }
+    let finished;
+    if (outcome.state === 'finished' && !isInternalRepair && tools && hasQualityGates(latest) && latest.quality_gates_complete !== true) {
+      const candidate = { ...latest, result: outcome.result };
+      const gated = await finalizeQualityGatesAsync(candidate, {
+        env: process.env,
+        file,
+        onProgress(cur, phase) {
+          saveRun(file, {
+            ...cur,
+            state: 'running',
+            finished_at: null,
+            deadline: phase === 'verifying' ? Date.now() / 1000 + 120 : null,
+            progress: { ...(cur.progress || {}), phase, updated_at: new Date().toISOString() },
+          });
+        },
+        async retryTurn(cur, _runFile, failure) {
+          if (runCancelRequested(file)) throw new TurnInterrupted('Run cancelled.');
+          const repairGoal = `${args.goal}\n\n${buildRepairFeedback(failure)}`;
+          const repairSession = cur.session_id || cur.result?.session_id || record.session_id;
+          try {
+            const repairResult = await withLock(join(host.sessionsDir, `${repairSession}.node.lock`),
+              () => tools.exec.execute({ ...args, session_id: repairSession, goal: repairGoal, run_id: record.run_id }, { agent }),
+              { attempts: 240, delayMs: 25, staleMs: lockStaleMsForBudget(record.execution_timeout_sec) });
+            const afterRepair = readRun(record.run_id, host.sessionsDir);
+            reconcileChangedFiles(afterRepair, record, args, host, repairResult);
+            return { ...afterRepair, result: repairResult };
+          } catch (error) {
+            const afterRepair = readRun(record.run_id, host.sessionsDir);
+            reconcileChangedFiles(afterRepair, record, args, host);
+            throw Object.assign(error, { childRecord: afterRepair });
+          }
+        },
+      });
+      finished = terminalRecord(gated, { ...gated, result: gated.result ?? outcome.result });
+      saveCompletedRun(file, finished, host.sessionsDir, { runQualityGates: false });
+    } else {
+      finished = terminalRecord(latest, outcome);
+      if (isInternalRepair) finished.quality_gates_complete = true;
+      saveCompletedRun(file, finished, host.sessionsDir, { runQualityGates: !isInternalRepair });
+    }
     saved = true;
-    try { await cascadeChildRuns(finished, host); }
-    catch (error) { diagnose(`Failed to reclaim helpers: ${error.message}`); }
-    if (isSwarm) {
-      try {
-        const { onWorkerTurnFinished } = await import('../../core/swarm-engine.mjs');
-        await onWorkerTurnFinished({
-          swarmId: record.swarm_id || host.swarmId,
-          swarmAgent: record.swarm_agent || host.swarmAgent,
-          runId: record.run_id,
-          sessionId: finished.result?.session_id || record.session_id,
-          startedAt: running.started_at,
-          outcome: finished,
-          result: finished.result,
-          error: finished.error,
-          sessionsDir: host.sessionsDir,
-          configPath: host.configPath,
-          env: process.env,
-          beforeDelivery(boardStats) {
-            Object.assign(finished, boardStats);
-            if (finished.result) Object.assign(finished.result, boardStats);
-            saveRun(file, finished);
-          },
-        });
-      } catch (error) { diagnose(`Failed to sync completed run: ${error.message}`); }
+    if (!isInternalRepair) {
+      try { await cascadeChildRuns(finished, host); }
+      catch (error) { diagnose(`Failed to reclaim helpers: ${error.message}`); }
+      if (isSwarm) {
+        try {
+          const { onWorkerTurnFinished } = await import('../../core/swarm-engine.mjs');
+          await onWorkerTurnFinished({
+            swarmId: record.swarm_id || host.swarmId,
+            swarmAgent: record.swarm_agent || host.swarmAgent,
+            runId: record.run_id,
+            sessionId: finished.result?.session_id || record.session_id,
+            startedAt: running.started_at,
+            outcome: finished,
+            result: finished.result,
+            error: finished.error,
+            sessionsDir: host.sessionsDir,
+            configPath: host.configPath,
+            env: process.env,
+            beforeDelivery(boardStats) {
+              Object.assign(finished, boardStats);
+              if (finished.result) Object.assign(finished.result, boardStats);
+              saveRun(file, finished);
+            },
+          });
+        } catch (error) { diagnose(`Failed to sync completed run: ${error.message}`); }
+      }
     }
   }
 }

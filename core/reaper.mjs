@@ -5,11 +5,10 @@ import { hookStatePath, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { listActiveRunRecords, listRecentSourceCwds, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
 import { getRunner } from './runners/registry.mjs';
 import { reapOpenCodePool } from './runners/opencode.mjs';
-import { saveRun } from './runs-io.mjs';
+import { ACTIVE_STATES, normalizeTerminalRecord, saveRun } from './runs-io.mjs';
 import { compareProcessIdentity } from './process-identity.mjs';
 import { atomicJson, withLockSync } from './state.mjs';
 
-const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
 const REAP_ERROR = 'reaped_dead_local_process';
 
 export function isPidAlive(pid) {
@@ -29,7 +28,7 @@ function timestampMs(value) {
 }
 
 function heartbeatMs(record, stat) {
-  return [record.progress?.updated_at, record.updated_at, record.heartbeat_at,
+  return [record.state === 'queued' ? record.queued_at : null, record.progress?.updated_at, record.updated_at, record.heartbeat_at,
     record.last_heartbeat_at, record.started_at, record.created_at, stat?.mtimeMs]
     .map(timestampMs).find(Number.isFinite);
 }
@@ -249,15 +248,10 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
         const reason = deadReason(latest, latestStat, settings);
         if (!reason) return null;
         const finishedAt = new Date(nowMs).toISOString();
-        const failed = {
-          ...latest, state: 'failed', error: REAP_ERROR, reap_reason: reason, finished_at: finishedAt, reaped_at: finishedAt,
-          waiting_since: null, pending_tool_call: null,
+        const failed = normalizeTerminalRecord({
+          ...latest, state: 'failed', error: latest.error || REAP_ERROR, reap_reason: reason, finished_at: finishedAt, reaped_at: finishedAt,
           progress: { ...latest.progress, phase: 'failed', updated_at: finishedAt },
-        };
-        delete failed.pending_tool_calls;
-        delete failed.remote_turn_unconfirmed;
-        delete failed.unconfirmed_at;
-        delete failed.worker_pid_exited;
+        }, { finishedAt });
         saveRun(file, failed, { sessionsDir });
         return failed;
       });

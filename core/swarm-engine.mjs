@@ -35,7 +35,7 @@ const VALID_BOARD_ACTIONS = ['post', 'read', 'wait', 'roster'];
 const VALID_WORKER_ROLES = ['worker', 'scout', 'narrator', 'integrator', 'verifier', 'monitor'];
 const DEPENDENCY_PARK_PREFIX = 'board_deps:';
 const SUCCESS_RUN_STATES = new Set(['finished', 'done', 'completed', 'succeeded']);
-const FAILURE_RUN_STATES = new Set(['failed', 'interrupted', 'stopped', 'cancelled', 'canceled', 'killed']);
+const FAILURE_RUN_STATES = new Set(['failed', 'interrupted', 'stopped', 'cancelled', 'canceled', 'killed', 'timed_out']);
 
 export function defaultEffortForRole(role) {
   const normalized = String(role || '').trim().toLowerCase();
@@ -556,7 +556,7 @@ async function dependencyStatus(ref, roster, ctx, swarmId) {
     const state = String(record.state || '').toLowerCase();
     if (SUCCESS_RUN_STATES.has(state)) return { state: 'completed' };
     if (FAILURE_RUN_STATES.has(state)) return { state: 'failed', reason: `dependency '${ref}' ${state}${record.error ? `: ${record.error}` : ''}` };
-    if (['queued', 'running', 'waiting_gemini', 'waiting'].includes(state)) return { state: 'pending' };
+    if (['queued', 'running', 'waiting_gemini', 'waiting_approval', 'waiting'].includes(state)) return { state: 'pending' };
   }
   if (worker?.state === 'waiting') return { state: 'completed' };
   if (!worker && !record) return { state: 'failed', reason: `dependency run '${ref}' was not found` };

@@ -397,7 +397,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
   } : {}) });
   if (ACTIVE_STATES.has(res.state)) {
     const wait = buildWaitCommand(res.run_id, options);
-    if (res.state === 'waiting_gemini') return textResult({ ...compactRunReceipt(res), wait_command: wait }, launcherResult(false));
+    if (['waiting_gemini', 'waiting_approval'].includes(res.state)) return textResult({ ...compactRunReceipt(res), wait_command: wait }, launcherResult(false));
     return textResult({ run_id: res.run_id, session_id: res.session_id, state: res.state, work_split: res.work_split, wait_command: wait,
       ...(res.gpt_lead && { swarm_id: res.swarm_id, root_run_id: res.root_run_id, actor: res.actor }),
       execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline,

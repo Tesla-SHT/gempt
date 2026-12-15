@@ -10,6 +10,7 @@ import {
   computeDetailPollDelay,
   computeListPollDelay,
   filterLiveSessions,
+  isActiveRunState,
   isRetryableRunState,
   isTerminalRunState,
   mountLiveFilters,
@@ -26,7 +27,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   const statuses = {
     queued: "排队中", running: "运行中", waiting_gemini: "等待回复", waiting_approval: "Approval required",
     finished: "已完成", failed: "失败", interrupted: "已中止", cancelled: "已取消", canceled: "已取消",
-    stopped: "已停止", outcome_unknown: "状态未确认",
+    stopped: "已停止", timed_out: "已超时", outcome_unknown: "状态未确认",
   };
   const systemTheme = matchMedia("(prefers-color-scheme: dark)");
   const number = localizedFormat(Intl.NumberFormat);
@@ -42,7 +43,11 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     const el = $(id);
     if (el && el.textContent !== value) el.textContent = value;
   };
-  const statusLabel = (run) => tr(statuses[run?.state]) || tr("未知");
+  const statusLabel = (run) => {
+    if (run?.state === "running" && run.verify_status === "running") return tr("验证中");
+    if (run?.state === "running" && run.verify_status === "retrying") return tr("正在修复验证失败项（第 {0} 次）", run.verify_attempts || 1);
+    return tr(statuses[run?.state]) || tr("未知");
+  };
   const basename = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || String(p || "");
 
   let ready = false;
@@ -408,7 +413,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   }
 
   function statusIcon(state) {
-    return icon(state === "finished" ? "check" : ["failed", "interrupted"].includes(state) ? "close" : "dot");
+    return icon(state === "finished" ? "check" : ["failed", "interrupted", "timed_out"].includes(state) ? "close" : "dot");
   }
 
   function buildStatusGlyph(state) {
@@ -477,7 +482,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       meta.append(node("span", statusLabel(run)));
       if (run.root_totals) meta.append(node("span", formatRootRunTotals(run.root_totals)));
       if (run.worktree_path) meta.append(node("span", "Worktree", "run-kind"));
-      if (run.state === "waiting_approval" || run.pending_approval) meta.append(node("span", tr("Approval required"), "unconfirmed-badge"));
+      if (run.state === "waiting_approval" || (isActiveRunState(run.state) && run.pending_approval)) meta.append(node("span", tr("Approval required"), "unconfirmed-badge"));
       if (run.remote_turn_unconfirmed) meta.append(node("span", tr("远端终态未确认"), "unconfirmed-badge"));
       const elapsed = formatElapsed(run.elapsed_sec);
       if (elapsed) meta.append(node("span", elapsed));
@@ -537,7 +542,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     panel.setAttribute("role", "tabpanel");
     panel.setAttribute("aria-labelledby", `turn-${selected}`);
     panel.tabIndex = 0;
-    const key = JSON.stringify([selected, turns.map((turn) => [turn.run_id, turn.state])]);
+    const key = JSON.stringify([selected, turns.map((turn) => [turn.run_id, turn.state, turn.verify_status || null, turn.verify_attempts || 0])]);
     if (strip.dataset.key === key) return;
     strip.dataset.key = key;
     const focused = strip.contains(document.activeElement) ? document.activeElement.id : null;
@@ -550,6 +555,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       button.setAttribute("aria-controls", "turn-panel");
       button.setAttribute("aria-selected", String(chosen));
       button.tabIndex = chosen ? 0 : -1;
+      button.title = statusLabel(turn);
       button.append(buildStatusGlyph(turn.state), node("span", tr("第 {0} 轮", index + 1)));
       button.addEventListener("click", () => {
         openSessionDetail(turn.run_id, { focus: false });
@@ -570,7 +576,8 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
     const restrictedFiles = snapshot?.restricted_files || {};
     const pendingAsk = run?.state === "waiting_gemini" ? run.pending_tool_call : null;
     const key = streamRenderKey(selected, run?.state, events, fileUris, transcript, pendingAsk,
-      Boolean(snapshot), restrictedFiles, Boolean(run?.remote_turn_unconfirmed));
+      Boolean(snapshot), restrictedFiles, Boolean(run?.remote_turn_unconfirmed),
+      run?.verify_status || null, run?.verify_attempts || 0, run?.error || "");
     if (list.dataset.key === key) return;
     list.dataset.key = key;
     const fullText = transcript.text;
@@ -729,7 +736,8 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
   function renderApprovalBar(run) {
     const bar = $("approval-bar");
     if (!bar) return;
-    const pendingApproval = run?.pending_approval || (run?.state === "waiting_approval" ? {} : null);
+    const isActive = isActiveRunState(run?.state);
+    const pendingApproval = isActive ? (run?.pending_approval || (run?.state === "waiting_approval" ? {} : null)) : null;
     bar.hidden = !pendingApproval;
     if (!pendingApproval) return;
     const key = `${run.run_id}:${pendingApproval.id || ""}`;
@@ -929,6 +937,7 @@ export function mountLive({ transport, sidecar, initialRoute = null }) {
       makeFileChip,
       fileUris: snapshot?.file_uris || {},
       restrictedFiles: snapshot?.restricted_files || {},
+      touchedFiles: snapshot?.touched_files || [],
     });
     renderApprovalBar(run);
     renderRetryBar(run);

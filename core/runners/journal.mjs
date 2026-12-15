@@ -1,6 +1,7 @@
 import { configuredStallLimits } from '../config.mjs';
 import { deadlineForTimeout } from '../timeout.mjs';
 import { cacheHitRatio, normalizeUsage, outputTokensPerSec } from '../token-usage.mjs';
+import { canonicalizeTouchedPath } from '../touched-paths.mjs';
 import { terminateProcessTree } from './detect.mjs';
 
 export function extractTextOutput(value) {
@@ -359,12 +360,14 @@ export function createRunJournal({
   };
 
   const recordFiles = (id, paths) => {
+    const fileCwd = record.worktree_path || record.cwd || null;
     const clean = (Array.isArray(paths) ? paths : [paths])
-      .map((p) => String(p || '').trim())
+      .map((p) => canonicalizeTouchedPath(String(p || ''), { cwd: fileCwd }))
       .filter(Boolean);
     if (!clean.length) return;
     for (const p of clean) touched.add(p);
-    progress.touched_files = [...touched].slice(-50);
+    progress.touched_files = [...touched].slice(-200);
+    record.touched_files = [...touched];
     progress.consecutive_failed_commands = 0;
     markProgress();
     updateStallWarning();

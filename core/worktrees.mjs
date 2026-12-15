@@ -7,6 +7,8 @@ import { listActiveRoster } from './runs.mjs';
 import { resolveSessionsDir } from './config.mjs';
 import { atomicJson, resolvePath, validateSessionId, withLockSync, withinPath } from './state.mjs';
 import { computePortOffset, runWorktreeSetupHooks, runWorktreeTeardownHooks } from './worktree-hooks.mjs';
+import { dedupeTouchedPaths } from './touched-paths.mjs';
+export { canonicalizeTouchedPath, dedupeTouchedPaths } from './touched-paths.mjs';
 
 const WORKTREE_META_FILE = 'gempt-meta.json';
 const OID_RE = /^[0-9a-f]{7,64}$/i;
@@ -368,8 +370,15 @@ function dirtyPaths(root, env) {
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
     const status = entry.slice(0, 2), file = entry.slice(3);
-    if (status.includes('R') || status.includes('C')) index++;
-    if (status !== '!!') files.add(file);
+    let origFile = null;
+    if (status.includes('R') || status.includes('C')) {
+      origFile = entries[index + 1] || null;
+      index++;
+    }
+    if (status !== '!!') {
+      if (file) files.add(file);
+      if (origFile && status.includes('R')) files.add(origFile);
+    }
   }
   return files;
 }
@@ -410,31 +419,22 @@ export function checkOwnedPaths(worktreeDir, ownedPaths, baseRefOrOptions, env =
   const root = gitPath(worktreeDir, '--show-toplevel', resolvedEnv);
   if (!root) throw new Error(`Owned-path check requires a Git worktree: ${worktreeDir}`);
   if (workspaceMode === 'inherit' && Array.isArray(touchedFiles)) {
-    const scopedFiles = new Set();
-    for (const raw of touchedFiles) {
-      if (typeof raw !== 'string' || !raw.trim()) continue;
-      const trimmed = raw.trim();
-      const candidate = isAbsolute(trimmed) ? relative(root, resolvePath(trimmed)) : trimmed;
-      const relPath = candidate.replaceAll('\\', '/').replace(/^\.\//, '');
-      if (!relPath || relPath === '.') continue;
-      if (relPath.startsWith('../')) {
-        scopedFiles.add(trimmed.replaceAll('\\', '/'));
-        continue;
-      }
-      scopedFiles.add(relPath);
-    }
+    const scopedFiles = new Set(dedupeTouchedPaths(touchedFiles, { cwd: worktreeDir, repoRoot: root }));
     const violations = [...scopedFiles]
       .filter((file) => !patterns.some((pattern) => ownedPathMatches(file, pattern)))
       .sort();
     return { ok: violations.length === 0, violations, scope: 'touched_files' };
   }
-  const changed = git(root, ['diff', '--name-only', '-z', ...(baseRef ? [baseRef, '--'] : []), '--'], resolvedEnv);
+  const changed = git(root, ['diff', '--no-renames', '--name-only', '-z', ...(baseRef ? [baseRef] : []), '--'], resolvedEnv);
   if (changed.status !== 0) throw new Error(`Failed to inspect changed paths: ${(changed.stderr || changed.stdout).trim()}`);
   const files = dirtyPaths(root, resolvedEnv);
   for (const file of changed.stdout.split('\0')) if (file) files.add(file);
   if (baseline) {
     for (const file of files) {
       if (Object.hasOwn(baseline, file) && baseline[file] === dirtyFingerprint(root, file)) files.delete(file);
+    }
+    for (const file of Object.keys(baseline)) {
+      if (!files.has(file) && baseline[file] !== dirtyFingerprint(root, file)) files.add(file);
     }
   }
   const violations = [...files].filter((file) => !patterns.some((pattern) => ownedPathMatches(file, pattern))).sort();

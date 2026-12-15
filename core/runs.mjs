@@ -25,8 +25,8 @@ import { recordEconomistDecision, updateEconomistActualUsage } from './economist
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
   buildWaitCommand, canAutoForkSession, canReuseSession, changedFiles, checkRunPolicy, compactRunReceipt, controlReason,
-  resolveDispatchHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
-  loadState, nextPollDelay, normalizeCompletedRunFields, normalizeRunIds, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
+  enforceRecoveredQualityGates, resolveDispatchHost, fileVersion, indexedRunEntry, isRecentUnconfirmedRun, isRunOccupying, journalEvidence,
+  loadState, nextPollDelay, normalizeCompletedRunFields, normalizeRunIds, normalizeTerminalRecord, pendingToolCalls, recentExecRuns, replyFields, resolveRunSessionDecision, rootRunTotals,
   runBoardTelemetry, runDirectory, runRuntimeSummary, runWithinRoot, runnerCanControl, saveRun, stateEntries, toolReplyPath,
   updateRunState, validateDispatchInputs, warmAttemptPlan,
 } from './runs-io.mjs';
@@ -71,11 +71,14 @@ export function runnerCanReconcile(record) {
 // Commit final identity before exposing a terminal receipt to waiters or recovery readers.
 export function saveCompletedRun(file, record, sessionsDir, { runQualityGates = true } = /** @type {Record<string, any>} */ ({})) {
   const resolvedSessions = sessionsDir ?? dirname(dirname(dirname(file)));
-  delete record.pending_tool_calls;
-  if (runQualityGates && record.state === 'finished' && hasQualityGates(record) && record.quality_gates_complete !== true) {
-    try { Object.assign(record, finalizeQualityGates(record, { file })); }
-    finally { removeVerificationPacket(file); }
+  try {
+    if (runQualityGates && record.state === 'finished' && hasQualityGates(record) && record.quality_gates_complete !== true) {
+      Object.assign(record, finalizeQualityGates(record, { file }));
+    }
+  } finally {
+    if (!record.internal_repair_attempt) removeVerificationPacket(file);
   }
+  normalizeTerminalRecord(record);
   const result = record.result;
   const cli = result?.cli || record.cli || (threadOf(record) ? 'codex' : undefined);
   const model = result?.model || record.model || '';
@@ -131,9 +134,8 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
       if (fresh.state !== before || fresh.remote_turn_unconfirmed !== wasUnconfirmed) {
         const evidence = journalEvidence(fresh, dirname(path));
         if (terminalTurn(evidence.terminal)) applyTerminal(fresh, evidence.terminal, evidence);
-        if (fresh.state !== 'outcome_unknown') fresh.finished_at ||= new Date().toISOString();
+        enforceRecoveredQualityGates(fresh, hasQualityGates);
         attachPartialEvidence(fresh, sessionsDir);
-        fresh.waiting_since = null;
         saveCompletedRun(path, fresh, sessionsDir, { runQualityGates: false });
         if (fresh.state !== 'outcome_unknown' && !ACTIVE_STATES.has(fresh.state) && fresh.swarm_id && fresh.swarm_agent) {
           reconciledTerminal = fresh;
@@ -152,21 +154,19 @@ export function readRun(runId, sessionsDir, { stat, readonly = false, allowLegac
 
 export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
   if ((record.remote_turn_unconfirmed || record.state === 'outcome_unknown') && !runnerCanReconcile(record)) {
-    record.state = 'failed';
-    record.error = (record.cli || 'Codex') + ' worker exited without saving its result.';
-    record.pending_tool_call = null;
-    delete record.pending_tool_calls;
     delete record.remote_turn_unconfirmed;
-    delete record.unconfirmed_at;
+    record.state = 'failed';
+    record.error ||= (record.cli || 'Codex') + ' worker exited without saving its result.';
+    normalizeTerminalRecord(record);
   }
   if (!ACTIVE_STATES.has(record.state)) return record;
   const hasPid = Number.isInteger(record.pid) && record.pid > 0;
-  const created = record.state === 'queued' && (!hasPid || record.source === 'magpie_exec') ? Date.parse(record.created_at) : null;
+  const created = record.state === 'queued' && (!hasPid || record.source === 'magpie_exec')
+    ? Date.parse(record.queued_at || record.created_at) : null;
   if (created !== null && Date.now() - (Number.isFinite(created) ? created : modifiedAt?.() ?? Infinity) >= STARTUP_GRACE_MS) {
-    return Object.assign(record, { state: 'failed', error: 'Execution worker startup timed out after 60s.',
-      pending_tool_call: null });
+    return normalizeTerminalRecord(Object.assign(record, { state: 'failed', error: 'Execution worker startup timed out after 60s.' }));
   }
-  const expired = record.state !== 'waiting_gemini' && now() > (record.deadline ?? Infinity);
+  const expired = !['waiting_gemini', 'waiting_approval'].includes(record.state) && now() > (record.deadline ?? Infinity);
   const managed = record.source === 'magpie_exec' && hasPid;
   const deadPid = managed && !pidAlive(record.pid);
   // Give a live worker time to interrupt and save at its deadline. A hung
@@ -178,7 +178,8 @@ export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
   record.pending_tool_call = null;
   delete record.pending_tool_calls;
   if (['completed', 'interrupted', 'failed'].includes(phase)) {
-    return applyTerminal(record, { id: turnId, status: phase, error: { message: record.error } });
+    applyTerminal(record, { id: turnId, status: phase, error: { message: record.error } });
+    return enforceRecoveredQualityGates(record, hasQualityGates);
   }
   if (deadPid && record.state === 'running') record.worker_pid_exited = true;
   const cli = cliOf(record);
@@ -199,16 +200,14 @@ export function reconcileRunState(record, modifiedAt, deferToWorker = false) {
   }
   record.state = 'failed';
   if (cli === 'codex' && phase === 'connecting' && !threadOf(record) && !turnId) {
-    record.error = deadPid ? 'Worker process exited before connecting to Codex app-server (phase: connecting).'
+    record.error ||= deadPid ? 'Worker process exited before connecting to Codex app-server (phase: connecting).'
       : 'Worker timed out connecting to Codex app-server.';
   } else if (cli === 'codex' && deadPid && !threadOf(record) && !turnId && !phase) {
-    record.error = 'Worker process exited before starting a turn.';
+    record.error ||= 'Worker process exited before starting a turn.';
   } else {
-    record.error = label + (deadPid ? ' worker exited without saving its result.' : ' worker timed out.');
+    record.error ||= label + (deadPid ? ' worker exited without saving its result.' : ' worker timed out.');
   }
-  delete record.remote_turn_unconfirmed;
-  delete record.unconfirmed_at;
-  return record;
+  return normalizeTerminalRecord(record);
 }
 
 const pendingRecoveries = new Map();
@@ -250,6 +249,7 @@ async function settleTurn(record, turn, options, evidence) {
     evidence ??= journalEvidence(fresh, directory);
     const outcome = { ...turn, id: turn.turnId ?? expectedTurnId };
     applyTerminal(fresh, terminalTurn(evidence.terminal) ? { ...outcome, ...evidence.terminal } : outcome, evidence);
+    enforceRecoveredQualityGates(fresh, hasQualityGates);
     if (options.interruptConfirmed) fresh.interrupt_confirmed_at = new Date().toISOString();
     saveCompletedRun(path, fresh, options.sessionsDir, { runQualityGates: false });
     return fresh;
@@ -368,9 +368,7 @@ async function cancelBoundRun(record, options) {
     if (!isRunOccupying(run)) return run;
     atomicJson(join(dirname(file), 'cancel.json'), {});
     if (run.state === 'queued') {
-      run.state = 'interrupted';
-      run.error = 'Run cancelled before launch.';
-      run.finished_at = new Date().toISOString();
+      normalizeTerminalRecord(Object.assign(run, { state: 'interrupted', error: 'Run cancelled before launch.' }));
       saveCompletedRun(file, run, sessionsDir);
       cancelledBeforeLaunch = true;
     }
@@ -855,7 +853,7 @@ export async function dispatchRun(args, {
   } catch (error) {
     if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
     if (record?.swarm_id && existsSync(file)) {
-      saveRun(file, { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() });
+      saveRun(file, normalizeTerminalRecord({ ...record, state: 'failed', error: error.message }));
     }
     try { rmdirSync(directory); } catch { /* The claim may already contain state. */ }
     removeRunIndex(id, { sessionsDir: sessions });
@@ -904,7 +902,8 @@ export async function dispatchRun(args, {
     if (record.pid) throw error;
     if (inspectReservation) await releaseInspectReservation(inspectReservation, id);
     rmSync(packetPath, { force: true });
-    const failed = { ...record, state: 'failed', error: error.message, finished_at: new Date().toISOString() };
+    removeVerificationPacket(file);
+    const failed = normalizeTerminalRecord({ ...record, state: 'failed', error: error.message });
     saveRun(file, failed);
     if (record.swarm_id) await notifyRecovered(failed, { sessionsDir: sessions });
     throw error;
@@ -912,7 +911,8 @@ export async function dispatchRun(args, {
   if (args.background === true) return record;
   const result = await waitForRun(id, { sessionsDir: sessions, timeoutSec: Math.max(0, deadline - performance.now()) / 1000 });
   if (returnRecord || legacyNative || ACTIVE_STATES.has(result.state) || result.state === 'interrupted') return result;
-  if (!result.result) throw new Error(`${id}: ${result.error || result.state}`);
+  if (result.state !== 'finished' || !result.result) throw new Error(`${id}: ${result.error || result.state}`);
   return { ...result.result, run_id: id, state: 'finished', access: result.access, work_split: result.work_split,
+    ...(result.verify_status ? { verify_status: result.verify_status, verify_attempts: result.verify_attempts, verification: result.verification ?? result.result.verification } : {}),
     execution_timeout_sec: result.execution_timeout_sec, deadline: result.deadline };
 }

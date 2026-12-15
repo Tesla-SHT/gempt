@@ -1,8 +1,8 @@
 import { tr } from '../magpie_plugin/ui/i18n.js';
 
 export const ACTIVE_RUN_STATES = new Set(['queued', 'running', 'waiting_gemini', 'waiting_approval']);
-export const TERMINAL_RUN_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled', 'canceled', 'stopped']);
-export const RETRYABLE_RUN_STATES = new Set(['failed', 'interrupted', 'cancelled', 'canceled']);
+export const TERMINAL_RUN_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled', 'canceled', 'stopped', 'timed_out']);
+export const RETRYABLE_RUN_STATES = new Set(['failed', 'interrupted', 'cancelled', 'canceled', 'stopped', 'timed_out', 'outcome_unknown']);
 export const NEEDS_ACTION_STATES = new Set(['waiting_gemini', 'waiting_approval']);
 
 export const STATE_FILTER_DEFS = [
@@ -49,8 +49,7 @@ export function runRunnerName(run) {
 export function runNeedsAction(run) {
   if (!run || typeof run !== 'object') return false;
   return NEEDS_ACTION_STATES.has(run.state)
-    || Boolean(run.pending_approval)
-    || Boolean(run.pending_tool_call)
+    || (isActiveRunState(run.state) && Boolean(run.pending_approval || run.pending_tool_call))
     || Boolean(run.remote_turn_unconfirmed);
 }
 

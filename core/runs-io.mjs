@@ -14,10 +14,51 @@ import {
 } from './run-store.mjs';
 import { isValidSessionId, resolvePath, validateSessionId, withLockSync } from './state.mjs';
 import { normalizeUsage, cacheHitRatio, outputTokensPerSec } from './token-usage.mjs';
-import { recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
+import { canonicalizeTouchedPath, dedupeTouchedPaths, recordInWorkspace, recordSourceCwd, samePath } from './worktrees.mjs';
 
-export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini']);
+export const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_gemini', 'waiting_approval']);
+export const TERMINAL_STATES = new Set(['finished', 'failed', 'interrupted', 'cancelled', 'canceled', 'stopped', 'timed_out']);
 export const UNCONFIRMED_HOLD_MS = 30 * 60 * 1000;
+
+export function normalizeTerminalRecord(record, { finishedAt } = /** @type {Record<string, any>} */ ({})) {
+  if (!record || typeof record !== 'object' || !TERMINAL_STATES.has(record.state)) return record;
+  record.finished_at ||= finishedAt || new Date().toISOString();
+  record.waiting_since = null;
+  record.pending_tool_call = null;
+  record.pending_approval = null;
+  delete record.pending_tool_calls;
+  if (!record.remote_turn_unconfirmed || record.state === 'finished') {
+    delete record.remote_turn_unconfirmed;
+    delete record.unconfirmed_at;
+  }
+  if (record.verify_status === 'running' || record.verify_status === 'retrying') {
+    record.verify_status = ['interrupted', 'cancelled', 'canceled'].includes(record.state) ? 'cancelled' : 'failed';
+  }
+  if (record.progress && typeof record.progress === 'object') {
+    record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
+  }
+  if (record.state === 'finished') {
+    delete record.worker_pid_exited;
+    delete record.error;
+    delete record.error_reason;
+    delete record.failure_stage;
+    delete record.repair_error;
+  }
+  return record;
+}
+
+export function enforceRecoveredQualityGates(record, hasGatesFn) {
+  if (!record || record.state !== 'finished' || (record.quality_gates_complete === true && !record.internal_repair_attempt
+      && !['failed', 'cancelled'].includes(record.verify_status)) || !hasGatesFn?.(record)) {
+    return record;
+  }
+  record.state = 'failed';
+  record.error_reason = 'verify_incomplete';
+  record.failure_stage = 'quality_gates';
+  record.error = 'Worker exited before required quality gates (verify_cmd/owned_paths) completed.';
+  if (record.verify_cmd) record.verify_status = 'failed';
+  return normalizeTerminalRecord(record);
+}
 const RECEIPT_BYTES = 6144;
 const waitPath = fileURLToPath(new URL('./wait.mjs', import.meta.url));
 const runError = (message, status, cause) => Object.assign(new Error(message, { cause }), { status });
@@ -136,7 +177,7 @@ export function isRunOccupying(record, nowMs = Date.now(), modifiedAtMs = null) 
 }
 
 export function controlReason(record, runner, action) {
-  const canReachTurn = ['running', 'waiting_gemini'].includes(record.state)
+  const canReachTurn = ['running', 'waiting_gemini', 'waiting_approval'].includes(record.state)
     || (action === 'interrupt' && record.remote_turn_unconfirmed);
   if (!canReachTurn) return 'inactive';
   if (typeof runner?.[action] !== 'function' || runner.capabilities?.[action] === false || record.runtime_capabilities?.[action] === false) {
@@ -241,8 +282,10 @@ function recoverPartialEvidence(record, sessionsDir) {
   const evidence = {};
   const lastMessage = messages.at(-1) || (typeof record.progress?.last_message === 'string' ? record.progress.last_message : '');
   if (lastMessage) evidence.last_message = fitString(lastMessage, 300);
-  const touched = [...new Set((record.progress?.touched_files || record.result?.touched_files || [])
-    .filter(file => typeof file === 'string' && file))].slice(0, 8);
+  const touched = dedupeTouchedPaths(
+    record.touched_files || record.progress?.touched_files || record.result?.touched_files || [],
+    { cwd: record.worktree_path || record.cwd },
+  ).slice(0, 8);
   if (touched.length) evidence.touched_files = touched.map(file => fitString(file, 120));
   if (commands.length) evidence.recent_commands = commands.slice(-5);
   while (Object.keys(evidence).length && Buffer.byteLength(JSON.stringify(evidence)) > 2048) {
@@ -317,15 +360,18 @@ export function compactRunReceipt(record, stall) {
     }
   }
   receipt.full_command = `gempt-wait --full ${record.run_id}`;
+  const effectiveCwd = record.worktree_path || record.cwd || null;
   const paths = new Set();
   for (const [key, files] of [['changed_files', changedFiles(record) ?? result.changed_files],
-    ['touched_files', progress.touched_files ?? result.touched_files]]) {
+    ['touched_files', [record.touched_files, progress.touched_files, result.touched_files].filter(Array.isArray).flat()]]) {
     for (const file of files || []) {
       if (typeof file !== 'string' || !file) continue;
-      const path = key === 'changed_files' ? file.replace(/^[MADRCUT?!]{1,2} +/, '') : file;
-      if (paths.has(path)) continue;
-      paths.add(path);
-      if (paths.size <= 12) (receipt[key] ??= []).push(fitString(file, 120));
+      const rawPath = key === 'changed_files' ? file.replace(/^[MADRCUT?!]{1,2} +/, '') : file;
+      const canonical = canonicalizeTouchedPath(rawPath, { cwd: effectiveCwd }) || rawPath;
+      if (paths.has(canonical)) continue;
+      paths.add(canonical);
+      const display = key === 'changed_files' ? file : canonical;
+      if (paths.size <= 12) (receipt[key] ??= []).push(fitString(display, 120));
     }
   }
   if (paths.size) receipt.files_total = paths.size;
@@ -335,14 +381,26 @@ export function compactRunReceipt(record, stall) {
   if (failures.length) receipt.failed_commands = failures;
   const failedCount = result.failed_command_count ?? progress.failed_command_count;
   if (Number.isInteger(failedCount) && failedCount > failures.length) receipt.failed_command_count = failedCount;
-  const verification = result.verification;
+  if (record.verify_status) receipt.verify_status = fitString(String(record.verify_status), 32);
+  if (Number.isInteger(record.verify_attempts) && record.verify_attempts > 0) receipt.verify_attempts = record.verify_attempts;
+  if (record.error_reason) receipt.error_reason = fitString(String(record.error_reason), 64);
+  if (record.failure_stage) receipt.failure_stage = fitString(String(record.failure_stage), 64);
+  const hostVerification = record.verification && typeof record.verification === 'object' ? record.verification : null;
+  const verification = hostVerification || result.verification;
   if (verification) {
     const checks = failedCommands(verification.checks || []).map(check => {
       const duplicate = failures.some(entry => entry.command === check.command && entry.exit_code === check.exit_code && entry.output_tail === check.output_tail);
       return duplicate ? { command: check.command, exit_code: check.exit_code } : check;
     });
+    const outputTail = typeof verification.output === 'string' && verification.output.trim()
+      ? fitString(verification.output.trim(), 300, true) : undefined;
     receipt.verification = { status: fitString(verification.status, 64),
-      summary: fitString(verification.summary ?? (typeof verification === 'string' ? verification : undefined), 300),
+      ...(verification.command ? { command: fitString(String(verification.command), 200) } : {}),
+      ...(verification.exit_code !== undefined ? { exit_code: verification.exit_code } : {}),
+      ...(verification.signal ? { signal: fitString(String(verification.signal), 32) } : {}),
+      ...(verification.summary ?? (typeof verification === 'string' ? verification : undefined)
+        ? { summary: fitString(verification.summary ?? (typeof verification === 'string' ? verification : undefined), 300) } : {}),
+      ...(outputTail && verification.status !== 'passed' ? { output_tail: outputTail } : {}),
       ...(checks.length ? { checks } : {}) };
   }
   const rawUsage = result.usage ?? progress.token_usage;
@@ -372,6 +430,10 @@ export function compactRunReceipt(record, stall) {
     }
   }
   if (record.error) receipt.error = fitString(String(record.error), 400);
+  if (record.state === 'waiting_approval' && record.pending_approval) {
+    const { id, kind, summary } = record.pending_approval;
+    receipt.pending_approval = { id: fitString(id, 128), kind: fitString(kind, 64), summary: fitString(summary, 240) };
+  }
   if (record.state === 'waiting_gemini') Object.assign(receipt, {
     pending_tool_call: record.pending_tool_call ?? pendingToolCalls(record)[0], ...replyFields(record),
   });
@@ -833,11 +895,11 @@ export async function tryDelegateDispatch(args, {
 }
 
 export function applyTerminal(record, turn, evidence = /** @type {Record<string, any>} */ ({})) {
+  delete record.remote_turn_unconfirmed;
+  delete record.worker_pid_exited;
   record.state = turn.status === 'completed' ? 'finished' : turn.status;
   record.finished_at = Number.isFinite(turn.completedAt) ? new Date(turn.completedAt * 1000).toISOString()
     : record.finished_at || new Date().toISOString();
-  record.waiting_since = record.pending_tool_call = null;
-  delete record.pending_tool_calls;
   record.progress = { ...record.progress, phase: record.state, updated_at: record.finished_at };
   if (record.transport === 'app-server' && evidence.contextTokens !== undefined) {
     record.progress.context_tokens = evidence.contextTokens;
@@ -852,15 +914,11 @@ export function applyTerminal(record, turn, evidence = /** @type {Record<string,
       runtime_capabilities: runtimeCapabilities(record), native_session_id: nativeSessionId(record),
       runner_session_id: record.runner_session_id, session_id: record.session_id, codex_thread_id: threadOf(record), turn_id: turn.id,
       text, usage: evidence.usage ?? turn.usage ?? record.result?.usage ?? record.progress.token_usage ?? {} };
-    delete record.error;
   } else {
-    record.error = (typeof turn.error === 'string' ? turn.error : turn.error?.message)
-      || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
+    const turnError = typeof turn.error === 'string' ? turn.error : turn.error?.message;
+    record.error = turnError || record.error || (record.cli || 'Codex') + ' turn ' + turn.status + '.';
   }
-  delete record.remote_turn_unconfirmed;
-  delete record.unconfirmed_at;
-  delete record.worker_pid_exited;
-  return record;
+  return normalizeTerminalRecord(record, { finishedAt: record.finished_at });
 }
 
 export function validateDispatchInputs(args, { env = process.env, workflowParent = null, validateExecTimeoutSec, runError }) {

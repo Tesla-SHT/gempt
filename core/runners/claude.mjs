@@ -405,6 +405,7 @@ export const claudeRunner = {
       if (fork && !assistantStarted && exitResult.code !== null) {
         journal.setRuntimeMeta({ forkMode: 'summary_fallback' });
         await ctx.onForkMode?.('summary_fallback');
+        journal.dispose();
         return this.runTurn({ ...ctx, nativeFork: null, threadId: null, runnerSessionId: null });
       }
       journal.finish('failed', detail);

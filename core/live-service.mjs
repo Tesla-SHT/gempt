@@ -13,7 +13,7 @@ import { ACTIVE_STATES, dispatchRun, interruptRun, readRun, reconcileRunState, r
 import { updateRunState } from './runs-io.mjs';
 import { listIndexedRunEntries, readIndexedRunEntry, syncRunIndexWithDisk } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
-import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
+import { dedupeTouchedPaths, recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 
 const TEXT_BYTES = 96 * 1024;
 const GOAL_BYTES = 16 * 1024;
@@ -102,8 +102,8 @@ function pending(value, compact = false) {
   };
 }
 
-const isLiveActiveState = (state) => ACTIVE_STATES.has(state) || state === 'waiting_approval';
-const RETRYABLE_STATES = new Set(['failed', 'interrupted', 'cancelled', 'stopped', 'timed_out', 'outcome_unknown']);
+const isLiveActiveState = (state) => ACTIVE_STATES.has(state);
+const RETRYABLE_STATES = new Set(['failed', 'interrupted', 'cancelled', 'canceled', 'stopped', 'timed_out', 'outcome_unknown']);
 
 function sanitizePendingApproval(value, compact = false) {
   if (!value || typeof value !== 'object') return null;
@@ -183,8 +183,20 @@ export function runSummary(record, compact = false) {
       updated_at: timestamp(progress.updated_at),
       ...(liveDiff ? { live_diff: liveDiff } : {}),
     },
-    pending_tool_call: record.pending_tool_call ? pending(record.pending_tool_call, compact) : null,
-    pending_approval: record.pending_approval ? sanitizePendingApproval(record.pending_approval, compact) : null,
+    pending_tool_call: isLiveActiveState(record.state) && record.pending_tool_call ? pending(record.pending_tool_call, compact) : null,
+    pending_approval: isLiveActiveState(record.state) && record.pending_approval ? sanitizePendingApproval(record.pending_approval, compact) : null,
+    ...(record.verify_status ? { verify_status: text(record.verify_status, 32) } : {}),
+    ...(Number.isInteger(record.verify_attempts) && record.verify_attempts > 0 ? { verify_attempts: record.verify_attempts } : {}),
+    ...(record.error_reason ? { error_reason: text(record.error_reason, 64) } : {}),
+    ...(record.failure_stage ? { failure_stage: text(record.failure_stage, 64) } : {}),
+    ...(record.verification && typeof record.verification === 'object' ? {
+      verification: {
+        status: text(record.verification.status, 32),
+        ...(record.verification.command ? { command: bounded(record.verification.command, compact ? 160 : 512) } : {}),
+        ...(record.verification.exit_code !== undefined ? { exit_code: record.verification.exit_code } : {}),
+        ...(record.verification.signal ? { signal: text(record.verification.signal, 32) } : {}),
+      },
+    } : {}),
     error: text(record.error, compact ? 240 : 2000),
   };
 }
@@ -545,9 +557,17 @@ function stream(record, args, options) {
       ? [{ id: String(index), command: text(command.command, 3000), exit_code: number(command.exit_code), output: text(command.output, 4000) }]
       : []);
   }
-  const files = journal.files.size ? [...journal.files] : array(progress.touched_files).filter((file) => typeof file === 'string');
-  const touched = withinBudget([...files].reverse(), 8 * 1024).reverse();
-  const cwd = typeof record.cwd === 'string' && isAbsolute(record.cwd) ? resolvePath(record.cwd) : null;
+  const effectiveCwd = record.worktree_path || record.cwd || null;
+  const reportedFiles = [
+    ...journal.files,
+    ...array(record.touched_files),
+    ...array(progress.touched_files),
+    ...array(progress.live_diff?.files).map((entry) => entry?.path),
+    ...array(result.touched_files),
+  ].filter((file) => typeof file === 'string' && file);
+  const mergedFiles = dedupeTouchedPaths(reportedFiles, { cwd: effectiveCwd });
+  const touched = withinBudget([...mergedFiles].reverse(), 8 * 1024).reverse();
+  const cwd = typeof effectiveCwd === 'string' && isAbsolute(effectiveCwd) ? resolvePath(effectiveCwd) : null;
   const allowedRoots = workspaceFileRoots(record, roots);
   const candidateFiles = [];
   const seenFiles = new Set();
@@ -557,6 +577,7 @@ function stream(record, args, options) {
     candidateFiles.push(file);
   };
   for (const file of touched) addCandidate(file);
+  for (const file of withinBudget(reportedFiles.reverse(), 8 * 1024)) addCandidate(file);
   for (const row of timeline) {
     if (row.type === 'files') {
       for (const file of array(row.paths)) addCandidate(file);
@@ -649,7 +670,7 @@ export async function runLiveOperation(operation, args, options) {
     };
   }
   if (operation === 'rollback') {
-    if (['queued', 'running'].includes(record.state)) {
+    if (ACTIVE_STATES.has(record.state)) {
       throw Object.assign(new Error('Cannot roll back while run is actively executing; interrupt it first.'), { status: 409 });
     }
     const checkpointOid = args.checkpoint_oid || record.turn_checkpoint_oid;
@@ -699,7 +720,9 @@ export async function runLiveOperation(operation, args, options) {
       ...(record.title ? { title: record.title } : {}),
       ...(record.host_conversation_id || options.conversationId ? { host_conversation_id: record.host_conversation_id || options.conversationId } : {}),
       ...(record.verify_cmd ? { verify_cmd: record.verify_cmd } : {}),
+      ...(Number.isInteger(record.max_verify_retries) ? { max_verify_retries: record.max_verify_retries } : {}),
       ...(Array.isArray(record.owned_paths) && record.owned_paths.length ? { owned_paths: record.owned_paths } : {}),
+      ...(record.owned_base_ref ? { owned_base_ref: record.owned_base_ref } : {}),
       ...(Number.isFinite(record.execution_timeout_sec) && record.execution_timeout_sec > 0 ? { timeout_sec: record.execution_timeout_sec } : {}),
       ...(overrideModel ? { model: overrideModel } : (record.model ? { model: record.model } : {})),
       ...(!overrideModel && record.cli ? { cli: record.cli } : {}),

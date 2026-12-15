@@ -262,9 +262,9 @@ body { display: flex; flex-direction: column; }
 
 .status-glyph { display: inline-flex; align-items: center; min-height: 18px; color: var(--faint); }
 .status-glyph[data-state="running"] { color: var(--info); animation: breathe 2.1s ease-in-out infinite; }
-.status-glyph[data-state="waiting_gemini"], .status-glyph[data-state="outcome_unknown"] { color: var(--warn); }
+.status-glyph[data-state="waiting_gemini"], .status-glyph[data-state="waiting_approval"], .status-glyph[data-state="outcome_unknown"] { color: var(--warn); }
 .status-glyph[data-state="finished"] { color: var(--ok); }
-.status-glyph[data-state="failed"], .status-glyph[data-state="interrupted"] { color: var(--err); }
+.status-glyph[data-state="failed"], .status-glyph[data-state="interrupted"], .status-glyph[data-state="timed_out"] { color: var(--err); }
 .detail-status { flex: none; color: var(--muted-ink); font-size: 11.5px; }
 .unconfirmed-badge {
   flex: none;

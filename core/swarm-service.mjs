@@ -10,7 +10,7 @@ import { antigravityApplicationData, checkArgs, readCoordinatorActivity, readMem
 import { interruptRun, rootRunTotalsFor, stateEntries } from './runs.mjs';
 import { listIndexedRunEntries, syncRunIndexWithDisk } from './run-store.mjs';
 import { resolvePath, withinPath } from './state.mjs';
-import { recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
+import { dedupeTouchedPaths, recordInWorkspace, workspaceFileRoots } from './worktrees.mjs';
 import {
   computeMentionEdges, getBoardHead, getSwarmOverview, getWorker, listRoster, listSwarms, openSwarmDb,
   readBoardMessages, readSwarmSnapshot, resolveSwarmDbPath, updateWorker, validateSwarmId, validateWorkerName,
@@ -604,7 +604,7 @@ function boardMessages(snapshot) {
 }
 
 const nativeSwarmId = (id) => 'native-' + id;
-const runStateOf = (state) => ({ queued: 'working', running: 'working', waiting_gemini: 'waiting_reply' })[state] || 'stopped';
+const runStateOf = (state) => ({ queued: 'working', running: 'working', waiting_gemini: 'waiting_reply', waiting_approval: 'waiting_reply' })[state] || 'stopped';
 const timeMs = (time) => {
   if (typeof time === 'number') return time < 1e12 ? time * 1000 : time;
   const parsed = Date.parse(time);
@@ -651,12 +651,12 @@ function runFields(run, record, worker = {}) {
     ...(Array.isArray(record?.owned_paths) ? record.owned_paths : []),
     ...(Array.isArray(worker?.owned_paths) ? worker.owned_paths : []),
   ].filter((item) => typeof item === 'string' && item.trim()))];
-  const touched_files = [...new Set([
+  const touched_files = dedupeTouchedPaths([
     ...(Array.isArray(progress.touched_files) ? progress.touched_files : []),
     ...(Array.isArray(record?.result?.touched_files) ? record.result.touched_files : []),
     ...(Array.isArray(record?.touched_files) ? record.touched_files : []),
     ...(Array.isArray(worker?.touched_files) ? worker.touched_files : []),
-  ].map((item) => (typeof item === 'string' ? item : item?.path)).filter((item) => typeof item === 'string' && item.trim()))];
+  ].map((item) => (typeof item === 'string' ? item : item?.path)), { cwd: record?.worktree_path || record?.cwd });
   return {
     ...(run ? {
       cli: run.cli || worker.cli, model: run.model || worker.model, run_id: run.run_id,

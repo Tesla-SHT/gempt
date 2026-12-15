@@ -347,7 +347,9 @@ test('P0 #3 + P2 #9: readRun reconciles dead local swarm run to stopped in swarm
   }, { sessionsDir });
 
   const rec2 = readRun(runId2, sessionsDir);
-  assert.equal(rec2.state, 'finished');
+  assert.equal(rec2.state, 'failed');
+  assert.equal(rec2.error_reason, 'verify_incomplete');
+  assert.equal(rec2.verify_status, 'failed');
   assert.equal(existsSync(verifyMarker), false, 'readRun must NEVER invoke blocking spawnSync verification');
 });
 

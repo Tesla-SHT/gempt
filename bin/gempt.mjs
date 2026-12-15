@@ -688,21 +688,28 @@ async function main([command, ...args]) {
       const run = (await tryDelegateDispatch(runPayload, runOpts)) ?? (await dispatchRun(runPayload, runOpts));
       const { run_id, session_id, state, worktree_path = null, cwd, tier = null, execution_timeout_sec, deadline } = run;
       const receipt = { run_id, session_id, state, work_split: run.work_split, access: run.access, worktree_path, cwd, tier, execution_timeout_sec, deadline };
-      if (ACTIVE_STATES.has(state) || state === 'interrupted') {
+      if (ACTIVE_STATES.has(state)) {
         const wait_command = buildWaitCommand(run_id);
         const pending = pendingToolCalls(run)[0];
-        const payload = { ...receipt, wait_command, ...(pending && {
+        const payload = { ...receipt, wait_command, ...(run.pending_approval && { pending_approval: run.pending_approval }), ...(pending && {
           pending_tool_call: pending, reply_command: buildReplyCommand(run_id, pending.call_id),
         }) };
         if (mode === 'json') printJson(payload);
         else console.log(formatRunReceipt(payload, { color }));
-        return Number(state === 'interrupted');
+        return 0;
       }
-      const { model, reasoning_effort, verification, usage: runUsage, text } = run;
-      const payload = { ...receipt, model, reasoning_effort, verification, usage: runUsage, text };
+      const { model, reasoning_effort, verification, verify_status, verify_attempts, error, error_reason, usage: runUsage, text } = run;
+      const payload = {
+        ...receipt, model, reasoning_effort, verification,
+        ...(verify_status ? { verify_status } : {}),
+        ...(Number.isInteger(verify_attempts) && verify_attempts > 0 ? { verify_attempts } : {}),
+        ...(error ? { error } : {}),
+        ...(error_reason ? { error_reason } : {}),
+        usage: runUsage, text,
+      };
       if (mode === 'json') printJson(payload);
       else console.log(formatRunReceipt(payload, { color }));
-      return Number(['failed', 'unverified'].includes(verification?.status));
+      return Number(state !== 'finished' || verify_status === 'failed' || ['failed', 'unverified'].includes(verification?.status));
     }
     case 'ask': {
       const args = await goalArgs(values, ['chore', ...TIER_ORDER]);

@@ -11,6 +11,7 @@ import {
   readAppServerState, readServerTurn, terminalTurn, SANDBOX_TYPES, SWARM_DEVELOPER_INSTRUCTIONS, TERMINAL_INTERRUPT_ERR, textInput,
 } from './app-server-client.mjs';
 import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs';
+import { canonicalizeTouchedPath } from '../../core/worktrees.mjs';
 import { configuredStallLimits, getApprovalPolicy, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
 import { evaluateApproval, readApprovalAllowlist, readApprovalDecision } from '../../core/approval-gate.mjs';
 import { parseStructuredDiff } from './worktree-api.mjs';
@@ -336,8 +337,12 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       progress.command_count = commands.size;
       progress.failed_command_count = [...commands.values()].filter((c) => Number.isInteger(c.exit_code) && c.exit_code !== 0).length;
     } else if (entry.type === 'fileChange') {
-      for (const change of entry.changes) touched.add(change.path);
-      progress.touched_files = [...touched].slice(-50);
+      for (const change of entry.changes) {
+        const canonical = canonicalizeTouchedPath(change.path, { cwd });
+        if (canonical) touched.add(canonical);
+      }
+      progress.touched_files = [...touched].slice(-200);
+      if (touched.size) record.touched_files = [...touched];
     }
   };
 
@@ -350,9 +355,17 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       if (acceptTurn && threadMatches && turnMatches) {
         const snapshot = parseLiveDiffSnapshot(params);
         if (snapshot.files.length || snapshot.raw_preview) {
+          snapshot.files = snapshot.files.map((entry) => ({
+            ...entry,
+            path: canonicalizeTouchedPath(entry.path, { cwd }) || entry.path,
+          }));
           progress.live_diff = snapshot;
-          for (const entry of snapshot.files) touched.add(entry.path);
-          progress.touched_files = [...touched].slice(-50);
+          for (const entry of snapshot.files) {
+            const canonical = canonicalizeTouchedPath(entry.path, { cwd });
+            if (canonical) touched.add(canonical);
+          }
+          progress.touched_files = [...touched].slice(-200);
+          if (touched.size) record.touched_files = [...touched];
           markProgress();
           updateStallWarning();
           save();
@@ -589,7 +602,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       nativeSessionId: record.native_session_id, transport: record.transport, appliedEffort: record.applied_effort,
       appliedReadOnly: record.applied_read_only, runtimeCapabilities: record.runtime_capabilities,
       boardToolMode: record.board_tool_mode, boardToolErrors,
-      text, elapsedSec: (Date.now() - start) / 1000, commands: [...commands.values()], usage,
+      text, elapsedSec: (Date.now() - start) / 1000, commands: [...commands.values()],
+      ...(touched.size ? { touched_files: [...touched] } : {}), usage,
       contextTokens: progress.context_tokens };
   }
 

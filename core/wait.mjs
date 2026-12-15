@@ -20,7 +20,7 @@ const REPEAT_FAIL_THRESHOLD = Number.isFinite(configuredRepeatFail) && configure
 const COMPLETE_COMPACT_BYTES = 16 * 1024;
 const FULL_COMMAND_BYTES = 1024;
 const FULL_OUTPUT_TAIL_BYTES = 2048;
-const WAIT_FAILURE_STATES = new Set(['failed', 'interrupted', 'outcome_unknown']);
+const WAIT_FAILURE_STATES = new Set(['failed', 'interrupted', 'cancelled', 'canceled', 'stopped', 'timed_out', 'outcome_unknown']);
 const monitorUsage = '[--compact] [--heartbeat-sec N] [--stale-sec N]';
 export const waitUsage = (command) => `Usage: ${command} [--all [--fail-fast]] [--full | --raw] ${monitorUsage} RUN_ID[,RUN_ID...] [RUN_ID ...]\n`
   + `       ${command} --children RUN_ID [--heartbeat-sec N]\n`
@@ -465,7 +465,7 @@ export async function waitForChildren(parentRunId, { sessionsDir, configPath, en
     const joined = await waitForRuns(runs.map(({ run_id }) => run_id), { sessionsDir, configPath, env, waitAll: true, heartbeatSec,
       shouldReturn({ runs }) {
         monitor.inspect(Object.entries(runs).map(([label, record]) => ({ label: record.swarm_agent || label, record })));
-        return Object.values(runs).some((run) => pendingToolCalls(run).length);
+        return Object.values(runs).some((run) => run.state === 'waiting_approval' || pendingToolCalls(run).length);
       },
     });
     const latest = childRuns(parentRunId, sessionsDir);
@@ -475,16 +475,18 @@ export async function waitForChildren(parentRunId, { sessionsDir, configPath, en
   }
   const waiting = runs.some((run) => ACTIVE_STATES.has(run.state));
   return { parent_run_id: parentRunId, root_run_id: parent.root_run_id || parentRunId,
-    state: waiting ? 'waiting_gemini' : runs.every((run) => run.state === 'finished') ? 'finished' : 'incomplete',
+    state: waiting ? (runs.some((run) => run.state === 'waiting_approval') ? 'waiting_approval' : 'waiting_gemini')
+      : runs.every((run) => run.state === 'finished') ? 'finished' : 'incomplete',
     children: runs.map((run) => {
       const receipt = compactRunReceipt(run);
       return { name: run.swarm_agent, run_id: run.run_id, state: run.state,
+        ...(receipt.pending_approval ? { pending_approval: receipt.pending_approval } : {}),
         ...(receipt.text ? { text: commandExcerpt(receipt.text, 512) } : {}), ...(receipt.error ? { error: commandExcerpt(receipt.error, 256) } : {}),
         ...replyFields(run) };
     }) };
 }
 
-const WAIT_PENDING_STATES = new Set(['queued', 'running', 'waiting_gemini']);
+const WAIT_PENDING_STATES = ACTIVE_STATES;
 
 async function waitForRunsFailFast(runIds, { sessionsDir, env, configPath, heartbeatSec, staleSec, monitor, stalls }) {
   const ids = String(runIds).split(',').map((id) => id.trim()).filter(Boolean);
@@ -590,7 +592,7 @@ export async function runWait(args, { sessionsDir, readOnly = false, command = '
         shouldReturn: monitor && (({ runs }) => {
           const entries = Object.entries(runs);
           stalls = monitor.inspect(entries.map(([id, record]) => ({ label: id, record })));
-          return stalls.size > 0 || entries.some(([, record]) => pendingToolCalls(record).length > 0);
+          return stalls.size > 0 || entries.some(([, record]) => record.state === 'waiting_approval' || pendingToolCalls(record).length > 0);
         }),
       });
     const entries = Object.entries(result.runs);

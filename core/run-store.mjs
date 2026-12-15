@@ -4,7 +4,7 @@ import { resolveSessionsDir } from './config.mjs';
 import { openDatabaseSync } from './sqlite.mjs';
 import { resolvePath, withinPath } from './state.mjs';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const RUN_ID_RE = /^[a-f0-9]{32}$/;
 const META_COLUMNS = 'run_id, host_conversation_id, state, updated_at, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, CAST(ino AS REAL) AS ino, ctime_ms';
 const FULL_COLUMNS = `${META_COLUMNS}, state_json`;
@@ -39,9 +39,10 @@ CREATE INDEX IF NOT EXISTS idx_runs_host_state_updated ON runs(host_conversation
 CREATE INDEX IF NOT EXISTS idx_runs_meta_updated ON runs(updated_at DESC, run_id DESC, host_conversation_id, state, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms);
 CREATE INDEX IF NOT EXISTS idx_runs_meta_host_updated ON runs(host_conversation_id, updated_at DESC, run_id DESC, state, created_at, root_run_id, parent_run_id, session_id, mtime_ms, size, dev, ino, ctime_ms);
 `;
-const V3_INDEX_SQL = `
+const INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_runs_host_finished ON runs(host_conversation_id, state, finished_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_state_active ON runs(state) WHERE state IN ('queued','running','waiting_gemini');
+DROP INDEX IF EXISTS idx_runs_state_active;
+CREATE INDEX IF NOT EXISTS idx_runs_state_active ON runs(state) WHERE state IN ('queued','running','waiting_gemini','waiting_approval');
 CREATE INDEX IF NOT EXISTS idx_runs_remote_unconfirmed ON runs(remote_turn_unconfirmed) WHERE remote_turn_unconfirmed = 1;
 `;
 
@@ -319,7 +320,7 @@ export function openRunStoreSync(sessionsDir, { backfill: shouldBackfill = true 
           }
         }
       }
-      db.exec(V3_INDEX_SQL);
+      db.exec(INDEX_SQL);
       if (shouldBackfill && (!table || version < 1)) backfill(db, resolved);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     };
@@ -435,7 +436,7 @@ function buildRunQuery(options, columns) {
   let sql = `SELECT ${columns} FROM runs`;
   if (where.length) sql += ' WHERE ' + where.join(' AND ');
   sql += orderActiveFirst
-    ? " ORDER BY CASE WHEN state IN ('queued','running','waiting_gemini') THEN 0 ELSE 1 END, updated_at DESC, run_id DESC"
+    ? " ORDER BY CASE WHEN state IN ('queued','running','waiting_gemini','waiting_approval') THEN 0 ELSE 1 END, updated_at DESC, run_id DESC"
     : ' ORDER BY updated_at DESC, run_id DESC';
   if (limit !== undefined && Number.isFinite(Number(limit))) {
     sql += ' LIMIT ?';
@@ -492,11 +493,11 @@ export function listRecentHostRuns({ sessionsDir, db, hostConversationId, states
 export function listActiveRunRecords({ sessionsDir, db, includeUnconfirmed = true } = /** @type {Record<string, any>} */ ({})) {
   if (disabled()) return null;
   const sql = includeUnconfirmed
-    ? `SELECT ${FULL_COLUMNS} FROM runs WHERE state IN ('queued','running','waiting_gemini')
+    ? `SELECT ${FULL_COLUMNS} FROM runs WHERE state IN ('queued','running','waiting_gemini','waiting_approval')
        UNION
        SELECT ${FULL_COLUMNS} FROM runs WHERE remote_turn_unconfirmed = 1
        ORDER BY updated_at DESC, run_id DESC`
-    : `SELECT ${FULL_COLUMNS} FROM runs WHERE state IN ('queued','running','waiting_gemini')
+    : `SELECT ${FULL_COLUMNS} FROM runs WHERE state IN ('queued','running','waiting_gemini','waiting_approval')
        ORDER BY updated_at DESC, run_id DESC`;
   return withRunStoreSync(sessionsDir, (conn) => conn
     .all(sql)

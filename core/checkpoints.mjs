@@ -179,36 +179,69 @@ export function createWorkspaceCheckpoint(cwd, { env = process.env, includeUntra
   };
 }
 
+function parseNumstatZ(output) {
+  const stats = new Map();
+  if (!output) return stats;
+  const parts = output.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) continue;
+    const [addedRaw, removedRaw, ...rest] = entry.split('\t');
+    let path = rest.join('\t');
+    if (!path) {
+      // Rename/copy entry in --numstat -z: "added\tremoved\t" followed by oldPath\0newPath\0
+      i += 2;
+      path = parts[i] || '';
+    }
+    if (!path) continue;
+    const added = addedRaw === '-' ? 0 : (Number.parseInt(addedRaw, 10) || 0);
+    const removed = removedRaw === '-' ? 0 : (Number.parseInt(removedRaw, 10) || 0);
+    stats.set(path, { added, removed });
+  }
+  return stats;
+}
+
 /**
  * Inspect changes made since a workspace checkpoint OID.
  */
-export function diffWorkspaceCheckpoint(cwd, oid, { env = process.env, includeUntracked = true } = /** @type {Record<string, any>} */ ({})) {
+export function diffWorkspaceCheckpoint(cwd, oid, { env = process.env, includeUntracked = true, includePatch = true } = /** @type {Record<string, any>} */ ({})) {
   const repoRoot = resolveRepoRoot(cwd, env);
   const checkpointTreeOid = resolveTreeOid(repoRoot, oid, env);
   const currentTreeOid = snapshotWorkingTreeOid(repoRoot, env, { includeUntracked });
 
-  const diff = git(repoRoot, ['diff', '--binary', checkpointTreeOid, currentTreeOid], env);
-  if (diff.status !== 0) {
-    throw new Error(`Failed to diff workspace checkpoint: ${(diff.stderr || diff.stdout).trim()}`);
-  }
-  const stat = git(repoRoot, ['diff', '--stat', checkpointTreeOid, currentTreeOid], env);
-  if (stat.status !== 0) {
-    throw new Error(`Failed to stat workspace checkpoint: ${(stat.stderr || stat.stdout).trim()}`);
+  let diffText = '';
+  let statText = '';
+  if (includePatch) {
+    const diff = git(repoRoot, ['diff', '--binary', checkpointTreeOid, currentTreeOid], env);
+    if (diff.status !== 0) {
+      throw new Error(`Failed to diff workspace checkpoint: ${(diff.stderr || diff.stdout).trim()}`);
+    }
+    diffText = diff.stdout;
+    const stat = git(repoRoot, ['diff', '--stat', checkpointTreeOid, currentTreeOid], env);
+    if (stat.status !== 0) {
+      throw new Error(`Failed to stat workspace checkpoint: ${(stat.stderr || stat.stdout).trim()}`);
+    }
+    statText = stat.stdout;
   }
   const nameStatus = git(repoRoot, ['diff', '--name-status', '-z', checkpointTreeOid, currentTreeOid], env);
   if (nameStatus.status !== 0) {
     throw new Error(`Failed to list checkpoint changed files: ${(nameStatus.stderr || nameStatus.stdout).trim()}`);
   }
-  const files = parseNameStatusZ(nameStatus.stdout);
+  const numstat = git(repoRoot, ['diff', '--numstat', '-z', checkpointTreeOid, currentTreeOid], env);
+  const counts = numstat.status === 0 ? parseNumstatZ(numstat.stdout) : new Map();
+  const files = parseNameStatusZ(nameStatus.stdout).map((entry) => {
+    const lineStats = counts.get(entry.path);
+    return lineStats ? { ...entry, added: lineStats.added, removed: lineStats.removed } : entry;
+  });
   return {
     ok: true,
     oid: validateOid(oid),
     checkpoint_tree_oid: checkpointTreeOid,
     current_tree_oid: currentTreeOid,
     repo_root: repoRoot,
-    changed: Boolean(diff.stdout.trim() || files.length > 0),
-    diff: diff.stdout,
-    stat: stat.stdout,
+    changed: Boolean(diffText.trim() || files.length > 0),
+    diff: diffText,
+    stat: statText,
     files,
   };
 }

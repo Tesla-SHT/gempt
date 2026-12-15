@@ -726,23 +726,38 @@ export function createWorktreeDrawer({
   };
 }
 
-export function renderLiveDiffStrip(container, run, { onOpenWorktree, makeFileChip, fileUris = {}, restrictedFiles = {} } = {}) {
+export function renderLiveDiffStrip(container, run, { onOpenWorktree, makeFileChip, fileUris = {}, restrictedFiles = {}, touchedFiles = [] } = {}) {
   if (!container) return;
-  const files = run?.progress?.live_diff?.files;
-  if (!Array.isArray(files) || !files.length) {
+  const diffFiles = Array.isArray(run?.progress?.live_diff?.files) ? run.progress.live_diff.files : [];
+  const merged = [];
+  const seen = new Set();
+  for (const item of diffFiles) {
+    const path = typeof item === 'string' ? item : item?.path;
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    merged.push(typeof item === 'string' ? { path } : item);
+  }
+  for (const raw of Array.isArray(touchedFiles) ? touchedFiles : []) {
+    const path = typeof raw === 'string' ? raw : raw?.path;
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    merged.push({ path });
+  }
+  if (!merged.length) {
     container.hidden = true;
     container.replaceChildren();
+    delete container.dataset.key;
     return;
   }
   container.hidden = false;
-  const key = JSON.stringify([run.run_id, Boolean(run.worktree_path), files]);
+  const key = JSON.stringify([run.run_id, Boolean(run.worktree_path), merged, fileUris, restrictedFiles]);
   if (container.dataset.key === key) return;
   container.dataset.key = key;
 
   const row = el('div', '', 'reading-column live-diff-strip-row');
-  const label = el('span', tr('Live changed files ({0})', files.length), 'live-diff-label');
+  const label = el('span', tr('Live changed files ({0})', merged.length), 'live-diff-label');
   const chips = el('div', '', 'file-chips live-diff-chips');
-  for (const item of files.slice(0, 20)) {
+  for (const item of merged.slice(0, 20)) {
     const path = typeof item === 'string' ? item : item?.path;
     if (!path) continue;
     const chip = makeFileChip ? makeFileChip(path, fileUris[path], restrictedFiles[path]) : el('span', path, 'file-chip');

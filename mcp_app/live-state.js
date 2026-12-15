@@ -125,8 +125,9 @@ export function timelineMessages(timeline, fullText) {
 export function streamRenderKey(
   runId, state, events, fileUris, transcript, pendingCall, hasSnapshot,
   restrictedFiles = null, remoteTurnUnconfirmed = false,
+  verifyStatus = null, verifyAttempts = 0, runError = "",
 ) {
-  return JSON.stringify([runId, state, events, fileUris, transcript, pendingCall, hasSnapshot, restrictedFiles, remoteTurnUnconfirmed]);
+  return JSON.stringify([runId, state, events, fileUris, transcript, pendingCall, hasSnapshot, restrictedFiles, remoteTurnUnconfirmed, verifyStatus, verifyAttempts, runError]);
 }
 
 export function listArguments(scope, lockedConversation, offset = 0) {

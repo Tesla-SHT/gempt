@@ -94,7 +94,7 @@ function spawnStandbyWorker(env = process.env) {
   };
 
   child.on('message', (msg) => {
-    if (msg?.type === 'ready' && !entry.ready) {
+    if (msg?.type === 'ready' && !entry.ready && pendingSpawns.has(entry)) {
       entry.ready = true;
       pendingSpawns.delete(entry);
       if (child.connected && child.exitCode == null && child.signalCode == null) {
@@ -128,16 +128,23 @@ export async function warmExecPool({
     if (!entry) break;
   }
   if (awaitReady && pendingSpawns.size > 0 && idlePool.length < target) {
-    const waiters = [...pendingSpawns].map((entry) => entry.readyPromise);
+    const pending = [...pendingSpawns];
+    const waiters = pending.map((entry) => entry.readyPromise);
+    let timedOut = false;
     let timer;
     await Promise.race([
       Promise.all(waiters),
       new Promise((res) => {
-        timer = setTimeout(res, Math.max(10, timeoutMs));
+        timer = setTimeout(() => { timedOut = true; res(false); }, Math.max(10, timeoutMs));
         timer.unref?.();
       }),
     ]);
     if (timer) clearTimeout(timer);
+    if (timedOut) {
+      for (const entry of pending) {
+        if (pendingSpawns.has(entry)) disposeWorker(entry);
+      }
+    }
   }
   return {
     enabled: true,

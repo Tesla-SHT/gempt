@@ -102,7 +102,7 @@ console.log(JSON.stringify({
   return scriptPath;
 }
 
-test('run-store v3 migrates v2 DB, backfills columns before creating indexes, and serves indexed queries', (t) => {
+test('run-store v4 migrates v2 DB, backfills columns before creating indexes, and serves indexed queries', (t) => {
   const root = makeTmp(t);
   const sessionsDir = join(root, 'sessions');
   mkdirSync(sessionsDir, { recursive: true });
@@ -166,7 +166,8 @@ test('run-store v3 migrates v2 DB, backfills columns before creating indexes, an
 
   const db = openRunStoreSync(sessionsDir, { backfill: false });
   t.after(() => db.close());
-  assert.equal(Number(db.get('PRAGMA user_version').user_version), 3);
+  assert.equal(Number(db.get('PRAGMA user_version').user_version), 4);
+  assert.match(db.get("SELECT sql FROM sqlite_master WHERE name='idx_runs_state_active'").sql, /waiting_approval/);
   const cols = new Set(db.all("PRAGMA table_info('runs')").map((c) => c.name));
   assert.ok(cols.has('finished_at'));
   assert.ok(cols.has('source_cwd'));
@@ -191,6 +192,8 @@ test('run-store v3 migrates v2 DB, backfills columns before creating indexes, an
 
   const active = listActiveRunRecords({ sessionsDir, db });
   assert.deepEqual(active.map((r) => r.run_id).sort(), [unconfId, activeId]);
+  db.run("UPDATE runs SET state = 'waiting_approval' WHERE run_id = ?", activeId);
+  assert.deepEqual(listActiveRunRecords({ sessionsDir, db, includeUnconfirmed: false }).map((row) => row.run_id), [activeId]);
 
   const convIds = listRecentConversationIds({ sessionsDir, db, sinceIso: '2020-01-01T00:00:00.000Z' });
   assert.deepEqual(convIds.sort(), ['host-a', 'host-b']);

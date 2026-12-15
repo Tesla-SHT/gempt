@@ -1365,6 +1365,7 @@ async function runViaCliFallback({ cliPath, ctx, journal, childEnv }) {
     meta.forkMode = 'summary_fallback';
     journal.setRuntimeMeta(meta);
     await ctx.onForkMode?.(meta.forkMode);
+    journal.dispose();
     return opencodeRunner.runTurn({ ...ctx, runnerSessionId: null, threadId: null, nativeFork: null,
       env: { ...(ctx.env ?? process.env), GEMPT_OPENCODE_FORCE_RUN: '1' } });
   }

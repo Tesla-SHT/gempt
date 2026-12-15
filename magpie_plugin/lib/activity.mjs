@@ -1,5 +1,5 @@
 import { cacheHitRatio, normalizeUsage, outputTokensPerSec } from '../../core/token-usage.mjs';
-import { isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, rootRunTotals, rootRunTotalsFor, stateEntries } from '../../core/runs.mjs';
+import { ACTIVE_STATES as ACTIVE_RUN_STATES, isRunOccupying, readRun, reconcileRunState, runRuntimeSummary, rootRunTotals, rootRunTotalsFor, stateEntries } from '../../core/runs.mjs';
 import { isValidSessionId } from '../../core/state.mjs';
 import {
   existsSync, lstatSync, readdirSync, statSync,
@@ -153,8 +153,6 @@ export function isActivityId(kind, id) {
   return beyond === undefined && safeSessionId(sid) && /^[1-9][0-9]{0,8}$/.test(turn);
 }
 
-const ACTIVE_RUN_STATES = new Set(['queued', 'running', 'waiting_gemini']);
-
 function reconcileActivityRun(data, modifiedMs) {
   const record = { ...data };
   return reconcileRunState(record, () => modifiedMs, true);
@@ -217,7 +215,7 @@ export function readRecentActivity(sessionsDir, limit = 6) {
         title: normalizeTitle(reconciled.title, reconciled.goal, reconciled.cwd),
         tier: String(reconciled.result?.tier || ''),
         model: String(reconciled.result?.model || ''),
-        verification: String(reconciled.result?.verification?.status || ''),
+        verification: String(reconciled.verify_status || reconciled.verification?.status || reconciled.result?.verification?.status || ''),
         ...(reconciled.remote_turn_unconfirmed ? { remote_turn_unconfirmed: true } : {}),
       });
       if (recentRuns.length >= limit) break;
@@ -489,6 +487,7 @@ function readActivityRun(dir, id, liveRunChecks) {
         server_url: data.server_url || data.runner_meta?.server_url,
         deadline: data.deadline,
         created_at: data.created_at,
+        queued_at: data.queued_at,
         started_at: data.started_at,
         finished_at: data.finished_at,
         unconfirmed_at: data.unconfirmed_at,
@@ -509,6 +508,8 @@ function readActivityRun(dir, id, liveRunChecks) {
     ...reconciled,
     title: data.title,
     ...result,
+    verification: reconciled.verification ?? result?.verification,
+    ...(reconciled.verify_status ? { verify_status: reconciled.verify_status } : {}),
     status,
     state: status === 'succeeded' ? 'finished' : status,
     reply,

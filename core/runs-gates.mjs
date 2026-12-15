@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
-import { atomicJson } from './state.mjs';
-import { checkOwnedPaths } from './worktrees.mjs';
+import { isInterruptedError } from './run-pipeline.mjs';
+import { normalizeTerminalRecord, saveRun } from './runs-io.mjs';
+import { atomicJson, resolvePath, withinPath } from './state.mjs';
+import { deadlineForTimeout } from './timeout.mjs';
+import { checkOwnedPaths, dedupeTouchedPaths } from './worktrees.mjs';
 
 const workerPath = fileURLToPath(new URL('../magpie_plugin/lib/exec-worker.mjs', import.meta.url));
 const VERIFY_OUTPUT_BYTES = 4096;
@@ -13,6 +16,96 @@ const VERIFY_OUTPUT_BYTES = 4096;
 function tailOutput(value) {
   const text = Buffer.from(value || '').subarray(-VERIFY_OUTPUT_BYTES).toString('utf8');
   return text.replace(/[\uD800-\uDBFF]$/u, '');
+}
+
+function unquoteToken(token) {
+  if (!token) return '';
+  if ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"))) {
+    return token.slice(1, -1);
+  }
+  return token;
+}
+
+function detectVenvRootForVerifyCommand(command, cwd, env) {
+  const tokens = String(command || '').match(/'[^']*'|"[^"]*"|\S+/g) || [];
+  for (const raw of tokens) {
+    const token = unquoteToken(raw);
+    if (!token || token.includes('=')) continue;
+    if (!/(?:^|[\\/])(?:python(?:\d+(?:\.\d+)?)?|pytest)(?:\.exe)?$/i.test(token)) continue;
+    if (!token.includes('/') && !token.includes('\\')) {
+      if (typeof env?.VIRTUAL_ENV === 'string' && env.VIRTUAL_ENV.trim()) {
+        const venvRoot = resolvePath(env.VIRTUAL_ENV.trim());
+        if (existsSync(join(venvRoot, 'pyvenv.cfg'))) return venvRoot;
+      }
+      break;
+    }
+    const candidate = isAbsolute(token) ? token : (cwd ? resolve(cwd, token) : null);
+    if (!candidate) continue;
+    const venvRoot = dirname(dirname(candidate));
+    if (existsSync(join(venvRoot, 'pyvenv.cfg'))) return venvRoot;
+    break;
+  }
+  return null;
+}
+
+function venvIsolatesSystemSitePackages(venvRoot) {
+  try {
+    const cfg = readFileSync(join(venvRoot, 'pyvenv.cfg'), 'utf8');
+    const match = cfg.match(/^\s*include-system-site-packages\s*=\s*(\S+)/im);
+    return !match || match[1].toLowerCase() !== 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeVerifyEnv(command, cwd, env = process.env, { cleanPythonEnv = false } = /** @type {Record<string, any>} */ ({})) {
+  const baseEnv = { ...(env || {}) };
+  const cmdText = String(command || '');
+  const explicitPythonPath = /(?:^|[\s;|&])PYTHONPATH=/.test(cmdText);
+  const explicitPythonHome = /(?:^|[\s;|&])PYTHONHOME=/.test(cmdText);
+  const venvRoot = detectVenvRootForVerifyCommand(cmdText, cwd, baseEnv);
+  const shouldCleanVenv = Boolean(venvRoot && venvIsolatesSystemSitePackages(venvRoot));
+  if (!cleanPythonEnv && !shouldCleanVenv) {
+    return { env: baseEnv, diagnostics: null };
+  }
+  const effectiveCwd = cwd ? resolvePath(cwd) : null;
+  const strippedPythonPath = [];
+  if (typeof baseEnv.PYTHONPATH === 'string' && baseEnv.PYTHONPATH && !explicitPythonPath) {
+    if (cleanPythonEnv) {
+      strippedPythonPath.push(...baseEnv.PYTHONPATH.split(delimiter).filter(Boolean));
+      delete baseEnv.PYTHONPATH;
+    } else {
+      const kept = [];
+      for (const entry of baseEnv.PYTHONPATH.split(delimiter)) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        const resolved = isAbsolute(trimmed) ? resolvePath(trimmed) : (effectiveCwd ? resolvePath(join(effectiveCwd, trimmed)) : trimmed);
+        const insideCwd = Boolean(effectiveCwd && isAbsolute(resolved) && withinPath(resolved, effectiveCwd));
+        const insideVenv = Boolean(venvRoot && isAbsolute(resolved) && withinPath(resolved, venvRoot));
+        if (insideCwd || insideVenv) kept.push(trimmed);
+        else strippedPythonPath.push(trimmed);
+      }
+      if (kept.length) baseEnv.PYTHONPATH = kept.join(delimiter);
+      else delete baseEnv.PYTHONPATH;
+    }
+  }
+  let strippedPythonHome = false;
+  if (typeof baseEnv.PYTHONHOME === 'string' && baseEnv.PYTHONHOME && !explicitPythonHome) {
+    strippedPythonHome = true;
+    delete baseEnv.PYTHONHOME;
+  }
+  if (cleanPythonEnv && !baseEnv.PYTHONNOUSERSITE) {
+    baseEnv.PYTHONNOUSERSITE = '1';
+  }
+  const diagnostics = (strippedPythonPath.length || strippedPythonHome || cleanPythonEnv)
+    ? {
+      ...(venvRoot ? { venv_root: venvRoot } : {}),
+      ...(cleanPythonEnv ? { clean_python_env: true } : {}),
+      ...(strippedPythonPath.length ? { stripped_pythonpath: strippedPythonPath } : {}),
+      ...(strippedPythonHome ? { stripped_pythonhome: true } : {}),
+    }
+    : null;
+  return { env: baseEnv, diagnostics };
 }
 
 export function inferVerifyCommand(cwd) {
@@ -32,7 +125,7 @@ export function inferVerifyCommand(cwd) {
   return null;
 }
 
-function verificationSpec(record) {
+export function verificationSpec(record) {
   const raw = typeof record.verify_cmd === 'string' ? record.verify_cmd.trim() : '';
   const auto = raw.toLowerCase() === 'auto';
   const command = auto ? (inferVerifyCommand(record.worktree_path || record.cwd) || '') : raw;
@@ -45,92 +138,213 @@ export function hasQualityGates(record) {
   return Boolean(spec.command || spec.auto || (Array.isArray(record.owned_paths) && record.owned_paths.length));
 }
 
-function markQualityFailure(record, reason, message) {
-  record.state = 'failed';
-  record.error = message;
-  record.error_reason = reason;
-  record.finished_at = new Date().toISOString();
-  record.waiting_since = record.pending_tool_call = null;
-  delete record.pending_tool_calls;
-  record.progress = { ...record.progress, phase: 'failed', updated_at: record.finished_at };
-  return record;
+function collectTouchedFiles(record) {
+  const cwd = record?.worktree_path || record?.cwd || null;
+  const sources = [
+    ...(Array.isArray(record?.touched_files) ? record.touched_files : []),
+    ...(Array.isArray(record?.progress?.touched_files) ? record.progress.touched_files : []),
+    ...(Array.isArray(record?.result?.touched_files) ? record.result.touched_files : []),
+  ];
+  const hasAnyArray = Array.isArray(record?.touched_files)
+    || Array.isArray(record?.progress?.touched_files)
+    || Array.isArray(record?.result?.touched_files);
+  return hasAnyArray ? dedupeTouchedPaths(sources, { cwd }) : undefined;
 }
 
-export function runVerificationCommand(record, { env = process.env } = /** @type {Record<string, any>} */ ({})) {
-  const { command } = verificationSpec(record);
+function mergeAttemptTouchedFiles(prev, next) {
+  const cwd = next?.worktree_path || next?.cwd || prev?.worktree_path || prev?.cwd || null;
+  const merged = dedupeTouchedPaths([
+    ...(Array.isArray(prev?.touched_files) ? prev.touched_files : []),
+    ...(Array.isArray(prev?.progress?.touched_files) ? prev.progress.touched_files : []),
+    ...(Array.isArray(prev?.result?.touched_files) ? prev.result.touched_files : []),
+    ...(Array.isArray(next?.touched_files) ? next.touched_files : []),
+    ...(Array.isArray(next?.progress?.touched_files) ? next.progress.touched_files : []),
+    ...(Array.isArray(next?.result?.touched_files) ? next.result.touched_files : []),
+  ], { cwd });
+  if (merged.length) {
+    next.touched_files = merged;
+    if (next.progress && typeof next.progress === 'object') {
+      next.progress = { ...next.progress, touched_files: merged.slice(-200) };
+    }
+  }
+  return next;
+}
+
+function markQualityFailure(record, reason, message, {
+  state = 'failed',
+  verifyStatus = undefined,
+  failureStage = undefined,
+  repairError = undefined,
+} = /** @type {Record<string, any>} */ ({})) {
+  record.state = state;
+  record.error = message;
+  record.error_reason = reason;
+  record.quality_gates_complete = true;
+  if (verifyStatus) record.verify_status = verifyStatus;
+  if (failureStage) record.failure_stage = failureStage;
+  if (repairError) record.repair_error = repairError;
+  record.finished_at = new Date().toISOString();
+  record.progress = { ...record.progress, phase: state, updated_at: record.finished_at };
+  return normalizeTerminalRecord(record, { finishedAt: record.finished_at });
+}
+
+export function buildRepairFeedback(failure) {
+  return [
+    'Verification failed. Fix the issue and rerun the check before completing.',
+    `Command: ${failure.command}`,
+    `Exit: ${failure.exit_code ?? (failure.signal ? `signal:${failure.signal}` : 'error')}`,
+    failure.output,
+  ].filter(Boolean).join('\n');
+}
+
+export function runVerificationCommand(record, { env = process.env, command = verificationSpec(record).command } = /** @type {Record<string, any>} */ ({})) {
   if (!command) return null;
-  const result = spawnSync(command, { cwd: record.worktree_path || record.cwd, env, shell: true, encoding: 'utf8',
+  const cwd = record.worktree_path || record.cwd;
+  const { env: effectiveEnv, diagnostics } = sanitizeVerifyEnv(command, cwd, env, {
+    cleanPythonEnv: record.clean_python_env === true,
+  });
+  const result = spawnSync(command, { cwd, env: effectiveEnv, shell: true, encoding: 'utf8',
     timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
   const output = tailOutput(`${result.stdout || ''}${result.stderr || ''}${result.error?.message || ''}`);
-  return { command, exit_code: result.status, signal: result.signal || null, output, ok: result.status === 0 };
+  return {
+    command,
+    exit_code: result.status,
+    signal: result.signal || null,
+    output,
+    ok: !result.error && result.status === 0,
+    ...(diagnostics ? { env_diagnostics: diagnostics } : {}),
+  };
+}
+
+function buildVerificationSnapshot(current, check) {
+  return {
+    ...(current.verification || {}),
+    status: check.ok ? 'passed' : 'failed',
+    command: check.command,
+    exit_code: check.exit_code,
+    ...(check.signal ? { signal: check.signal } : { signal: null }),
+    output: check.output,
+    ...(check.env_diagnostics ? { env_diagnostics: check.env_diagnostics } : {}),
+  };
 }
 
 function retryVerificationWorker(record, file, failure, env) {
   const packetPath = join(dirname(file), 'worker-packet.json');
   const packet = readJsonSafe(packetPath);
-  if (!packet || packet.record.run_id !== record.run_id) {
+  if (packet?.record?.run_id !== record.run_id || !packet?.args) {
     throw new Error('Verification retry requires the original worker dispatch packet.');
   }
-  const feedback = ['Verification failed. Fix the issue and rerun the check before completing.',
-    `Command: ${failure.command}`, `Exit: ${failure.exit_code ?? 'signal'}`, failure.output].join('\n');
-  const queued = { ...record, state: 'queued', quality_gates_complete: true, finished_at: null };
+  const feedback = buildRepairFeedback(failure);
+  const attempt = record.verify_attempts || 1;
+  const attemptQueuedAt = new Date().toISOString();
+  const attemptTimeout = record.execution_timeout_sec;
+  const queued = {
+    ...record,
+    state: 'queued',
+    queued_at: attemptQueuedAt,
+    started_at: null,
+    finished_at: null,
+    pid: null,
+    pid_identity: null,
+    runner_pid: null,
+    turn_id: null,
+    pending_tool_call: null,
+    pending_approval: null,
+    waiting_since: null,
+    progress: { ...record.progress, turn_id: null, phase: 'queued', updated_at: attemptQueuedAt },
+    deadline: deadlineForTimeout(attemptTimeout),
+    internal_repair_attempt: true,
+    quality_gates_complete: false,
+  };
   delete queued.error;
   delete queued.error_reason;
-  atomicJson(file, queued);
-  packet.record = queued;
-  packet.args = {
-    ...packet.args,
-    ...(record.session_id ? { session_id: record.session_id } : {}),
-    goal: `${packet.args.goal}\n\n${feedback}`,
+  delete queued.failure_stage;
+  delete queued.repair_error;
+  delete queued.pending_tool_calls;
+  delete queued.remote_turn_unconfirmed;
+  delete queued.unconfirmed_at;
+  delete queued.worker_pid_exited;
+  saveRun(file, queued);
+  const attemptPacketPath = join(dirname(file), `worker-packet-retry-${attempt}.json`);
+  const attemptPacket = {
+    ...packet,
+    record: queued,
+    args: {
+      ...packet.args,
+      ...(record.session_id ? { session_id: record.session_id } : {}),
+      goal: `${packet.args.goal}\n\n${feedback}`,
+    },
   };
-  atomicJson(packetPath, packet);
-  const result = spawnSync(resolveNodeExecutable({ env }), [workerPath, '--packet', packetPath], {
-    cwd: process.cwd(), env, encoding: 'utf8', maxBuffer: 1024 * 1024, windowsHide: true,
-    timeout: Math.max(1, Math.min(3600, record.execution_timeout_sec || 120)) * 1000,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`Verification repair turn failed: ${tailOutput(result.stderr || result.stdout)}`);
-  const repaired = readJsonSafe(file);
-  if (!repaired || repaired.run_id !== record.run_id || repaired.state !== 'finished') {
-    throw new Error('Verification repair turn did not finish successfully.');
+  atomicJson(attemptPacketPath, attemptPacket);
+  const spawnOptions = {
+    cwd: process.cwd(),
+    env,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+    ...(Number.isFinite(attemptTimeout) && attemptTimeout > 0
+      ? { timeout: Math.max(1, Math.min(3600, attemptTimeout)) * 1000 }
+      : {}),
+  };
+  let result;
+  try {
+    result = spawnSync(resolveNodeExecutable({ env }), [workerPath, '--packet', attemptPacketPath], { ...spawnOptions, encoding: 'utf8' });
+  } finally {
+    rmSync(attemptPacketPath, { force: true });
   }
-  return repaired;
+  const repaired = readJsonSafe(file);
+  const childMatches = repaired && repaired.run_id === record.run_id && repaired.queued_at === attemptQueuedAt;
+  if (childMatches && repaired.state === 'running' && repaired.progress?.phase === 'verifying'
+      && repaired.pid === process.pid && !result.error && result.status === 0) {
+    delete repaired.internal_repair_attempt;
+    return repaired;
+  }
+  const stderrTail = tailOutput(result.stderr || result.stdout).trim();
+  const childError = childMatches && typeof repaired.error === 'string' && repaired.error.trim()
+    ? repaired.error.trim()
+    : '';
+  const rootCause = childError
+    || result.error?.message
+    || stderrTail
+    || (childMatches ? `Repair turn ended in state '${repaired.state}'.` : 'Verification repair worker exited without saving state.');
+  const err = Object.assign(new Error(rootCause, { cause: result.error }), {
+    childError: rootCause,
+    childState: childMatches ? repaired.state : 'failed',
+    childErrorReason: childMatches ? repaired.error_reason : undefined,
+    childRecord: childMatches ? repaired : null,
+  });
+  throw err;
 }
 
-export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = /** @type {Record<string, any>} */ ({})) {
-  const spec = verificationSpec(record);
-  let current = record;
-  if (spec.auto && !spec.command) {
-    current.verify_status = 'skipped_no_runner';
-  } else if (spec.command) {
-    for (;;) {
-      const check = runVerificationCommand(current, { env });
-      const attempts = (current.verify_attempts || 0) + 1;
-      current.verify_attempts = attempts;
-      current.verification = { ...(current.verification || {}), status: check.ok ? 'passed' : 'failed',
-        command: check.command, exit_code: check.exit_code, output: check.output };
-      if (check.ok) {
-        current.verify_status = 'passed';
-        break;
-      }
-      current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
-      if (attempts > spec.retries) {
-        return markQualityFailure(current, 'verify_failed',
-          `Verification failed after ${attempts} attempt(s): ${check.command}\n${check.output}`.trim());
-      }
-      try { current = retryTurn(current, file, check, env); }
-      catch (error) {
-        return markQualityFailure(current, 'verify_failed', `Verification repair turn failed: ${error.message}`);
-      }
-    }
-  }
+function handleRepairError(current, error) {
+  const interrupted = error?.childState === 'interrupted' || isInterruptedError(error);
+  const causeMsg = String(error?.childError || error?.message || (interrupted ? 'Repair interrupted.' : error || 'unknown repair error')).trim();
+  const childRecord = error?.childRecord;
+  if (childRecord) mergeAttemptTouchedFiles(current, childRecord);
+  const next = {
+    ...current,
+    ...(childRecord || {}),
+    verification: current.verification,
+    verify_attempts: current.verify_attempts,
+    ...(error?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}),
+  };
+  delete next.internal_repair_attempt;
+  return markQualityFailure(
+    next,
+    error?.childErrorReason || (interrupted ? 'verify_interrupted' : 'verify_failed'),
+    `Verification repair turn failed: ${causeMsg}`,
+    {
+      state: interrupted ? 'interrupted' : 'failed',
+      verifyStatus: interrupted ? 'cancelled' : 'failed',
+      failureStage: 'verification_repair',
+      repairError: causeMsg,
+    },
+  );
+}
+
+function finalizeOwnedPathsGate(current, env) {
   if (Array.isArray(current.owned_paths) && current.owned_paths.length) {
     let owned;
-    const touchedFiles = Array.isArray(current.touched_files)
-      ? current.touched_files
-      : (Array.isArray(current.progress?.touched_files)
-        ? current.progress.touched_files
-        : (Array.isArray(current.result?.touched_files) ? current.result.touched_files : undefined));
+    const touchedFiles = collectTouchedFiles(current);
     const workspaceMode = current.workspace_mode || current.workspace || (current.worktree_path ? 'share' : 'inherit');
     const ownedOpts = {
       baseline: current.owned_paths_baseline,
@@ -140,19 +354,111 @@ export function finalizeQualityGates(record, { env = process.env, file, retryTur
     try {
       owned = checkOwnedPaths(current.worktree_path || current.cwd, current.owned_paths, current.owned_base_ref, env, ownedOpts);
     } catch (error) {
-      return markQualityFailure(current, 'owned_paths_violation', `Owned-path check failed: ${error.message}`);
+      return markQualityFailure(current, 'owned_paths_violation', `Owned-path check failed: ${error.message}`, {
+        failureStage: 'owned_paths',
+      });
     }
     if (!owned.ok) {
       current.owned_paths_result = owned;
-      return markQualityFailure(current, 'owned_paths_violation', `Owned-path violation: ${owned.violations.join(', ')}`);
+      return markQualityFailure(current, 'owned_paths_violation', `Owned-path violation: ${owned.violations.join(', ')}`, {
+        failureStage: 'owned_paths',
+      });
     }
   }
   current.state = 'finished';
   current.quality_gates_complete = true;
   current.finished_at = new Date().toISOString();
   current.progress = { ...current.progress, phase: 'finished', updated_at: current.finished_at };
-  delete current.error;
-  return current;
+  delete current.internal_repair_attempt;
+  return normalizeTerminalRecord(current, { finishedAt: current.finished_at });
+}
+
+export function finalizeQualityGates(record, { env = process.env, file, retryTurn = retryVerificationWorker } = /** @type {Record<string, any>} */ ({})) {
+  const spec = verificationSpec(record);
+  let current = record;
+  if (spec.auto && !spec.command) {
+    current.verify_status = 'skipped_no_runner';
+  } else if (spec.command) {
+    for (;;) {
+      const check = runVerificationCommand(current, { env, command: spec.command });
+      const attempts = (current.verify_attempts || 0) + 1;
+      current.verify_attempts = attempts;
+      current.verification = buildVerificationSnapshot(current, check);
+      if (check.ok) {
+        current.verify_status = 'passed';
+        break;
+      }
+      current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
+      if (attempts > spec.retries) {
+        return markQualityFailure(current, 'verify_failed',
+          `Verification failed after ${attempts} attempt(s): ${check.command}\n${check.output}`.trim(), {
+            verifyStatus: 'failed',
+            failureStage: 'verification',
+          });
+      }
+      try {
+        const repaired = retryTurn(current, file, check, env);
+        current = mergeAttemptTouchedFiles(current, {
+          ...repaired,
+          verify_attempts: current.verify_attempts,
+          verification: current.verification,
+          verify_status: current.verify_status,
+        });
+      } catch (error) {
+        return handleRepairError(current, error);
+      }
+    }
+  }
+  return finalizeOwnedPathsGate(current, env);
+}
+
+export async function finalizeQualityGatesAsync(record, {
+  env = process.env,
+  file,
+  retryTurn,
+  onProgress,
+} = /** @type {Record<string, any>} */ ({})) {
+  const spec = verificationSpec(record);
+  let current = record;
+  if (spec.auto && !spec.command) {
+    current.verify_status = 'skipped_no_runner';
+  } else if (spec.command) {
+    for (;;) {
+      current.verify_status = 'running';
+      onProgress?.(current, 'verifying');
+      const check = runVerificationCommand(current, { env, command: spec.command });
+      const attempts = (current.verify_attempts || 0) + 1;
+      current.verify_attempts = attempts;
+      current.verification = buildVerificationSnapshot(current, check);
+      if (check.ok) {
+        current.verify_status = 'passed';
+        break;
+      }
+      current.verify_status = attempts > spec.retries ? 'failed' : 'retrying';
+      if (attempts > spec.retries) {
+        return markQualityFailure(current, 'verify_failed',
+          `Verification failed after ${attempts} attempt(s): ${check.command}\n${check.output}`.trim(), {
+            verifyStatus: 'failed',
+            failureStage: 'verification',
+          });
+      }
+      onProgress?.(current, 'retrying');
+      try {
+        const repaired = await (retryTurn
+          ? retryTurn(current, file, check, env)
+          : retryVerificationWorker(current, file, check, env));
+        current = mergeAttemptTouchedFiles(current, {
+          ...repaired,
+          verify_attempts: current.verify_attempts,
+          verification: current.verification,
+          verify_status: current.verify_status,
+        });
+      } catch (error) {
+        return handleRepairError(current, error);
+      }
+    }
+  }
+  return finalizeOwnedPathsGate(current, env);
 }
 
 export function removeVerificationPacket(file) {
